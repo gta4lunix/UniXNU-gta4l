@@ -80,6 +80,7 @@ dsc = "Platforms/Samsung/gta4lPkg/gta4l.dsc"
 fd = "Build/gta4lPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
 preflight = ["scripts/check-gta4l.py", "scripts/prepare-gta4l-boot-dtb.py"]
 submodules = [
+    "Binaries",
     "Common/Mu",
     "Common/Mu_OEM_Sample",
     "Silicium-ACPI",
