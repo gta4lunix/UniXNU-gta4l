@@ -555,8 +555,12 @@ in `out/gta4l/storage-abi-release-24593a9`, and
 `check-gta4l-preflash.py --release --package-manifest $OUT/package.manifest.json`
 passed 34/34 gates. The image was then written once to BOOT only with full
 readback at 100% battery (pre p69 `cee06047` → post `9ceca7e7`); the image
-region, the tail and every protected region matched. It is not booted; the
-owner starts the boot.
+region, the tail and every protected region matched. The owner booted it and
+used iPadOS normally. The read-only audit at 99% battery found 375,967 pages
+(+2,620), all two-copy, 0 single-copy, 0 bad CRCs and 0 regressed or missing,
+with 992,366 cumulative sequence advances (+26,756) and record SHA-256
+`94a99019`; p69, the chunked SHNGROOT, the canary and every protected region
+matched. The image has no timing ring, so there is no `rk` to check.
 
 The host run used a checkout under a private path. A boot image for
 publication must be rebuilt under a neutral path such as `/src`, because

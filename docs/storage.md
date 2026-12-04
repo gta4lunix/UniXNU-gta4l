@@ -1242,6 +1242,17 @@ and **965,610 cumulative sequence advances (+31,074)**. Record SHA-256
 matched. The image has no timing ring, so there is no `rk` to check. The exact build recipe is in `docs/building.md` §6a. The kernel
 is the one q6 booted and audited; only the boot arguments differ.
 
+The canonical release image replaces that diagnostic build: `scripts/package.sh`
+(UniXNU `24593a9`, RamBlock `33ed000`, Mu-Silicium `4a6084d`) produced kernel
+`e08e9c17`, payload `3fb1d284` and BOOT `9703bb6a` (85,696,512 bytes) with the
+same p8 arguments, passed 34/34 release preflight and was written once to BOOT
+(p69 `9ceca7e7`). The owner booted it and used iPadOS normally. The read-only
+audit at 99% battery found **375,967 pages (+2,620)**, all two-copy, 0
+single-copy, 0 bad CRCs, 0 regressed or missing, and **992,366 cumulative
+sequence advances (+26,756)**. Record SHA-256 `94a99019`; p69, the chunked
+SHNGROOT, the canary and every protected region matched. This is the image that
+meets the one-command release requirement.
+
 Discard, partition switching and write-back remain out of scope. The one-time
 TWRP recovery install was separately approved.
 

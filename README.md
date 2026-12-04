@@ -75,9 +75,10 @@ and the host tests.
 `scripts/package.sh` is the verbatim UniXNU template. `board.toml` sets an
 80 MiB payload and carries the p8 persistent-store arguments, so the release
 builds the same image as the p8 diagnostic recipe and fits the
-100,663,296-byte BOOT partition. The release image is host-built; it has not
-been booted yet. The diagnostic builder in docs/building.md remains the path
-for diagnostic personalities and the volatile T3a image.
+100,663,296-byte BOOT partition. The release image is booted and audited (p69
+`9ceca7e7`, 375,967 Data pages, 992,366 sequence advances). The diagnostic
+builder in docs/building.md remains the path for diagnostic personalities and
+the volatile T3a image.
 
 ## Flashing
 
