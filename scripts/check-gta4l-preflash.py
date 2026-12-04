@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tomllib
 
 DEVICE = Path(__file__).resolve().parents[1]
 IN_TREE = (DEVICE / 'kits/XnuPrelink/native_prelink.py').is_file()
@@ -50,6 +51,12 @@ parser.add_argument('--payload-report', type=Path,
                     help='S5z11+: payload build report carrying payload_kernel_sha256')
 parser.add_argument('--text-fixup-cache', type=Path,
                     help='S5z22: extracted dyld cache directory for the original-byte check')
+parser.add_argument('--release', action='store_true',
+                    help='the payload and boot image come from unixnu release: '
+                         'read payload.json and --package-manifest instead of '
+                         'the diagnostic .img.manifest.json')
+parser.add_argument('--package-manifest', type=Path,
+                    help='$OUT/package.manifest.json written by release')
 parser.add_argument('--rung', required=True)
 parser.add_argument('--out', type=Path, required=True)
 args = parser.parse_args()
@@ -103,8 +110,21 @@ gates.append(run('display-post-link', [
     '--build', str(TREE / 'build/native-legacy-display'),
     '--require-key-store',
     '--output', str(args.out.with_suffix('.display.json'))]))
-manifest = json.loads(args.payload.with_suffix(
-    '.img.manifest.json').read_text())
+if args.release:
+    if not args.package_manifest:
+        raise SystemExit('--release requires --package-manifest')
+    if not args.seed_manifest:
+        raise SystemExit('--release requires --seed-manifest to bind the '
+                         'payload to the packed Data seed')
+    manifest = json.loads(
+        args.payload.with_name('payload.json').read_text())
+    package_manifest = json.loads(args.package_manifest.read_text())
+    data_seed = json.loads(args.seed_manifest.read_text())
+else:
+    manifest = json.loads(args.payload.with_suffix(
+        '.img.manifest.json').read_text())
+    package_manifest = None
+    data_seed = manifest.get('data_seed') or {}
 seed_args = (args.seed, args.seed_manifest, args.seed_report,
              args.seed_build_report)
 if any(seed_args) and not all(seed_args):
@@ -318,15 +338,25 @@ boot_sha = sha256(args.boot)
 payload_sha = sha256(args.payload)
 audit = json.loads((args.audit / 'interface-audit.json').read_text())
 
+boot_partition_bytes = 100663296
+board_path = DEVICE / 'board.toml'
+if board_path.is_file():
+    boot_partition_bytes = tomllib.loads(board_path.read_text()).get(
+        'package', {}).get('boot_partition_bytes', boot_partition_bytes)
 bindings = {
     'kernel_sha256': kernel_sha,
+    'boot_partition_bytes': boot_partition_bytes,
     'boot_sha256': boot_sha,
     'payload_sha256': payload_sha,
     'kernel_bytes': args.kernel.stat().st_size,
     'boot_bytes': args.boot.stat().st_size,
     'first_4k_sha256': hashlib.sha256(
         args.boot.read_bytes()[:4096]).hexdigest(),
-    'payload_kernel_sha256': manifest.get('kernel', {}).get('sha256'),
+    'payload_kernel_sha256': (manifest.get('kernel_sha256')
+                              if args.release else
+                              manifest.get('kernel', {}).get('sha256')),
+    'payload_bytes': manifest.get('payload_bytes'),
+    'data_ramdisk_sha256': manifest.get('data_ramdisk_sha256'),
     'audit_candidate_sha256': audit.get('candidate_sha256'),
     'audit_slots': audit.get('method_slots'),
     'audit_bindings': audit.get('kernel_bindings'),
@@ -335,12 +365,13 @@ bindings = {
 checks = {
     'kernel_matches_payload': bindings['payload_kernel_sha256'] == kernel_sha,
     'audit_matches_kernel': bindings['audit_candidate_sha256'] == kernel_sha,
-    'boot_size': bindings['boot_bytes'] == 85688320,
+    'boot_size': (0 < bindings['boot_bytes'] <= boot_partition_bytes
+                  if args.release else
+                  bindings['boot_bytes'] == 85688320),
     'slots': bindings['audit_slots'] == 190,
     'bindings': bindings['audit_bindings'] == 181,
     'native_4k': bindings['audit_live_native_4k'] is True,
 }
-data_seed = manifest.get('data_seed') or {}
 packed = data_seed.get('packed') or {}
 bindings.update({
     'payload_seed_dbr_sha256': packed.get('encoded_sha256'),
@@ -358,6 +389,27 @@ checks.update({
         bindings['payload_seed_report_sha256'] ==
         bindings['seed_build_report_sha256'],
 })
+if args.release:
+    checks['payload_data_ramdisk'] = (
+        bindings['data_ramdisk_sha256'] == bindings['seed_dbr_sha256'])
+if package_manifest is not None:
+    released = package_manifest.get('outputs') or {}
+    bindings['package_kernel_sha256'] = (
+        released.get('kernel.macho') or {}).get('sha256')
+    bindings['package_payload_sha256'] = (
+        released.get('payload.img') or {}).get('sha256')
+    bindings['package_boot_sha256'] = (
+        released.get('boot.img') or {}).get('sha256')
+    bindings['package_kernel_command_line_bytes'] = package_manifest.get(
+        'kernel_command_line_bytes')
+    checks.update({
+        'package_kernel': bindings['package_kernel_sha256'] == kernel_sha,
+        'package_payload': bindings['package_payload_sha256'] == payload_sha,
+        'package_boot': bindings['package_boot_sha256'] == boot_sha,
+        'package_command_line':
+            isinstance(bindings['package_kernel_command_line_bytes'], int) and
+            bindings['package_kernel_command_line_bytes'] < 1000,
+    })
 if seed_json is not None:
     seed = json.loads(seed_json.read_text())
     repair = data_seed.get('metadata_repair') or {}

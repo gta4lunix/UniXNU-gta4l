@@ -72,11 +72,12 @@ produces it, which inputs a fresh Linux checkout must stage, the pinned
 source revisions, the userdata and kernel bootstrap order, the image recipe
 and the host tests.
 
-`scripts/package.sh` is the verbatim UniXNU template. Its default 192 MiB
-payload makes the release boot image larger than the 100,663,296-byte BOOT
-partition, so release `verify` fails by design and the UniXNU one-command
-release requirement is not met yet; on-device images use the diagnostic
-builder described in docs/building.md.
+`scripts/package.sh` is the verbatim UniXNU template. `board.toml` sets an
+80 MiB payload and carries the p8 persistent-store arguments, so the release
+builds the same image as the p8 diagnostic recipe and fits the
+100,663,296-byte BOOT partition. The release image is host-built; it has not
+been booted yet. The diagnostic builder in docs/building.md remains the path
+for diagnostic personalities and the volatile T3a image.
 
 ## Flashing
 

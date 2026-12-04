@@ -202,6 +202,38 @@ def test_explicit_kernel(base):
     print('PASS explicit kernel, argument order, transformed board and manifest')
 
 
+def test_board_argument_strip(base):
+    module = load_builder(base / 'check-payload.py')
+    board = '''\
+[payload]
+size_mib = 192
+kernel_args = [
+    "serial=3",
+    # kept comment
+    "sheng-pmgr=2",
+    "gta4l-cpufreq=1",
+    "gta4l-emmc-block=3",
+    "gta4l-emmc-windows=1",
+    "gta4l-emmc-verify=1",
+    "gta4l-emmc-dma=1",
+    "gta4l-emmc-root=1",
+    "gta4l-data-persist=3",
+    "gta4l-data-canary=2",
+    "gta4l-store-verify=0",
+    "gta4l-sdhci-audit=1",
+]
+
+[payload.adt]
+packed_data_ramdisk = true
+'''
+    parsed = tomllib.loads(module.set_diagnostic_board(board, 80))
+    assert parsed['payload']['size_mib'] == 80
+    args = parsed['payload']['kernel_args']
+    assert args == ['serial=3', 'sheng-pmgr=2', 'gta4l-cpufreq=1'], args
+    assert parsed['payload']['adt']['packed_data_ramdisk'] is False
+    print('PASS board store and diagnostic arguments are stripped')
+
+
 def test_default_kernel(base):
     unixnu, uefi, device, _kernel, data, trust, checker = make_tree(base)
     record = base / 'argv.json'
@@ -2345,6 +2377,7 @@ def test_s6g_gate(tmp):
 
 def main():
     tests = (test_explicit_kernel, test_default_kernel, test_missing_kernel,
+             test_board_argument_strip,
              test_emmc_probe_4, test_emmc_probe_5, test_emmc_probe_6,
              test_emmc_probe_7, test_emmc_probe_8, test_emmc_probe_9,
              test_emmc_probe_10, test_emmc_probe_11, test_emmc_probe_12,

@@ -241,8 +241,8 @@ reproduce `1e8a3132…`.
 
 Without a staged baseline, pack a new one from the fresh firmware and an
 80 MiB diagnostic payload (section 6). `bootimg` writes the ramdisk size into
-the DTB's `linux,initrd-end`, so a baseline packed with the default 192 MiB
-payload has a different header and DTB and the packager refuses it:
+the DTB's `linux,initrd-end`, so a baseline packed with a different payload
+size has a different header and DTB and the packager refuses it:
 
 ```sh
 cd UniXNU
@@ -383,10 +383,10 @@ checks and the preflight, as for any other new seed.
 
 ### Payload, image and preflight
 
-The T3a configuration is the volatile-Data daily image: root from the verified
-eMMC windows, a RAM Data seed, touch with HID, all eight cores at the top
-frequency rows, and no diagnostic deadline. The finalized persistent-store
-image is in section 6a.
+The T3a configuration is the volatile-Data fallback image: root from the
+verified eMMC windows, a RAM Data seed, touch with HID, all eight cores at the
+top frequency rows, and no diagnostic deadline. The daily image is the
+persistent-store p8 in section 6a; its arguments now live in `board.toml`.
 
 ```sh
 cd UniXNU-gta4l
@@ -456,12 +456,14 @@ BOOT is written, with a full readback, and only the owner boots the tablet.
 ### 6a. Finalized persistent-store image (p8)
 
 The persistent Data image qualified for hardware is built from these public
-revisions: UniXNU `e4d50ca` (branch `persistence/userdata-store`), RamBlock
+revisions: UniXNU `e4d50ca` (branch `persistence/userdata-store`; the release
+pin is `24593a9`, which only fixes the boot-image DTB patch), RamBlock
 `33ed000` (branch `persist/v2-double-buffer`) and the VerifiedRoot kit
 `def0266`. It uses the fair gate, DDR52 with ADMA, write-through persistence,
-verify off and no timing ring. `ARGS` lists the arguments passed in addition
-to the builder's own; the builder still adds the `[payload] kernel_args` of
-`board.toml` and the diagnostic personality.
+verify off and no timing ring. Since the release-fit change `board.toml`
+carries this argument list, so the release payload is the same image; `ARGS`
+below still lists it explicitly for a diagnostic rebuild, and the builder
+drops the board copy of a key that `--kernel-arg` also passes.
 
 ```sh
 cd UniXNU-gta4l
@@ -519,19 +521,47 @@ scripts/package.sh --check --os 17                    # deps, preflight, patches
 scripts/package.sh --os 17 --uefi ../Mu-Silicium      # full release flow
 ```
 
-The board's 192 MiB packed payload makes `boot.img` larger than the
-100,663,296-byte BOOT partition, so `verify` refuses it by design. The size
-check is correct; the board does not meet it yet. Until the release payload
-fits BOOT, this repository does not meet the UniXNU packaging requirement of
-one command that produces the device's boot image from a clean checkout, and
-the porting record lists that as the packaging area's next action. Use the
-diagnostic image above on hardware.
+`board.toml` sets `[payload] size_mib = 80`,
+`[payload.adt] owned_memory_size = "0x7c000000"` and the p8 daily arguments, so
+`release` builds the same kernel and payload contents as section 6a. The
+per-installation inputs are passed on the command line (or through
+`[build]` in `unixnu.local.toml`):
+
+```sh
+GTA4L_STORAGE_ABI_DIR=../UniXNU-gta4l/out/gta4l/storage-abi-release \
+  scripts/package.sh --os ipados-17.7.11-21H461 --no-deps \
+  --uefi ../Mu-Silicium \
+  --data-ramdisk 6G-SEED.dbr \
+  --owner-trust-cache original-static-system.bundle \
+  --unique-chip-id "$UNIQUE_CHIP_ID"
+```
+
+On a fresh checkout the first release links bootstrap stubs (section 4) and
+must not be flashed: audit its kernel, then rebuild with
+`GTA4L_STORAGE_ABI_DIR` pointing at that audit. The Data seed must be the one
+the installed store is bound to; `gta4l-data-persist=3` refuses another seed.
+
+`release` writes `boot/boot.img`, `payload/payload.img`,
+`kernel/kernel.macho` and `package.manifest.json` under `$OUT`. `verify`
+refuses a boot image over `boot_partition_bytes` or a command line of 1000
+bytes or more.
+
+The 2026-12-05 host run (UniXNU `24593a9`, RamBlock `33ed000`,
+`gta4lunix/Mu-Silicium` `4a6084d`) produced kernel `e08e9c17` (reproducing the
+p8 kernel), payload `3fb1d284` (83,886,080 bytes) and BOOT `9703bb6a`
+(85,696,512 bytes); `verify` passed. `check-gta4l-boot-image.py` passed, the
+exact-kernel QEMU storage audit matched `e08e9c17` (190 slots, 181 bindings)
+in `out/gta4l/storage-abi-release-24593a9`, and
+`check-gta4l-preflash.py --release --package-manifest $OUT/package.manifest.json`
+passed 34/34 gates. The image has not been booted.
 
 `.github/workflows/package.yml` runs the same script on a `macos-26` runner,
-as described in UniXNU [packaging](https://unixnu.com/porting/packaging). It
-has never been dispatched, it expects to stop at `verify`, and it has no
-upload step, so it publishes no artifacts. The runner choice is not a
-requirement recorded here, and a Linux release run has not been qualified.
+as described in UniXNU [packaging](https://unixnu.com/porting/packaging), and
+pins UniXNU `24593a9`. It has never been dispatched. The runner still lacks
+the private inputs (Data seed, trust cache, storage-ABI audit, staged board
+inputs), so expect it to stop at `build`; it has no upload step and publishes
+no artifacts. A Linux release run is now qualified on this host; the runner
+choice is not a requirement recorded here.
 
 ## 8. Host tests
 
