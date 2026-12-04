@@ -535,9 +535,11 @@ def bootstrap() -> None:
     raise SystemExit(0)
 
 
-# The first kernel pass has no audit to bind against; link the empty archive
-# so the bootstrap kernel (and its compile records) can be produced.
-if os.environ.get('XNU_BOOTSTRAP') == '1':
+# The first kernel pass has no audit to bind against and no prior kernel to
+# audit; link the empty archive so the bootstrap kernel (and its compile
+# records) can be produced. XNU_BOOTSTRAP covers the bootstrap invocation,
+# the missing candidate covers the archive build the driver runs after it.
+if os.environ.get('XNU_BOOTSTRAP') == '1' or (not AUDIT.is_file() and not KERNEL.is_file()):
     bootstrap()
 
 for item in SOURCES:
