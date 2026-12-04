@@ -1028,6 +1028,12 @@ struct gta4l_emmc_block_part {
 	((uint64_t)GTA4L_EMMC_BLOCK_USERDATA_BLOCKS * \
 	GTA4L_EMMC_BLOCK_BYTES)
 
+/* One-off scratch page for the write qualification: 4 KiB aligned, inside
+ * userdata, beyond the padded root image and below the fixed Data store.
+ * The scratch run saves this page, writes a pattern, verifies, restores and
+ * verifies again; it never enables the persistent Data store. */
+#define GTA4L_EMMC_SCRATCH_LBA 0x03000000u
+
 struct gta4l_emmc_block_window {
 	char name[GTA4L_EMMC_BLOCK_WINDOWS_NAME_BYTES];
 	uint64_t offset;

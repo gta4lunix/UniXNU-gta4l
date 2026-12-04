@@ -207,6 +207,14 @@ def assemble_c(source, va, workdir, symbols):
         if not any(base <= text and text + 256 <= base + size for base, size, _, _ in SEGMENTS):
             raise SystemExit('Invalid _boot_progress_panic_text')
         definitions.append(f'-DPANIC_TEXT={text:#x}UL')
+    # Optional: the display's panic request flag. The screen raises it before drawing so the GOP presenter stops
+    # starting copies and a transfer already in flight can finish before the text is written.
+    request = symbols.get('_gta4l_panic_display_request')
+    if request is None:
+        raise SystemExit('Missing _gta4l_panic_display_request; the panic screen cannot stop the display')
+    if not any(base <= request and request + 4 <= base + size for base, size, _, _ in SEGMENTS):
+        raise SystemExit('Invalid _gta4l_panic_display_request')
+    definitions.append(f'-DPANIC_REQUEST={request:#x}UL')
     subprocess.run([clang, '--target=aarch64-none-elf', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',
                     '-mgeneral-regs-only', '-fno-pic', '-mcmodel=tiny', '-Oz', f'-DVINFO={VINFO_VA:#x}UL',
                     *definitions, f'-I{font_dir}', '-c', source, '-o', obj], check=True)

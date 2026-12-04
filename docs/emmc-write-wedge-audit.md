@@ -234,6 +234,41 @@ neither rung may be built, flashed or booted until the owner answers an
 explicit BOOT-only approval question that names every card-facing action and
 every host register written.
 
+### 6.1 CMD24 observation (2026-11-30)
+
+The scratch diagnostic's first CMD24 wrote one 512-byte sector at absolute
+LBA `0x03000000` and then returned an error before the driver confirmed
+completion (`st=10`, `pw=0`). The read-only close-out found that sector
+exactly equal to the intended pattern (128/128 words); the other seven
+sectors and both guard runs were zero, and BOOT, RECOVERY, EFS, sec_efs and
+the verified-root objects were unchanged. The data phase therefore committed
+while the completion path reported failure. This is consistent with the
+CMD19 missing-`TC` shape but does not establish the same cause: a late data
+error bit, a missed `TC`, and a CMD13 failure all fit the observation.
+
+A second run with the R1-first, live-buffer-space ordering completed five
+sectors exactly and timed out on the sixth. The sixth sector read back all
+zero, so the timeout occurred before that sector reached media; both guard
+pages and all protected objects were unchanged. The terminal sample again had
+buffer-write-ready latched, no transfer-complete and no SDHCI error, but the
+stale R1 from the previous successful `CMD13` is not evidence about the
+failed sector.
+
+The next CMD24 diagnostic keeps the same one-page scope, checks R1 before
+the first buffer word, waits for live buffer space per word, and adds the
+failed phase (command, buffer feed, completion wait, card-status wait) and
+the number of buffer words queued. It also reports the first failed LBA, the
+mapped error, raw R1, and the terminal normal/error/present-state registers.
+It does not retry or restore automatically.
+
+A third run reached phase 3 (`cmd13a`) with all 128 words fed on the fourth
+sector, then CMD13 timed out (`-7`) with no SDHCI error. The read-only
+close-out found four sectors exactly patterned, including that fourth
+sector. The write had committed; only the status command was lost. The
+current candidate retries up to three consecutive CMD13 command timeouts
+inside the existing poll budget, reports attempts/timeouts, and never
+retries CMD24 or accepts a stale response.
+
 ## 7. Owner questions
 
 1. Approve a BOOT-only device run of rung 1 (data reset + CMD14)? The scope

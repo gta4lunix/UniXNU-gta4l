@@ -147,7 +147,9 @@ python3 scripts/check-gta4l-novatek-firmware.py --firmware DIR
 
 - Collect the remaining Himax blobs read-only in TWRP and rebuild; the table
   and selection already handle them.
-- Decide whether to bring up Novatek (four panels) or FocalTech (two).
+- Decide whether to bring up Novatek (four panels) or FocalTech (two). For
+  Novatek, see [nabu-novatek-touch-reference.md](nabu-novatek-touch-reference.md):
+  nabu's controller uses the same `0x3Fxxx` register family as ours.
 - A multi-touch acceptance test once the UI is responsive.
 
 The T1–T3a build and boot records are in `docs/t1-touch-build.md` at the tag

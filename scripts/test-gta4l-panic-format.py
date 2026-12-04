@@ -39,7 +39,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 FORMATTER = ROOT.parent / 'UniXNU' / 'scripts' / 'xnu-panic-screen.c'
 FORMATTER_SHA256 = (
-    '8b71ed5a1fadbf3bea5839ce4b614f5b6e0c998e37131e60c1d37b3f2686ba95')
+    '539a94fe55fed0bec885b95c90bd433d3a1d933f605d3211190644fb88f31b27')
 # D12.5 kernel.macho: stage-2 probe cave + 0x60 to PANIC_CAVE_END. The
 # --panic-screen --no-reset recipe uses stages 1 and 2, so this is the
 # tightest padding the current build can hand the formatter.
@@ -50,6 +50,9 @@ PANIC_SYMBOLS = (
     ('MAX_MEM', 0xFFFFFFF007AA41F0),
     ('PAGE_TOTAL', 0xFFFFFFF007AA271C),
     ('PAGE_FREE', 0xFFFFFFF007AA26F8),
+    # Compiled in so the fit check covers the early display-freeze request and
+    # the 500 ms in-flight copy drain; the address is only a link constant.
+    ('PANIC_REQUEST', 0xFFFFFFF007AA5000),
 )
 MIN_PANIC_SPARE = 32
 FONT_RELATIVE = Path(

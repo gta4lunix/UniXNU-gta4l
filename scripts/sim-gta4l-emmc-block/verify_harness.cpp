@@ -1029,7 +1029,8 @@ scenario_root_summary(void)
 	gta4l_root_mount_seen = true;
 	g_self->rootSummary(buffer, sizeof(buffer));
 	CHECK(strcmp(buffer,
-	    "drv=online=1 win=2 errors=2 recov=1 offline=0 mount=1") == 0);
+	    "drv=online=1 win=2 errors=2 recov=1 offline=0 mount=1 "
+	    "st=0 cc=0") == 0);
 	IOLockLock(g_self->reportLock);
 	g_self->rootSummary(buffer, sizeof(buffer));
 	CHECK(strcmp(buffer, "drv=busy") == 0);

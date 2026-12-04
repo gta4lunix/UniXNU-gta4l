@@ -188,6 +188,19 @@ PLAIN_FRAMEBUFFER_VALUES = {
     'CAEnableFramebufferCompression': False,
     'CAEnableIOSurfaceCompression': False,
 }
+# S6g: the approved S5z23 1 GiB seed grown, without a tree change, to a
+# 6 GiB APFS container for the opt-in persistent Data expansion. The grow
+# keeps the Data volume UUID, the S5z5 tree, the plain-framebuffer files and
+# the S5v launchd policy; only the container geometry changes.
+S6G_VARIANT = 's6g-grow-6144'
+S6G_RAW_SHA256 = (
+    'b4a50481563f4e40a8d25e2318dfb12de573f2786672ca16c95fd7ca03f86603')
+S6G_DBR_SHA256 = (
+    '3b959b57ff4c23eadaff71526b198e5879f53cf755b0997d6bfe037fb0588367')
+S6G_DBR_BYTES = 2601248
+S6G_LOGICAL_BYTES = 6144 * 1024 ** 2
+S6G_GROW_TOOL_SHA256 = (
+    'f9caab5325a6146a18e1d2913e1f16c248ec601a07a2621ac2d51e1473526916')
 DATA_VOLUME_UUID = 'A3168F05-0F99-42FE-AA9F-F0276C1AFBB1'
 
 
@@ -209,7 +222,7 @@ def expected_skip_setup():
 def variant_is_skip_setup(seed):
     policy = seed.get('launchd_disabled') or {}
     return policy.get('variant') in (S5Z5_VARIANT, S5Z12_VARIANT,
-                                     S5Z23_VARIANT)
+                                     S5Z23_VARIANT, S6G_VARIANT)
 
 
 def check_growth_chain(seed, report, label):
@@ -397,6 +410,102 @@ def check_s5z23_chain(seed, report, label):
          'S5z23 mobile global preferences differ')
 
 
+def check_s6g_chain(seed, report, label):
+    """S6g: the approved S5z23 1 GiB seed grown, unchanged, to 6 GiB."""
+    def need(condition, message):
+        if not condition:
+            raise SystemExit(f'{label}: {message}')
+
+    need(report.get('variant') == S6G_VARIANT,
+         'seed report lacks the approved S6g variant')
+    need(report.get('source_raw_sha256') == S5Z23_RAW_SHA256 and
+         report.get('source_dbr_sha256') == S5Z23_DBR_SHA256 and
+         report.get('source_raw_logical_bytes') == S5Z23_LOGICAL_BYTES,
+         'S6g source is not the approved S5z23 seed')
+    need(report.get('output_raw_sha256') == S6G_RAW_SHA256 and
+         report.get('output_dbr_sha256') == S6G_DBR_SHA256 and
+         report.get('output_dbr_bytes') == S6G_DBR_BYTES,
+         'S6g output identity differs from the approved grow')
+    need(report.get('output_raw_logical_bytes') == S6G_LOGICAL_BYTES and
+         report.get('output_bytes') == S6G_LOGICAL_BYTES and
+         report.get('apfs_container_bytes') == S6G_LOGICAL_BYTES,
+         'S6g container is not 6 GiB')
+    need(report.get('volume_uuid') == DATA_VOLUME_UUID,
+         'S6g volume UUID is not the approved Data UUID')
+    need(report.get('tree_added') == [] and
+         report.get('tree_removed') == [] and
+         report.get('tree_changed') == [],
+         'S6g grow must not change any tree entry')
+    need(report.get('tree_inventory_before_sha256') == S5Z23_TREE_SHA256 and
+         report.get('tree_inventory_after_sha256') == S5Z23_TREE_SHA256 and
+         report.get('tree_entries') == S5Z23_TREE_ENTRIES,
+         'S6g tree inventory differs from the approved S5z23 tree')
+    need(report.get('source_regular_files') == S5Z23_OUTPUT_REGULAR_FILES and
+         report.get('source_regular_bytes') == S5Z23_OUTPUT_REGULAR_BYTES and
+         report.get('output_regular_files') == S5Z23_OUTPUT_REGULAR_FILES and
+         report.get('output_regular_bytes') == S5Z23_OUTPUT_REGULAR_BYTES,
+         'S6g regular-file totals differ from the approved tree')
+    need(report.get('mounted_with_owners') is True and
+         report.get('pass') is True and
+         report.get('remount_verified') is True,
+         'S6g must be verified on a read-only owners-on remount')
+    need(report.get('fseventsd_removed') is True and
+         report.get('fseventsd_absent') is True,
+         'S6g seed must not carry fseventsd')
+    root = report.get('root')
+    need(root == report.get('root_before') == report.get('root_after') and
+         isinstance(root, dict) and root.get('User ID') == '0' and
+         root.get('Group ID') == '0' and root.get('Mode') == 'drwxr-xr-x',
+         'S6g volume root is not 0:0 0755')
+    need(report.get('metadata_repair') == seed.get('metadata_repair') and
+         report.get('skip_setup') == seed.get('skip_setup') and
+         isinstance(seed.get('skip_setup'), dict),
+         'S6g repair or skip_setup differs from the S5z23 seed')
+    parent = seed.get('parent')
+    need(parent == {'raw_sha256': S5Z23_RAW_SHA256,
+                    'dbr_sha256': S5Z23_DBR_SHA256,
+                    'policy_sha256': S5V_POLICY_SHA256},
+         'S6g parent provenance is not the approved S5z23 seed')
+    need(seed.get('variant') == S6G_VARIANT and
+         seed.get('sha256') == S6G_RAW_SHA256 and
+         seed.get('bytes') == S6G_LOGICAL_BYTES and
+         seed.get('volume_uuid') == DATA_VOLUME_UUID,
+         'S6g seed manifest identity differs from the approved grow')
+    packed = seed.get('packed_metadata') or {}
+    need(packed.get('packed') is True and
+         packed.get('sha256') == S6G_RAW_SHA256 and
+         packed.get('encoded_sha256') == S6G_DBR_SHA256 and
+         packed.get('encoded_bytes') == S6G_DBR_BYTES,
+         'S6g packed metadata differs from the approved DBR')
+    growth = seed.get('growth') or {}
+    need(growth.get('source_raw_sha256') == S5Z23_RAW_SHA256 and
+         growth.get('target_logical_bytes') == S6G_LOGICAL_BYTES and
+         growth.get('apfs_container_bytes') == S6G_LOGICAL_BYTES and
+         growth.get('volume_uuid_preserved') is True and
+         growth.get('tree_inventory_sha256') == S5Z23_TREE_SHA256 and
+         growth.get('tool_sha256') == S6G_GROW_TOOL_SHA256,
+         'S6g growth provenance differs from the approved grow')
+    plain = seed.get('plain_framebuffer')
+    need(isinstance(plain, dict) and plain == report.get('plain_framebuffer'),
+         'S6g plain_framebuffer differs between manifest and report')
+    need(plain.get('values') == PLAIN_FRAMEBUFFER_VALUES,
+         'S6g plain_framebuffer values differ')
+    files = {item.get('path'): item for item in plain.get('files', [])}
+    need(set(files) == set(S5Z23_PREFS),
+         'S6g plain_framebuffer does not list the approved files')
+    for path, (digest, uid, gid, mode, size, state) in S5Z23_PREFS.items():
+        item = files[path]
+        need(item.get('sha256') == digest and item.get('uid') == uid and
+             item.get('gid') == gid and item.get('mode') == mode and
+             item.get('bytes') == size and item.get('state') == state,
+             '%s identity differs from the approved file' % path)
+    mobile = plain.get('mobile_global') or {}
+    need(mobile.get('AppleLocale') == 'en_US' and
+         mobile.get('AppleLanguages') == ['en'] and
+         all(mobile.get(key) is False for key in PLAIN_FRAMEBUFFER_VALUES),
+         'S6g mobile global preferences differ')
+
+
 def check_launchd_watchdog_policy(seed, report, report_sha256, dbr, label):
     """Require an exact approved, root-owned launchd policy file."""
     def need(condition, message):
@@ -407,15 +516,16 @@ def check_launchd_watchdog_policy(seed, report, report_sha256, dbr, label):
     need(isinstance(policy, dict), 'launchd_disabled must be an object')
     variant = policy.get('variant')
     if variant in (S5V_VARIANT, S5Z4_VARIANT, S5Z5_VARIANT, S5Z12_VARIANT,
-                   S5Z23_VARIANT):
+                   S5Z23_VARIANT, S6G_VARIANT):
         expected_policy = S5V_POLICY
         expected_policy_bytes = S5V_POLICY_BYTES
         expected_policy_sha = S5V_POLICY_SHA256
         expected_tree_added = (S5Z5_ADDITIONS
                                if variant in (S5Z5_VARIANT, S5Z12_VARIANT,
-                                              S5Z23_VARIANT) else [])
+                                              S5Z23_VARIANT, S6G_VARIANT) else [])
         expected_tree_changed = ([] if variant in (S5Z4_VARIANT, S5Z5_VARIANT,
-                                                   S5Z12_VARIANT, S5Z23_VARIANT)
+                                                   S5Z12_VARIANT, S5Z23_VARIANT,
+                                                   S6G_VARIANT)
                                  else [WATCHDOG_POLICY_TREE_PATH])
     elif variant is None:
         expected_policy = WATCHDOG_POLICY
@@ -630,6 +740,8 @@ def check_launchd_watchdog_policy(seed, report, report_sha256, dbr, label):
         check_growth_chain(seed, report, label)
     elif variant == S5Z23_VARIANT:
         check_s5z23_chain(seed, report, label)
+    elif variant == S6G_VARIANT:
+        check_s6g_chain(seed, report, label)
     else:
         s5n_growth = report.get('source_raw_sha256') == S5N_SEED_RAW_SHA256
         need(s5n_growth or
@@ -696,7 +808,7 @@ def check_launchd_watchdog_policy(seed, report, report_sha256, dbr, label):
          hashlib.sha256(dbr.read_bytes()).hexdigest(),
          'seed report packed hash does not match the DBRDISK1 file')
     if variant in (S5V_VARIANT, S5Z4_VARIANT, S5Z5_VARIANT, S5Z12_VARIANT,
-                   S5Z23_VARIANT):
+                   S5Z23_VARIANT, S6G_VARIANT):
         need(report.get('apfs_container_bytes') == seed.get('bytes'),
              'S5v/S5z4/S5z5/S5z12/S5z23 container does not match the seed logical size')
         need(report.get('volume_uuid') == seed.get('volume_uuid'),
@@ -773,6 +885,7 @@ DIAGNOSTICS = {
     'emmc-block-3-root-data': 'gta4l-emmc-block=3 gta4l-emmc-windows=1 '
                               'gta4l-emmc-verify=1 gta4l-emmc-dma=1 '
                               'gta4l-emmc-root=1',
+    'emmc-block-3-scratch': 'gta4l-emmc-block=3 gta4l-emmc-scratch=1',
 }
 PARTOBS_DIAGNOSTICS = ('emmc-block-1-partobs', 'emmc-block-3-partobs')
 PARTCMP_DIAGNOSTICS = ('emmc-block-1-partcmp', 'emmc-block-3-partcmp')
@@ -791,6 +904,7 @@ WINDOWS_DIAGNOSTICS = ('emmc-block-3-windows', 'emmc-block-3-verify',
                         'emmc-block-3-vread')
 ROOT_DIAGNOSTICS = ('emmc-block-3-root',)
 ROOT_DATA_DIAGNOSTICS = ('emmc-block-3-root-data',)
+SCRATCH_DIAGNOSTICS = ('emmc-block-3-scratch',)
 PARTITION_DIAGNOSTICS = (PARTOBS_DIAGNOSTICS + PARTCMP_DIAGNOSTICS +
                          PARTREAD_DIAGNOSTICS)
 OBSERVATION_DIAGNOSTICS = (PARTITION_DIAGNOSTICS + DEBLOCK_DIAGNOSTICS +
@@ -807,11 +921,13 @@ def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def set_diagnostic_board(board_text, size_mib, packed=False):
+def set_diagnostic_board(board_text, size_mib, packed=False,
+                         owned_memory_size=None):
     lines = board_text.splitlines(keepends=True)
     section = None
     found_size = False
     found_packed = False
+    found_owned = False
     for index, line in enumerate(lines):
         stripped = line.strip()
         if stripped.startswith('[') and stripped.endswith(']'):
@@ -825,9 +941,16 @@ def set_diagnostic_board(board_text, size_mib, packed=False):
             lines[index] = ('packed_data_ramdisk = true\n' if packed else
                             'packed_data_ramdisk = false\n')
             found_packed = True
+        elif (section == '[payload.adt]' and
+              re.match(r'^owned_memory_size\s*=', stripped)):
+            found_owned = True
+            if owned_memory_size is not None:
+                lines[index] = f'owned_memory_size = "{owned_memory_size}"\n'
     if not found_size or not found_packed:
         raise SystemExit('board.toml lacks [payload] size_mib or '
                          '[payload.adt] packed_data_ramdisk')
+    if owned_memory_size is not None and not found_owned:
+        raise SystemExit('board.toml lacks [payload.adt] owned_memory_size')
     return ''.join(lines)
 
 
@@ -884,6 +1007,9 @@ def main():
     parser.add_argument('--kernel-arg', action='append', default=[],
                         help='extra kernel argument; repeatable')
     parser.add_argument('--payload-size-mib', type=int, default=80)
+    parser.add_argument('--owned-memory-size', metavar='HEX',
+                        help='override [payload.adt] owned_memory_size for '
+                             'this diagnostic payload (e.g. 0x7c000000)')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--manifest', type=Path)
     parser.add_argument('--force', action='store_true')
@@ -899,8 +1025,11 @@ def main():
         assert parsed['payload']['adt']['packed_data_ramdisk'] is False
         packed = tomllib.loads(set_diagnostic_board(board, 80, True))
         assert packed['payload']['adt']['packed_data_ramdisk'] is True
-        print('PASS: diagnostic board forces size_mib=80, raw by default and '
-              'packed on request')
+        owned = tomllib.loads(set_diagnostic_board(
+            board, 80, owned_memory_size='0x7c000000'))
+        assert owned['payload']['adt']['owned_memory_size'] == '0x7c000000'
+        print('PASS: diagnostic board forces size_mib=80, raw by default, '
+              'packed and owned-memory overrides on request')
         return 0
 
     required = ['trust_cache', 'unique_chip_id', 'diagnostic', 'output']
@@ -1125,7 +1254,10 @@ def main():
                                           '__pycache__', '*.pyc'))
         (temp_device / 'board.toml').write_text(
             set_diagnostic_board(board, args.payload_size_mib,
-                                 args.diagnostic in ROOT_DATA_DIAGNOSTICS))
+                                 args.diagnostic in
+                                 (ROOT_DATA_DIAGNOSTICS +
+                                  SCRATCH_DIAGNOSTICS),
+                                 args.owned_memory_size))
         temp_hash = sha(temp_device / 'board.toml')
 
         command = [
@@ -1182,6 +1314,7 @@ def main():
             'source_board_sha256': board_hash,
             'diagnostic_board_sha256': temp_hash,
             'payload_size_mib': args.payload_size_mib,
+            'owned_memory_size': args.owned_memory_size,
             'packed_data_ramdisk': args.diagnostic in ROOT_DATA_DIAGNOSTICS,
             'diagnostic': args.diagnostic,
             'diagnostic_argument': DIAGNOSTICS[args.diagnostic],

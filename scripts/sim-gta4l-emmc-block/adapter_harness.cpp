@@ -16059,6 +16059,260 @@ scenario_windows_write_refused(void)
 	return 0;
 }
 
+#if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
+static void
+store_owner_after_three_polls(void)
+{
+	if ((gta4l_store_owner == nullptr) && (gta4l_test.sleeps >= 3u)) {
+		gta4l_store_owner = g_self;
+		gta4l_test_store_owner_hook = 0;
+	}
+}
+
+static int
+scenario_store_owner_handshake(void)
+{
+	uint32_t waited = 0u;
+	uint64_t first = 0u;
+	const char *why = "";
+
+	gta4l_test_reset();
+	gta4l_store_owner = nullptr;
+	g_store_mode_reported = 0u;
+	g_store_open_call_us = 0u;
+	g_store_open_wait_us = 0u;
+	g_self = new Gta4lEmmcBlock();
+
+	/* Before the driver publishes the windows, the requested resume mode
+	 * must still reach RamBlock as read-write rather than look disabled. */
+	CHECK(native_ufs_store_mode() == 0u);
+	gta4l_test.boot_args = "gta4l-data-persist=3";
+	CHECK(native_ufs_store_mode() == 2u);
+	CHECK(g_store_mode_reported == 3u);
+
+	/* An owner already present costs no sleep. */
+	gta4l_store_owner = g_self;
+	CHECK(gta4l_store_owner_wait(&waited));
+	CHECK(waited == 0u);
+	CHECK(gta4l_test.sleeps == 0u);
+	gta4l_store_owner = nullptr;
+
+	/* The owner appears during the bounded wait. */
+	gta4l_test.sleeps = 0u;
+	gta4l_test_store_owner_hook = store_owner_after_three_polls;
+	CHECK(gta4l_store_owner_wait(&waited));
+	CHECK(waited == 3u * GTA4L_EMMC_STORE_OWNER_POLL_MS);
+	CHECK(gta4l_test.sleeps == 3u);
+	CHECK(gta4l_test_store_owner_hook == nullptr);
+	gta4l_store_owner = nullptr;
+
+	/* The owner never appears: the wait is bounded and refuses. */
+	gta4l_test.sleeps = 0u;
+	CHECK(!gta4l_store_owner_wait(&waited));
+	CHECK(waited == GTA4L_EMMC_STORE_OWNER_WAIT_MS);
+	CHECK(gta4l_test.sleeps ==
+	    GTA4L_EMMC_STORE_OWNER_WAIT_MS / GTA4L_EMMC_STORE_OWNER_POLL_MS);
+
+	/* The refusal is a store failure, never a volatile publish: the open
+	 * says owner timeout instead of returning success without a store. */
+	gta4l_test.sleeps = 0u;
+	CHECK(native_ufs_store_open(8u, &first, &why) == 0);
+	CHECK(strcmp(why, "owner timeout") == 0);
+	CHECK(g_store_open_wait_us != 0u);
+	CHECK(gta4l_test.sleeps ==
+	    GTA4L_EMMC_STORE_OWNER_WAIT_MS / GTA4L_EMMC_STORE_OWNER_POLL_MS);
+
+	/* An owner that appears mid-open reaches storeOpen; this object has no
+	 * live driver, so that is the reason it gives. */
+	gta4l_store_owner = nullptr;
+	gta4l_test.sleeps = 0u;
+	gta4l_test_store_owner_hook = store_owner_after_three_polls;
+	CHECK(native_ufs_store_open(8u, &first, &why) == 0);
+	CHECK(strcmp(why, "no driver") == 0);
+	CHECK(gta4l_test.sleeps == 3u);
+	CHECK(gta4l_test_store_owner_hook == nullptr);
+	gta4l_store_owner = nullptr;
+	return 0;
+}
+
+static int
+scenario_store_adma_write(void)
+{
+	uint8_t source[GTA4L_EMMC_STORE_BLOCK_BYTES];
+	uint32_t index;
+
+	gta4l_test_reset();
+	gta4l_store_owner = nullptr;
+	g_self = new Gta4lEmmcBlock();
+	g_self->gate = IOLockAlloc();
+	CHECK(g_self->gate != nullptr);
+	gta4l_test.descriptor_physical_low = 1;
+	CHECK(g_self->dmaAllocate());
+	g_self->dmaMode = true;
+	gta4l_test_adma_write_source = g_self->dmaBuffer;
+	memset(&g_self->storePlan, 0, sizeof(g_self->storePlan));
+	g_self->storePlan.usable_blocks = 64u;
+	g_self->storePlan.first_block = 0u;
+	g_self->storePlan.blocks = 64u;
+	g_self->storePlan.first_lba = 0x03000000ull;
+	g_self->storePlan.last_lba = g_self->storePlan.first_lba +
+	    g_self->storePlan.blocks *
+	    GTA4L_EMMC_STORE_SECTORS_PER_BLOCK - 1u;
+	g_self->storeArmed = 2u;
+	g_self->storeWriteFailed = false;
+	g_self->storeMultiWrite = true;
+	g_self->storeVerifyValue = 0;
+
+	for (index = 0; index < sizeof(source); index++) {
+		source[index] = (uint8_t)(index * 7u + 0x21u);
+	}
+	CHECK(g_self->storeWrite(0u, 1u, source) == 1);
+	CHECK(gta4l_test_adma_write_calls == 1u);
+	CHECK(memcmp(gta4l_test_adma_write_data, source,
+	    sizeof(source)) == 0);
+
+	/* A failed ADMA transfer latches the store closed before any record
+	 * sector can be written, and later calls must not reach the media. */
+	gta4l_test_adma_write_result = GTA4L_EMMC_ERR_DATA_CRC;
+	CHECK(g_self->storeWrite(1u, 1u, source) == 0);
+	CHECK(g_self->storeWriteFailed);
+	CHECK(gta4l_test_adma_write_calls == 2u);
+	CHECK(g_self->storeWrite(2u, 1u, source) == 0);
+	CHECK(g_self->storeWriteSector(0u, 0u, source) == 0);
+	CHECK(gta4l_test_adma_write_calls == 2u);
+
+	g_self->dmaRelease();
+	IOLockFree(g_self->gate);
+	g_self->gate = nullptr;
+	return 0;
+}
+
+static void
+store_plan_init(Gta4lEmmcBlock *self)
+{
+	memset(&self->storePlan, 0, sizeof(self->storePlan));
+	self->storePlan.usable_blocks = 64u;
+	self->storePlan.first_block = 0u;
+	self->storePlan.blocks = 64u;
+	self->storePlan.first_lba = 0x03000000ull;
+	self->storePlan.last_lba = self->storePlan.first_lba +
+	    self->storePlan.blocks *
+	    GTA4L_EMMC_STORE_SECTORS_PER_BLOCK - 1u;
+	self->storeArmed = 2u;
+	self->storeWriteFailed = false;
+	self->storeMultiWrite = false;
+	self->storeVerifyValue = 0;
+}
+
+static int
+scenario_store_stats_freeze(void)
+{
+	uint8_t source[GTA4L_EMMC_STORE_BLOCK_BYTES];
+
+	memset(source, 0, sizeof(source));
+	gta4l_test_reset();
+	gta4l_store_owner = nullptr;
+	g_self = new Gta4lEmmcBlock();
+	g_self->gate = IOLockAlloc();
+	CHECK(g_self->gate != nullptr);
+	store_plan_init(g_self);
+	gta4l_store_owner = g_self;
+	__atomic_store_n(&g_store_panic_latched, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_store_freeze_drained, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_stats_record_writes, 0u, __ATOMIC_RELEASE);
+	gta4l_test_write_sector_result = GTA4L_EMMC_OK;
+
+	/* The freeze latches first and drains a free gate without sleeping. */
+	gta4l_stats_freeze();
+	CHECK(__atomic_load_n(&g_store_panic_latched, __ATOMIC_ACQUIRE) == 1u);
+	CHECK(__atomic_load_n(&g_store_freeze_drained, __ATOMIC_ACQUIRE) == 1u);
+	CHECK(gta4l_test.sleeps == 0u);
+
+	/* Once frozen, every write refuses before the transport and nothing
+	 * is added to the record count. */
+	CHECK(g_self->storeWrite(0u, 1u, source) == 0);
+	CHECK(g_self->storeWriteSector(0u, 0u, source) == 0);
+	CHECK(gta4l_test_write_sector_calls == 0u);
+	CHECK(gta4l_test_adma_write_calls == 0u);
+	CHECK(__atomic_load_n(&g_stats_record_writes, __ATOMIC_ACQUIRE) == 0u);
+
+	/* A gate held elsewhere times out, reports lk=0, and still returns;
+	 * the latch remains closed. */
+	__atomic_store_n(&g_store_panic_latched, 0u, __ATOMIC_RELEASE);
+	IOLockLock(g_self->gate);
+	gta4l_stats_freeze();
+	CHECK(__atomic_load_n(&g_store_freeze_drained, __ATOMIC_ACQUIRE) == 0u);
+	CHECK(gta4l_test.sleeps == GTA4L_STATS_DRAIN_MS);
+	CHECK(__atomic_load_n(&g_store_panic_latched, __ATOMIC_ACQUIRE) == 1u);
+	IOLockUnlock(g_self->gate);
+
+	IOLockFree(g_self->gate);
+	g_self->gate = nullptr;
+	gta4l_store_owner = nullptr;
+	return 0;
+}
+
+static void
+store_latch_after_first_block(void)
+{
+	if (gta4l_test_write_sector_calls == 8u) {
+		__atomic_store_n(&g_store_panic_latched, 1u, __ATOMIC_RELEASE);
+		gta4l_test_write_sector_hook = nullptr;
+	}
+}
+
+static int
+scenario_store_stats_records(void)
+{
+	uint8_t source[GTA4L_EMMC_STORE_BLOCK_BYTES * 2u];
+
+	memset(source, 0, sizeof(source));
+	gta4l_test_reset();
+	gta4l_store_owner = nullptr;
+	g_self = new Gta4lEmmcBlock();
+	g_self->gate = IOLockAlloc();
+	CHECK(g_self->gate != nullptr);
+	store_plan_init(g_self);
+	gta4l_store_owner = g_self;
+	__atomic_store_n(&g_store_panic_latched, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_stats_record_writes, 0u, __ATOMIC_RELEASE);
+	gta4l_test_write_sector_result = GTA4L_EMMC_OK;
+
+	/* Only a completed record CMD24 counts. */
+	CHECK(g_self->storeWriteSector(0u, 0u, source) == 1);
+	CHECK(gta4l_test_write_sector_calls == 1u);
+	CHECK(__atomic_load_n(&g_stats_record_writes, __ATOMIC_ACQUIRE) == 1u);
+
+	/* A failed CMD24 closes the store and must not count. */
+	gta4l_test_write_sector_result = GTA4L_EMMC_ERR_IO;
+	CHECK(g_self->storeWriteSector(1u, 0u, source) == 0);
+	CHECK(g_self->storeWriteFailed);
+	CHECK(gta4l_test_write_sector_calls == 2u);
+	CHECK(__atomic_load_n(&g_stats_record_writes, __ATOMIC_ACQUIRE) == 1u);
+
+	/* A latch set during the first 4 KiB block stops the second block of
+	 * the same call; slot writes never add to the record count. */
+	g_self->storeWriteFailed = false;
+	gta4l_test_write_sector_calls = 0u;
+	gta4l_test_write_sector_result = GTA4L_EMMC_OK;
+	gta4l_test_write_sector_hook = store_latch_after_first_block;
+	CHECK(g_self->storeWrite(2u, 2u, source) == 0);
+	CHECK(gta4l_test_write_sector_calls == 8u);
+	CHECK(__atomic_load_n(&g_store_panic_latched, __ATOMIC_ACQUIRE) == 1u);
+	CHECK(__atomic_load_n(&g_stats_record_writes, __ATOMIC_ACQUIRE) == 1u);
+
+	/* A latched record write stays off the transport and out of rk. */
+	CHECK(g_self->storeWriteSector(4u, 0u, source) == 0);
+	CHECK(gta4l_test_write_sector_calls == 8u);
+	CHECK(__atomic_load_n(&g_stats_record_writes, __ATOMIC_ACQUIRE) == 1u);
+
+	IOLockFree(g_self->gate);
+	g_self->gate = nullptr;
+	gta4l_store_owner = nullptr;
+	return 0;
+}
+#endif /* XNU_NATIVE_RAM_BLOCK */
+
 static int
 scenario_windows_verify_fail_closed(void)
 {
@@ -17293,6 +17547,12 @@ static const struct scenario_entry scenarios[] = {
 	{ "windows-write-refused", scenario_windows_write_refused },
 	{ "windows-retain-balance", scenario_windows_retain_balance },
 	{ "windows-verify-fail-closed", scenario_windows_verify_fail_closed },
+#if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
+	{ "store-owner-handshake", scenario_store_owner_handshake },
+	{ "store-adma-write", scenario_store_adma_write },
+	{ "store-stats-freeze", scenario_store_stats_freeze },
+	{ "store-stats-records", scenario_store_stats_records },
+#endif
 	{ "verify-format", scenario_verify_format },
 	{ "windows-read", scenario_windows_read },
 	{ "windows-apfs", scenario_windows_apfs },

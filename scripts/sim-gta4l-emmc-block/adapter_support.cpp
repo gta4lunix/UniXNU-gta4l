@@ -4,6 +4,10 @@
 
 #include "Gta4lEmmcBlockTestSupport.h"
 
+#if defined(GTA4L_EMMC_BLOCK_HOST_TEST)
+volatile uint64_t native_ram_block_bytes = 0;
+#endif
+
 gta4l_test_state gta4l_test;
 static uint8_t gta4l_test_table_shadow[GTA4L_EMMC_BLOCK_DMA_TABLE_BYTES];
 static uint8_t gta4l_test_buffer_shadow[
@@ -21,6 +25,14 @@ gta4l_test_width_sample_fn gta4l_test_width_hook;
 gta4l_test_windows_media_fn gta4l_test_windows_media_hook;
 gta4l_test_windows_read_fn gta4l_test_windows_read_hook;
 gta4l_test_windows_start_fn gta4l_test_windows_start_hook;
+gta4l_test_store_owner_fn gta4l_test_store_owner_hook;
+int gta4l_test_adma_write_result;
+uint32_t gta4l_test_adma_write_calls;
+uint8_t *gta4l_test_adma_write_source;
+uint8_t gta4l_test_adma_write_data[4096];
+int gta4l_test_write_sector_result;
+uint32_t gta4l_test_write_sector_calls;
+gta4l_test_write_sector_fn gta4l_test_write_sector_hook;
 uint32_t gta4l_test_detach_count;
 gta4l_test_widthhold_sample_fn gta4l_test_widthhold_hook;
 gta4l_test_speed_sample_fn gta4l_test_speed_hook;
@@ -67,6 +79,15 @@ gta4l_test_reset(void)
 	    sizeof(gta4l_test_buffer_shadow));
 	gta4l_test.reporter_start_result = 0;
 	gta4l_test.watchdog_start_result = 0;
+	gta4l_test_store_owner_hook = 0;
+	gta4l_test_adma_write_result = 0;
+	gta4l_test_adma_write_calls = 0u;
+	gta4l_test_adma_write_source = 0;
+	memset(gta4l_test_adma_write_data, 0,
+	    sizeof(gta4l_test_adma_write_data));
+	gta4l_test_write_sector_result = GTA4L_EMMC_ERR_UNSUPPORTED;
+	gta4l_test_write_sector_calls = 0u;
+	gta4l_test_write_sector_hook = 0;
 	gta4l_test.thread_start_fail_at = -1;
 	gta4l_test.thread_start_fail_result = 0;
 	gta4l_test.lock_alloc_fail = 0;
@@ -1298,6 +1319,38 @@ gta4l_emmc_recover_width_and_timing(struct gta4l_emmc_host *host,
 	return rc;
 }
 
+/* DDR52 start-path hooks. The block scenarios do not enter the DDR test, and
+ * the store-owner handshake stops before any transfer; keep the link surface
+ * explicit instead of pulling the controller core into this harness. */
+uint8_t
+gta4l_emmc_read_host_control2(const struct gta4l_emmc_host *host)
+{
+	(void)host;
+	return 0u;
+}
+
+int
+gta4l_emmc_set_ddr52(struct gta4l_emmc_host *host,
+    struct gta4l_emmc_ddr_result *result)
+{
+	(void)host;
+	if (result != 0) {
+		memset(result, 0, sizeof(*result));
+	}
+	return GTA4L_EMMC_ERR_UNSUPPORTED;
+}
+
+int
+gta4l_emmc_clear_ddr52(struct gta4l_emmc_host *host,
+    struct gta4l_emmc_ddr_result *result)
+{
+	(void)host;
+	if (result != 0) {
+		memset(result, 0, sizeof(*result));
+	}
+	return GTA4L_EMMC_ERR_UNSUPPORTED;
+}
+
 IOMemoryDescriptor *
 IOMemoryDescriptor::withAddress(void *address, UInt64 length, int direction)
 {
@@ -1344,6 +1397,9 @@ IOMemoryDescriptor::getPhysicalSegment(IOByteCount offset, IOByteCount *length,
 		    (*length > 1u)) {
 			*length = 1;
 		}
+	}
+	if (gta4l_test.descriptor_physical_low != 0) {
+		return (IOPhysicalAddress)(0x10000000u + offset);
 	}
 	return (IOPhysicalAddress)(uintptr_t)
 	    (static_cast<uint8_t *>(address_) + offset);

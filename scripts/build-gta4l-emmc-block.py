@@ -92,6 +92,12 @@ SOURCES = [
         'record': POLICY_RECORD,
     },
     {
+        'source': DEVICE / 'Gta4lEmmcStore.c',
+        'header': DEVICE / 'Gta4lEmmcStore.h',
+        'object': OUT / 'Gta4lEmmcStore.o',
+        'record': POLICY_RECORD,
+    },
+    {
         'source': DEVICE / 'Gta4lEmmcBlock.cpp',
         'header': DEVICE / 'Gta4lEmmcBlock.h',
         'object': OUT / 'Gta4lEmmcBlockCpp.o',
@@ -300,6 +306,36 @@ def check_archive_imports(undefined):
         # kernel import; the symbol exists only in the kernel being built,
         # not in the candidate kernel used for the archive import check.
         if name.lstrip('_') == 'gta4l_s5z26_probe_line':
+            continue
+        # Phase 0: RamBlock exports these timing counters and is linked into
+        # the kernel being built, after this archive.
+        if name.lstrip('_') in (
+            'native_ram_block_read_bytes',
+            'native_ram_block_write_bytes',
+            'native_ram_block_lock_wait_ns',
+            'native_ram_block_lock_hold_ns',
+            'native_ram_block_lock_hold_max_ns',
+            'native_ram_block_read_lock_wait_ns',
+            'native_ram_block_write_lock_wait_ns',
+            'native_ram_block_read_lock_max_ns',
+            'native_ram_block_write_lock_max_ns',
+            'native_ram_block_read_waits',
+            'native_ram_block_write_waits',
+            'native_ram_block_read_wait_1ms',
+            'native_ram_block_read_wait_10ms',
+            'native_ram_block_read_wait_100ms',
+            'native_ram_block_read_lock_hold_max_ns',
+            'native_ram_block_write_lock_hold_max_ns',
+            'native_ram_block_gate_handoffs',
+            'native_ram_block_read_wait_handoffs_max',
+            'native_ram_block_writer_deferrals',
+            'native_ram_block_writer_deferral_timeouts',
+            'native_ram_block_write_hold_100ms',
+            'native_ram_block_reader_streak_hits',
+            'native_ram_block_gate_lost_wakeups',
+            'native_ram_block_reader_queue_max',
+            'native_ram_block_writer_queue_max',
+            'native_data_persist_state'):
             continue
         checked.add(name.lstrip('_'))
     missing = sorted(checked - kernel_exports)

@@ -5,7 +5,9 @@
 Read-only: disassembles an XNU kernel.macho and reports the stack frames on the
 verified-read chain. Fails if verifiedWindowRead or its callees still call
 IOMemoryDescriptor::withAddress / prepare / wireVirtual, or if the compiled
-verifiedWindowRead frame is no smaller than the S5z12 frame (416 bytes).
+verifiedWindowRead frame is no smaller than the S5z12 frame (416 bytes). It also
+bounds the persistent-Data mount chain (attachStore, store open, GPT check and
+the block transport) so page-sized stack buffers cannot return.
 
 No device operation.
 """
@@ -16,6 +18,16 @@ import subprocess
 from pathlib import Path
 
 MAX_FRAME = 415
+STORE_FRAMES = {
+    '__ZN14NativeRamBlock11attachStoreEv': 1024,
+    '__ZN14Gta4lEmmcBlock9storeOpenEyPyPPKc': 3072,
+    '__ZN14Gta4lEmmcBlock14storeVerifyGptEv': 1536,
+    '_native_ufs_store_open': 3072,
+    '_gta4l_emmc_read_block': 2048,
+    '_gta4l_emmc_read_ext_csd': 2048,
+    '_gta4l_emmc_write_sector': 2048,
+}
+STORE_CHAIN_BYTES = 8192
 WIRING_SYMBOLS = ('withAddress', 'wireVirtual', 'prepare', 'vm_map_create_upl',
                   'vm_object_iopl_request', 'kalloc_type', 'zalloc_item')
 
@@ -40,9 +52,13 @@ def frame_size(kernel, address):
         '/usr/bin/llvm-objdump', '-d',
         f'--start-address=0x{address:x}', f'--stop-address=0x{address + 0x40:x}',
         str(kernel)], text=True, errors='replace')
-    subs = re.findall(r'sub\s+sp,\s*sp,\s*#(0x[0-9a-f]+|\d+)', output)
+    subs = re.findall(
+        r'sub\s+sp,\s*sp,\s*#(0x[0-9a-f]+|\d+)(?:,\s*lsl\s*#(\d+))?', output)
     stps = re.findall(r'stp\s+[^,]+,\s*[^,]+,\s*\[sp,\s*#-(0x[0-9a-f]+|\d+)\]!', output)
-    return sum(int(x, 0) for x in subs[:2]) + sum(int(x, 0) for x in stps[:2])
+    total = 0
+    for value, shift in subs[:2]:
+        total += int(value, 0) << (int(shift) if shift else 0)
+    return total + sum(int(x, 0) for x in stps[:2])
 
 
 def function_range(rows, address):
@@ -128,6 +144,29 @@ def main():
     peak = sum(report['frames'].values())
     report['chain_bytes'] = peak
     print(f'chain sum (informational, not simultaneous): {peak} B')
+
+    # The persistent Data mount runs attachStore -> native_ufs_store_open ->
+    # storeOpen -> storeVerifyGpt -> the block transport on one 16 KiB kernel
+    # stack. A page-sized local here overflows it before any store write.
+    store = {}
+    for name, limit in STORE_FRAMES.items():
+        if name not in by_name:
+            report['blame'].append('missing symbol: ' + name)
+            report['pass'] = False
+            continue
+        size = frame_size(args.kernel, by_name[name])
+        store[name] = size
+        print(f'  {size:5d} B  {name} (limit {limit})')
+        if size > limit:
+            report['blame'].append(f'{name} frame {size} > {limit}')
+            report['pass'] = False
+    report['store_frames'] = store
+    total = sum(store.values())
+    report['store_chain_bytes'] = total
+    print(f'store chain sum: {total} B (limit {STORE_CHAIN_BYTES})')
+    if total > STORE_CHAIN_BYTES:
+        report['blame'].append(f'store chain {total} > {STORE_CHAIN_BYTES}')
+        report['pass'] = False
 
     if report['blame']:
         for line in report['blame']:

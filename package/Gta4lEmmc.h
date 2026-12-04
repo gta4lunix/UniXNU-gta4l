@@ -59,6 +59,7 @@ extern "C" {
 #define GTA4L_EMMC_REG_CORE_VENDOR_SPEC3   0x250u
 /* The v5 offset table uses 0x25c for controllers with minor >= 0x49
  * (updated_ddr_cfg in Linux sdhci-msm). gta4l reports minor 0x72. */
+#define GTA4L_EMMC_REG_CORE_DLL_CONFIG_2   0x254u
 #define GTA4L_EMMC_REG_CORE_DDR_CONFIG     0x25Cu
 #define GTA4L_EMMC_REG_CORE_PWRCTL_STATUS  0x240u
 #define GTA4L_EMMC_REG_CORE_PWRCTL_MASK    0x244u
@@ -96,10 +97,20 @@ extern "C" {
  * SDHCI_DATA_AVAILABLE, sdhci.h:89). A read must check this bit before
  * draining the buffer port; BRR can stay latched after the FIFO is empty. */
 #define GTA4L_EMMC_PRESENT_BUFFER_READ_READY 0x00000800u
+/* SDHCI Buffer Write Enable: the controller can accept a whole buffer block.
+ * Linux checks this once per block in sdhci_transfer_pio(), not per word.
+ * This port keeps a per-word check because the controller has latched BWR
+ * mid-block on this hardware. */
+#define GTA4L_EMMC_PRESENT_BUFFER_WRITE_READY 0x00000400u
 
 /* Host Control 2 (0x3E). Preserve the reserved and vendor fields and change
  * only the UHS/tuning/1.8 V signalling fields. */
 #define GTA4L_EMMC_HOST_CONTROL2_UHS_MASK  0x0007u
+#define GTA4L_EMMC_HOST_CONTROL2_UHS_DDR50 0x0004u
+/* Linux sdhci-msm DDR setup: the core DDR config is restored to its POR
+ * value and DDR calibration is enabled before the DDR clock. */
+#define GTA4L_EMMC_DDR_CONFIG_POR          0x80040873u
+#define GTA4L_EMMC_DDR_CAL_EN              0x00000001u
 #define GTA4L_EMMC_HOST_CONTROL2_VDD_180   0x0008u
 #define GTA4L_EMMC_HOST_CONTROL2_TUNING    0x0040u
 
@@ -141,6 +152,11 @@ extern "C" {
  * card clock is <= 400 kHz. Samsung's sdhci.c applies 40 us for the same
  * vendor version; the old timer storm stretched every gap and hid this. */
 #define GTA4L_EMMC_LOW_CLK_SETTLE_US          40u
+#define GTA4L_EMMC_LOW_CLK_HZ             400000u
+#define GTA4L_EMMC_HS_CLOCK_HZ          50000000u
+/* DDR52: the controller runs at 2x the card clock, so the RCG is 100 MHz
+ * and the card sees 50 MHz on both edges (100 MT/s). */
+#define GTA4L_EMMC_HS_DDR_CLOCK_HZ     100000000u
 /* CMD6 is sent as R1, so CC can precede the card's DAT0 busy indication. Let
  * the card enter the busy state before the DAT0 wait and the readback. */
 #define GTA4L_EMMC_CMD6_SETTLE_US           1000u
@@ -192,6 +208,7 @@ extern "C" {
 /* Transfer-mode fields. */
 #define GTA4L_EMMC_TM_DMA_EN               0x0001u
 #define GTA4L_EMMC_TM_BLOCK_COUNT_EN       0x0002u
+#define GTA4L_EMMC_TM_AUTO_CMD12            0x0004u
 #define GTA4L_EMMC_TM_READ                 0x0010u
 #define GTA4L_EMMC_TM_MULTI                0x0020u
 
@@ -247,6 +264,14 @@ extern "C" {
 #define GTA4L_EMMC_RCG_50M_N               0x00000000u
 #define GTA4L_EMMC_RCG_50M_D               0x00000000u
 
+/* 100 MHz direct-divided row for DDR52: pinned
+ * `F(100000000, P_GPLL0_OUT_AUX2, 3, 0, 0)`, source select 2, divider
+ * field 5, M/N/D zero. The controller halves it for the card. */
+#define GTA4L_EMMC_RCG_100M_CFG            0x00000205u
+#define GTA4L_EMMC_RCG_100M_M              0x00000000u
+#define GTA4L_EMMC_RCG_100M_N              0x00000000u
+#define GTA4L_EMMC_RCG_100M_D              0x00000000u
+
 /* The UEFI-derived active SDC1 pad configuration. */
 #define GTA4L_EMMC_SDC1_PAD_ACTIVE         0x00009FE4u
 
@@ -257,8 +282,20 @@ extern "C" {
 #define GTA4L_EMMC_CLOCK_TIMEOUT_US        150000u
 #define GTA4L_EMMC_POWER_TIMEOUT_US        500000u
 #define GTA4L_EMMC_CMD_TIMEOUT_US          1000000u
+/* Busy wait after a write or a mode switch: Linux uses a 10 s software
+ * timeout for eMMC write-busy (block.c MMC_BLK_TIMEOUT_MS) because internal
+ * GC/erase stalls can exceed 1 s. Ordinary command timeouts stay at 1 s. */
+#define GTA4L_EMMC_WRITE_TIMEOUT_US       10000000u
 #define GTA4L_EMMC_CMD1_ATTEMPT_US         100000u
 #define GTA4L_EMMC_CMD13_ATTEMPT_US        100000u
+/* A status read may miss its command completion without the card or the
+ * media being in doubt. Retry only consecutive command timeouts, and only
+ * within the existing status-poll budget; other errors stay terminal. */
+#define GTA4L_EMMC_CMD13_MAX_TIMEOUTS      3u
+/* Linux __mmc_poll_for_busy starts at 32 us and doubles to 32 ms. The old
+ * fixed 1 ms sleep was paid on every sector even when the card was ready. */
+#define GTA4L_EMMC_CMD13_MIN_DELAY_US      32u
+#define GTA4L_EMMC_CMD13_MAX_DELAY_US   32000u
 #define GTA4L_EMMC_DATA_TIMEOUT_US         1000000u
 /* One bounded secondary window after an error-free data-bound expiry: ready
  * blocks are drained and TC is re-checked. It is reported separately so an
@@ -312,8 +349,13 @@ extern "C" {
 #define GTA4L_EMMC_CMD17                   17u
 #define GTA4L_EMMC_CMD18                   18u
 #define GTA4L_EMMC_CMD19                   19u
+#define GTA4L_EMMC_CMD23                   23u
+#define GTA4L_EMMC_CMD24                   24u
+#define GTA4L_EMMC_CMD25                   25u
 
 #define GTA4L_EMMC_BLOCK_BYTES             512u
+/* One CMD25 data phase is bounded to one 4 KiB store page slot. */
+#define GTA4L_EMMC_MAX_MULTI_BLOCKS        8u
 #define GTA4L_EMMC_OCR_VALUE               0x40FF8080u
 #define GTA4L_EMMC_DEFAULT_RCA             1u
 #define GTA4L_EMMC_EXT_CSD_BYTES           512u
@@ -354,6 +396,13 @@ extern "C" {
 #define GTA4L_EMMC_BUS_TEST_PATTERN_8_1    0xAAu
 #define GTA4L_EMMC_EXT_CSD_DATA_SECTOR_SIZE_OFF 61u
 #define GTA4L_EMMC_EXT_CSD_PARTITION_CONFIG_OFF 179u
+#define GTA4L_EMMC_EXT_CSD_CACHE_CTRL_OFF  32u
+/* Device and reliable-write properties used by the DDR/multi-block plan:
+ * DEVICE_TYPE (196), WR_REL_PARAM (166), WR_REL_SET (167), REL_WR_SEC_C (222). */
+#define GTA4L_EMMC_EXT_CSD_WR_REL_PARAM_OFF 166u
+#define GTA4L_EMMC_EXT_CSD_WR_REL_SET_OFF   167u
+#define GTA4L_EMMC_EXT_CSD_DEVICE_TYPE_OFF  196u
+#define GTA4L_EMMC_EXT_CSD_REL_WR_SEC_C_OFF 222u
 #define GTA4L_EMMC_EXT_CSD_HS_TIMING_OFF   185u
 #define GTA4L_EMMC_EXT_CSD_SEC_COUNT_OFF   212u
 #define GTA4L_EMMC_EXT_CSD_REV_OFF         192u
@@ -400,6 +449,9 @@ extern "C" {
  * controller code is -25.) */
 #define GTA4L_EMMC_ERR_DEADLINE          -25
 #define GTA4L_EMMC_ERR_ADMA               -26
+/* CMD23 (SET_BLOCK_COUNT) was refused; no data was transferred, so the caller
+ * may retry the block with single-sector CMD24. */
+#define GTA4L_EMMC_ERR_NO_CMD23           -27
 
 /* Diagnostic event codes passed to the log callback. */
 #define GTA4L_EMMC_LOG_RESET              1u
@@ -548,6 +600,7 @@ struct gta4l_emmc_host {
 	uint32_t mci_version;
 	uint8_t  ext_csd_rev;
 	uint8_t  bus_width;
+	uint32_t clock_hz;       /* card clock currently programmed by this driver */
 	uint8_t  partition_config;
 	uint8_t  data_sector_size_code;
 	uint8_t  data_sector_size_4k;
@@ -564,6 +617,14 @@ struct gta4l_emmc_host {
 	uint32_t fail_present;   /* raw present state before clear */
 	uint32_t fail_response[4]; /* raw RESPONSE0..3 before clear */
 	uint32_t fail_step;      /* last_step when the failure was recorded */
+	/* CMD24 diagnostic only: 0 = command, 1 = buffer feed, 2 = completion
+	 * wait, 3 = card-status wait. write_fed counts buffer words queued for
+	 * the last sector. */
+	uint32_t write_phase;
+	uint32_t write_fed;
+	/* Last CMD13 readiness poll: submitted commands and command timeouts. */
+	uint32_t cmd13_attempts;
+	uint32_t cmd13_timeouts;
 	uint32_t cmd1_attempts;  /* CMD1 attempts in the last card_ready call */
 	uint32_t cmd1_timeouts;  /* CMD1 attempts that returned a timeout */
 	uint32_t cmd1_response[4]; /* raw RESPONSE0..3 after a ready CMD1 */
@@ -769,6 +830,21 @@ int gta4l_emmc_init(struct gta4l_emmc_host *host);
 int gta4l_emmc_read_block(struct gta4l_emmc_host *host, uint64_t block,
     void *buffer);
 
+/* One 512-byte PIO media write (CMD24). The caller must have authorized the
+ * absolute LBA against the fixed Data-store plan and confirmed that the card
+ * write cache is off. Success requires a clean R1, the complete data phase
+ * and a CMD13 TRAN + READY_FOR_DATA confirmation. */
+int gta4l_emmc_write_sector(struct gta4l_emmc_host *host, uint32_t lba,
+    const void *buffer);
+
+/* `blocks` (1..GTA4L_EMMC_MAX_MULTI_BLOCKS) 512-byte sectors in one data
+ * phase: CMD23 SET_BLOCK_COUNT, then CMD25 WRITE_MULTIPLE_BLOCK, then CMD13
+ * TRAN. On a CMD23 refusal no data was sent and the caller may retry with
+ * gta4l_emmc_write_sector; any later failure leaves the block possibly
+ * partial and must latch the store closed. */
+int gta4l_emmc_write_blocks(struct gta4l_emmc_host *host, uint32_t lba,
+    uint32_t blocks, const void *buffer);
+
 /* Open-ended multi-block PIO read with an explicit CMD12 stop. `count` is
  * the number of 512-byte blocks; `buffer` must hold count * 512 bytes. */
 int gta4l_emmc_read_multi(struct gta4l_emmc_host *host, uint64_t start_lba,
@@ -818,8 +894,20 @@ struct gta4l_emmc_adma_result {
 	uint32_t command_adma_address;
 };
 
-int gta4l_emmc_read_multi_adma(struct gta4l_emmc_host *host,
+int
+gta4l_emmc_read_multi_adma(struct gta4l_emmc_host *host,
     uint64_t start_lba, uint32_t count, uint32_t desc_address,
+    uint32_t desc_bytes, struct gta4l_emmc_adma_result *result);
+
+/* Polled 32-bit ADMA2 write of `blocks` sectors, bounded by CMD23 exactly
+ * like gta4l_emmc_write_blocks(). The descriptor table and bounce buffer are
+ * caller-owned and must already be in 32-bit physical memory; the caller
+ * validates and cleans both before the transfer. A CMD23 refusal sends no
+ * data and returns GTA4L_EMMC_ERR_NO_CMD23 so the caller may retry with
+ * CMD24; any later failure may have written part of the range and must stay
+ * latched closed. */
+int gta4l_emmc_write_blocks_adma(struct gta4l_emmc_host *host,
+    uint32_t lba, uint32_t blocks, uint32_t desc_address,
     uint32_t desc_bytes, struct gta4l_emmc_adma_result *result);
 
 /* Read the 512-byte EXT_CSD into `buffer`. */
@@ -1000,6 +1088,41 @@ int gta4l_emmc_bus_test_reset_drain(struct gta4l_emmc_host *host,
  * SDCC1 APPS source configuration, because CLOCK_CONTROL carries only the
  * enable/stable bits and cannot name the card clock. `timing` is the value
  * requested (0 legacy, 1 high speed). */
+/* DDR52 switch: CMD6 BUS_WIDTH=6 at 50 MHz SDR 8-bit, UHS_DDR50 in
+ * HOST_CONTROL2, then the 100 MHz core clock; the post-switch EXT_CSD read
+ * proves the DDR data path. A failure reverts to 50 MHz SDR 8-bit and sets
+ * `reverted`; `reverted == 0` after an error means the bus state is unknown
+ * and the caller must fail closed. */
+struct gta4l_emmc_ddr_result {
+	uint32_t bus_before;    /* driver bus mode before the switch */
+	uint32_t bus_after;     /* driver bus mode after the switch/revert */
+	uint32_t host2_before;  /* HOST_CONTROL2 before the timing change */
+	uint32_t host2_after;   /* HOST_CONTROL2 after the timing change */
+	uint32_t rcg_before;    /* GCC APPS CFG before the clock change */
+	uint32_t rcg_after;     /* GCC APPS CFG after the clock change */
+	uint32_t clock;         /* CLOCK_CONTROL after the clock change */
+	uint32_t switch_status; /* CMD6 R1 status */
+	int      switch_result; /* OK, a command/status error or ERR_TIMING */
+	int      clock_result;  /* OK or ERR_CLOCK */
+	int      verify_result; /* OK or the post-switch read/byte-183 error */
+	uint32_t ddr_cfg_before;/* CORE_DDR_CONFIG before the DDR setup */
+	uint32_t dll2_before;   /* CORE_DLL_CONFIG_2 before the DDR setup */
+	uint8_t  reverted;      /* 1 = proved back at 50 MHz SDR 8-bit */
+};
+
+int gta4l_emmc_set_ddr52(struct gta4l_emmc_host *host,
+    struct gta4l_emmc_ddr_result *result);
+
+/* Leave DDR for the verified 50 MHz SDR 8-bit bus. Reads its own read-only
+ * property baseline first, clears HOST_CONTROL2, restores the DDR config,
+ * returns to 50 MHz, writes CMD6 BUS_WIDTH=2, and proves the result with a
+ * read. */
+int gta4l_emmc_clear_ddr52(struct gta4l_emmc_host *host,
+    struct gta4l_emmc_ddr_result *result);
+
+/* HOST_CONTROL2 as the controller holds it, for the stats header. */
+uint8_t gta4l_emmc_read_host_control2(const struct gta4l_emmc_host *host);
+
 struct gta4l_emmc_hs_result {
 	uint32_t timing;        /* requested byte-185 value (0 or 1) */
 	uint32_t hs_before;     /* byte 185 read before the switch */

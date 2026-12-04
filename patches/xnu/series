@@ -198,3 +198,8 @@ gta4l-s5z37-readahead.patch
 # probe is inert unless gta4l-touch=1, and HID publication stays compiled in
 # but off until gta4l-touch-hid=1.
 gta4l-himax-touch.patch
+# Canary: opt-in gta4l-data-canary=1 writes and fsyncs one fixed 4 KiB file
+# under /private/var/db after the owner Data mount and before launchd;
+# =2 reads it and appends cn=<state>/<errno> to the panic summary. Absent
+# the argument the summary is byte-identical to before.
+gta4l-data-canary.patch

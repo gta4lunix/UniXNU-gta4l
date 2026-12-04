@@ -1,0 +1,147 @@
+# gta4l brightness audit
+
+Status: host-only, read-only audit of the stock device tree, the stock panel
+XML files and the stock `DisplayDxe` binary `[S]`. No driver, probe or image
+was added or run. **No hardware result exists**: the backlight has never been
+driven or measured on the tablet `[U]`.
+
+Markers: `[S]` read in a pinned source, DT, XML or disassembly; `[C]`
+conclusion from `[S]` with its condition stated; `[H]` hardware confirmed
+(none yet); `[U]` unresolved.
+
+## 1. Inputs
+
+| Input | Identity |
+| --- | --- |
+| Port files | `porting.toml` (display area), `docs/hardware.md`, `docs/touch.md`, `board.toml` |
+| Live stock FDT | `device-dump/private/gta4l-dump/live.dts` (private, not tracked) |
+| Stock DTBO entry 13 | `device-dump/private/gta4l-dump/dtbo/entry13.dtb` (carries the `djn_jdi` panel node) |
+| Mu-Silicium platform | `Platforms/Samsung/gta4lPkg/gta4l.dsc`, `Include/DXE.inc`, `Include/RAW.inc`, `SiliciumPkg/Drivers/SimpleFbDxe/SimpleFb.c` |
+| Stock panel XML | `Binaries/gta4l/RawFiles/Panel_*.xml` (15 gta4l panels plus Qualcomm reference panels) |
+| `DisplayDxe.efi` | SHA-256 `f0a803c58166ccfc19b585f197e1a7d52e0cb411a6d9e002d8af8146715e2780` |
+| Linux reference (behaviour only, no code copied) | `limonabisi/linux-gta4l` `cf5f763f0ef8a5b4d8bb4163833cba1160c51894` board DTS and `sm6115.dtsi`; LineageOS board overlay |
+| UniXNU guide | `docs/porting/display.md` of the UniXNU checkout (brightness interface) |
+
+## 2. There is no callable bootloader backlight path
+
+- `gta4l.dsc` sets `USE_CUSTOM_DISPLAY_DRIVER = 0`, so the firmware volume
+  contains `SimpleFbDxe`, not the stock `DisplayDxe` `[S]`.
+- `SimpleFb.c` only publishes a GOP over the "Display Reserved" region
+  (1200x2000, 32 bpp). It touches no MDSS, DSI, PMIC or backlight register
+  `[S]`.
+- The stock XBL/ABL ran `DisplayDxe`, which powered the panel, ran the panel
+  XML init sequence and left continuous-splash scanout running `[C]`. That is
+  the state the port inherits.
+- In the stock `DisplayDxe`, the per-panel brightness-level function (around
+  `0x14250`) only acts when the XML backlight type is 1 (PMIC PWM) and returns
+  success without writing otherwise. The fitted panel has type 3 (DSI), so
+  even stock UEFI sets the boot brightness only through the static init
+  sequence `[S]`.
+- UEFI boot services are gone once XNU runs. "Brightness through the
+  bootloader backlight path" is therefore a proposal, not an interface: the
+  XNU side must drive the hardware itself `[C]`.
+
+## 3. Fitted panel: `hx83102e_djn_jdi`
+
+The command line in the live FDT names `qcom,mdss_dsi_hx83102e_djn_jdi_video`
+`[S]`.
+
+### Hardware path: DSI DCS
+
+- Live FDT: `bl-pmic-control-type = "bl_ctrl_dcs"`, `bl-inverted-dbv`,
+  `bl-min-level = 0x2d`, `bl-max-level = 0xfff`, `brightness-max-level = 0xff`,
+  `brightness-default-level = 0x83` `[S]`.
+- Panel XML: `BacklightType 3`, `BacklightBitWidth 12`, and the init sequence
+  contains `39 51 07 FF` (display brightness), `15 53 2C` (control display:
+  brightness control, dimming and backlight on) and `39 C9 00 0E 10`
+  (controller-specific PWM/CABC setup) before sleep-out and display-on `[S]`.
+- So the brightness is a MIPI DCS write on DSI controller 0. The panel
+  controller derives the LED driver's PWM from it `[C]`.
+
+### Paths that are not used
+
+- PMIC PWM: the PM6125 PWM node is referenced only by Qualcomm reference
+  panels (`td4330`), not by any gta4l panel. The PMI632 LPG drives only the
+  three status LEDs `[S]`.
+- PMIC WLED: only the unused reference panel `nt36525_truly` selects it `[S]`.
+- External backlight IC: none of the I2C buses in the live FDT carries one
+  (devices found: audio amplifiers, charger and PMIC helpers, codec switch,
+  NFC, fuel gauge, an unused touch node) `[S]`.
+- Separate backlight-enable GPIO: no gta4l panel declares one (only the
+  reference `td4330` does) `[S]`.
+
+### Enable sequencing and what firmware leaves running
+
+- Rails: panel I/O from PM6125 L9 plus TLMM GPIO 71 (vcc, active high);
+  LAB/IBB from the PMI632 LCDB (about +/-6 V); DSI 1.2 V from PM6125 L18 `[S]`.
+- Panel reset is TLMM GPIO 81 with sequence `1 5 0 2 1 55` (values in ms).
+  **It must not be toggled** while the GOP scanout has to survive `[C]`.
+- Panel init, including sleep-out (120 ms wait) and display-on (20 ms wait),
+  is performed by stock XBL before handoff `[S]/[C]`. Because `0x53` and `0xC9`
+  are set there, a later brightness change should only need DCS `0x51` `[C]`.
+
+### Range and wire format
+
+- Boot level `0x07ff`; DT range `0x2d` to `0xfff`. Minimum visible level on
+  this unit is not measured `[U]`.
+- `bl-inverted-dbv` is, in the Qualcomm display driver, a byte swap of the
+  16-bit value before the DCS write (high byte first on the wire). It is not a
+  luminance inversion. The stock init bytes `39 51 07 FF` for `0x07ff` match
+  that reading `[S]/[C]`.
+
+### Display controller handoff
+
+- MDSS `0x05e00000`, DSI 0 controller `0x05e94000` (size `0x400`), DSI PHY and
+  PLL from `0x05e94400`, display clock controller `0x05f00000`. Video mode,
+  4 lanes, 1200x2000 at 60 Hz (hfp 20, hbp 20, hpw 12, vfp 70, vbp 38,
+  vpw 8), non-burst sync event, software DMA trigger `[S]`.
+- Not known: the live DSI and display-clock register state at XNU entry; how
+  to inject a command during active video mode (low-power versus high-speed
+  during blanking, command FIFO versus DMA, and SMMU state if DMA); whether a
+  brightness read-back over bus turnaround works `[U]`.
+
+## 4. Panel variants
+
+All 15 gta4l panels use `bl_ctrl_dcs` and DSI scanout; none uses PWM, WLED or an
+I2C IC `[S]`. They differ in the DBV encoding and limits, so the path must not
+be assumed identical:
+
+| Family | Panels | DBV flag | Min | Max | Init brightness bytes |
+| --- | --- | --- | --- | --- | --- |
+| Himax HX83102E | `djn_jdi`, `inx_fhd`, `txd_inx`, `hlt_auo`, `txd_auo`, `txd_auo_al`, `lide_hsd`, `tianma_tianma_al` | `bl-inverted-dbv` | `0x2d` | `0xfff` | `51 07 FF`, `53 2C`, `C9 00 0E 10` (`tianma_tianma_al`: `C9 00 0E 00`) |
+| Novatek NT36523 | `lce_panda`, `hlt_auo`, `lide_hsd`, `txd_inx` | `bl-inverted-dbv` | `0x2d` | `0xfff` | `51 07 FF`, `53 2C` (some also `51 34`, `53 34/00/56/72` earlier) |
+| FocalTech FT8201AB | `lide_hsd`, `tianma_tianma` | `bl-ft8201ab-dbv` (different encoding) | `0x32` | `0xfff` | `51 FF 0F`, `53 2C` |
+| Himax HX83102 | `inx_fhd` | none in the DT | `0x01` | `0xfff` | `51 0F FF`, `53 2C`, `C9 04 0E 10` |
+
+- The FT8201AB bytes `FF 0F` for `0xfff` do not show the packing of a
+  sub-maximum value (nibble split versus little endian); that needs the vendor
+  source or a hardware write `[U]`.
+- HX83102 `inx_fhd` has no inversion flag in the DT yet its init bytes are
+  high-byte first; the DT and init data disagree and the case is unresolved
+  `[S]/[U]`.
+- Supply timing entries differ between families (NT36523 and FT8201AB use
+  their own entries with longer LAB/IBB waits) `[S]`.
+- Only `djn_jdi` is the owner's panel; the others were read from the stock
+  tree only `[C]`.
+- Reference-only panels (`td4330`, `nt36525`, `r66451`, `sim`) are Qualcomm
+  leftovers in the DT and are not gta4l panels.
+
+## 5. iPadOS boundary
+
+`display.md` of the UniXNU guide lists what the OS expects: an
+`AppleARMBacklight`-metaclass service publishing `backlight-control` and
+`IODisplayParameters.brightness` (min, max, value) for iPadOS 17. That service
+is separate from the hardware path and must be tested after it. Software pixel
+dimming in the framebuffer is not backlight control and must not be used to
+claim success.
+
+## 6. First acceptance test (not run)
+
+1. Read-only: log the DSI 0 and display-clock registers at XNU entry, no writes.
+2. Physical test on `djn_jdi`: change DCS `0x51` by a small, reversible step
+   well above `0x2d` (for example `0x07ff` to `0x03ff` and back), confirm a
+   visible change of backlight output with scanout intact, and restore the
+   starting level. Confirm it is the backlight and not pixel values.
+3. Only then connect the iPadOS slider, as a separate test.
+
+No hardware result exists for any step above.

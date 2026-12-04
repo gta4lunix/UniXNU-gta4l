@@ -383,9 +383,10 @@ checks and the preflight, as for any other new seed.
 
 ### Payload, image and preflight
 
-The current daily image is the T3a configuration: root from the verified eMMC
-windows, a RAM Data seed, touch with HID, all eight cores at the top
-frequency rows, and no diagnostic deadline.
+The T3a configuration is the volatile-Data daily image: root from the verified
+eMMC windows, a RAM Data seed, touch with HID, all eight cores at the top
+frequency rows, and no diagnostic deadline. The finalized persistent-store
+image is in section 6a.
 
 ```sh
 cd UniXNU-gta4l
@@ -451,6 +452,57 @@ It prints `PASS` or `FAIL` per gate and ends with
 image. The report binds the BOOT and kernel hashes and has no override; the
 T3a image passed 29/29 gates. Then follow [flashing.md](flashing.md): only
 BOOT is written, with a full readback, and only the owner boots the tablet.
+
+### 6a. Finalized persistent-store image (p8)
+
+The persistent Data image qualified for hardware is built from these public
+revisions: UniXNU `e4d50ca` (branch `persistence/userdata-store`), RamBlock
+`33ed000` (branch `persist/v2-double-buffer`) and the VerifiedRoot kit
+`def0266`. It uses the fair gate, DDR52 with ADMA, write-through persistence,
+verify off and no timing ring. `ARGS` lists the arguments passed in addition
+to the builder's own; the builder still adds the `[payload] kernel_args` of
+`board.toml` and the diagnostic personality.
+
+```sh
+cd UniXNU-gta4l
+ARGS="sheng-pmgr=2 offline-key-events=1 aks=1 -no_corpses armcpu-timer-intid=19
+sheng-smp=1 cpus=8 armcpu-self-ipi=1 armcpu-spi-ipi=1 armcpu-spi-ipi-base=536
+armcpu-clock-probe=1 gta4l-touch=1 gta4l-touch-spimode=3 gta4l-touch-hid=1
+gta4l-touch-poll=1 gta4l-touch-reset=1 gta4l-emmc-runcache=0 gta4l-cpufreq=1
+sheng-touch-hid=1 dk=0 gta4l-data-persist=3 serial=3 debug=0x14e keepsym=1 -v
+fb-base=0x5c000000 fb-width=1200 fb-height=2000 fb-stride=4800 panel-rot=270
+offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-phase=4
+offline-legacy-gop=1 offline-legacy-unit-scale=1 offline-legacy-pm=1
+offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-cpu-present=1
+sheng-vsync=60 sheng-vsync-fixed=1 gta4l-data-canary=2 gta4l-store-verify=0
+gta4l-emmc-ddr52=2"
+python3 -B scripts/build-gta4l-diagnostic-payload.py \
+  --unixnu ../UniXNU --uefi ../Mu-Silicium \
+  --diagnostic emmc-block-3-root-data \
+  --data-ramdisk SEED.dbr --data-seed-manifest seed.json \
+  --data-seed-report seed-build.json --skip-setup-additions ADDITIONS_DIR \
+  --require-launchd-policy --trust-cache original-static-system.bundle \
+  --owner-trust-cache --unique-chip-id "$UNIQUE_CHIP_ID" \
+  --kernel "$OUT/kernel/kernel.macho" --owned-memory-size 0x7c000000 \
+  $(printf -- '--kernel-arg=%s ' $ARGS) \
+  --output out/gta4l/image/payload.img
+python3 -B scripts/package-gta4l-diagnostic.py \
+  --baseline BASELINE.img --baseline-sha256 BASELINE_SHA --baseline-bytes BASELINE_BYTES \
+  --payload out/gta4l/image/payload.img \
+  --payload-sha256 "$(sha256sum out/gta4l/image/payload.img | cut -d' ' -f1)" \
+  --expect-diagnostic emmc-block-3-root-data --output out/gta4l/image/boot.img
+```
+
+The image on disk was built before the tests-only RamBlock re-pin; rebuilding
+with `33ed000` reproduces kernel `e08e9c17` exactly. It produced payload
+`a932be7d` and BOOT `c35fad96`, and passed 29/29 preflight against the exact-kernel audit
+`storage-abi-q6-final` (190/181). The same kernel with the 10x30 s timing ring
+booted as q6 and audited exactly (370,821 pages, 934,536 advances); the p8
+image itself has not been booted.
+
+Only the kernel hash is reproducible from the pinned revisions. The payload
+and BOOT hashes also cover per-installation inputs (chip ID, trust cache and
+Data seed), so they differ on a rebuild with different inputs.
 
 ## 7. Release packaging
 

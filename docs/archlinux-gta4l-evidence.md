@@ -83,7 +83,39 @@ code source. No code or image from the repository is vendored.
 
 `https://github.com/limonabisi/archlinux-on-gta4l` (reviewed 2026-10-31).
 
-## 7. Touch driver revision (2026-11-29)
+## 7. Pinned MMC source audit (2026-11-30)
+
+The write-path audit pinned `limonabisi/linux-gta4l` at commit
+`65019bffbcb96e497606da579731c984b4d053d0` (`gta4l-7.2-clean`) instead of the
+moving branch. The reviewed files and their SHA-256 values:
+
+| File | SHA-256 |
+| --- | --- |
+| `drivers/mmc/host/sdhci.c` | `186305e102bd32df419ff80669e6018d6b3a9e4310c3101193413970355b9857` |
+| `drivers/mmc/core/mmc_ops.c` | `21ce493f0638b9b778af03ed01be9780ca5bcff12ec0e365a112af0137ad193f` |
+| `drivers/mmc/core/block.c` | `a571e9fb1ddd0ef2d330c516b9ea809e33efc673f999c05614e4c142c27accee` |
+| `drivers/mmc/host/sdhci-msm.c` | `b668e01dfcb6efac44249c287c6b8583b0a3d584f497e82d33df223cee61f53e` |
+
+Behavioral notes for this port; no GPL code is copied:
+
+- `sdhci_send_command()` waits on `SDHCI_CMD_INHIBIT`, adding
+  `SDHCI_DATA_INHIBIT` only for data-line commands. Our helper checks both for
+  every command. This is a real difference, but it does not explain a
+  command-completion timeout observed after submission.
+- `mmc_send_status()`/`__mmc_send_status()` issue CMD13 with the RCA and R1
+  and pass `MMC_CMD_RETRIES`, so a lost status command can be retried without
+  replaying the write. Our bounded consecutive-timeout retry follows that
+  behavior for status only.
+- `sdhci_transfer_pio()` checks FIFO space once per block and then feeds the
+  block. It does not re-check space per word; an earlier claim that it did was
+  incorrect.
+- `__mmc_poll_for_busy()` doubles the poll delay up to 32 ms and applies the
+  caller's timeout. Its command watchdog for ordinary commands is about ten
+  seconds, not our 100 ms CMD13 attempt.
+- None of this proves Arch exercised this PIO path on this unit; it remains a
+  source reference, not hardware evidence.
+
+## 8. Touch driver revision (2026-11-29)
 
 The kernel repository above carries the three SPI touch drivers the status
 table relies on. The Himax one is the reference for this unit's HX83102E:

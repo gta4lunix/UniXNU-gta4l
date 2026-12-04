@@ -1,0 +1,149 @@
+# iPadOS 18.7.12 (`22H390`) / `iPad7,11` Migration Runbook for `gta4l`
+
+Dated snapshot: 2026-12-03.  
+Companion audit: [docs/ipados-18.7.12-ipad7-11-audit.md](ipados-18.7.12-ipad7-11-audit.md).  
+Status: **Planned procedure only** (zero code changes implemented; zero 18.7.12 images built or booted).
+
+Evidence tags follow [docs/ipados-18.7.12-ipad7-11-audit.md](ipados-18.7.12-ipad7-11-audit.md): `[S]` repository/firmware fact, `[C]` conditional inference, `[H]` existing 17.7.11 hardware baseline, `[U]` unresolved until `22H390` IPSW inspection.
+
+---
+
+## 1. Non-Regression Policy & Scope Rules
+
+1. **Preserve the working `21H461` baseline `[S]`/`[C]`:** `UniXNU/scripts/unixnu/profiles.py` supports multiple OS profiles via `board.toml` `[package.defconfig]` and `[os_overrides."<profile>"]`. Keep `ipados-17.7.11-21H461` buildable throughout bring-up rather than overwriting its pins in place.
+2. **Label evidence by OS version `[S]`:** Follow `UniXNU/docs/porting/migration.md` — keep all `21H461` ABI and device records explicitly tagged `21H461`; record new `22H390` (`iPad7,11`) ABI and boot evidence separately.
+3. **One question per boot / flashing safety `[S]`:** Observe all rules in `docs/flashing.md`, `AGENTS.md`, and `docs/history.md` (TWRP stays on `RECOVERY`, protected partitions untouched, all preflight gates pass without overrides, one boot per flashed `BOOT` image).
+4. **No premature persistence `[C]`:** Do not enable persistent Data (`gta4l-data-persist=1/2/3`) on `22H390` until:
+   - exact `22H390` `SHNGROOT` bytes fit comfortably inside `userdata` (`23,484,415,488` bytes), and
+   - volatile RAM-seed SpringBoard + touch + SMP are device-verified on `22H390`.
+
+---
+
+## 2. Host Prerequisites
+
+### Primary Build Host (Linux x86_64) `[S]`
+
+Same toolchain documented in `docs/building.md` §1:
+- Python 3.11+ (`tomllib`)
+- `UniXNU/scripts/linux/setup-toolchain.py` prefix (default `/opt/unixnu-linux`: `clang`, `ld`, `migcom`, `iig`, `lzfse`, `xcrun` shim)
+- `qemu-system-aarch64`, 64 MiB AArch64 UEFI image (`QEMU_EFI`), `llvm-dwarfdump`, `llvm-objcopy`, `llvm-nm`
+- `dtc` / `fdtget` / `fdtput`, `mtools`
+
+### Helper macOS Host `[S]`
+
+Required for three host-only operations that depend on Apple macOS frameworks/tools:
+1. **AEA decryption:** `blacktop/tap/ipsw` (`ipsw fw aea --key`) + `/usr/bin/aea` (`UniXNU/scripts/unixnu/ipsw.py:345-360`).
+2. **APFS Data seed creation & Skip-Setup edits:** `hdiutil` + APFS (`UniXNU/scripts/make-data-seed.py`, `scripts/seed-data-skip-setup.py`).
+3. **`dyld` shared cache extraction for KeyStore ABI check:** Xcode `dsc_extractor.bundle` to extract `MobileKeyBag` and `AppleKeyStore` (`docs/s5t-key-store-abi.md`).
+
+---
+
+## 3. Phased Execution Plan
+
+### Phase 0 — `22H390` IPSW Acquisition, AEA Decryption & Capacity Gate (Zero Code / Zero Device)
+
+**Objective:** Resolve every `[U]` input from `iPad_10.2_18.7.12_22H390_Restore.ipsw` before writing patches or profiles.
+
+1. **Fetch manifest & small components via HTTP Range `[S]`/`[C]`:**
+   - Target IPSW: `iPad_10.2_18.7.12_22H390_Restore.ipsw` (SHA-256 `84e7149b6a6ee0762df4629697d2345fe94b12c6e59490ceaf88673544f35f51`, version `18.7.12`, build `22H390`).
+   - Verify `BuildManifest.plist` contains Erase identity: `ProductType` includes `iPad7,11`, `DeviceClass == "j171ap"`, `ApChipID == 0x8010` (`32784`), `ApBoardID == 0x1C` (`28`).
+   - Extract `KernelCache`, `DeviceTree`, `StaticTrustCache`, and `Cryptex1,SystemTrustCache`, checking member sizes and manifest SHA-384 digests.
+2. **Inspect `DeviceTree` (`j171ap`) `[C]`:**
+   - Extract exact `[adt.root]`, `[adt.chosen]`, `[adt.product]` (`product-name`, `product-description`, `artwork-device-subtype`, `artwork-display-gamut`, `compatible-device-fallback`, 20-byte `product-id`), and `[adt.product.audio]` properties.
+3. **Decrypt `OS` and `Cryptex1,SystemOS` `.dmg.aea` on macOS `[S]`/`[C]`:**
+   - Range-fetch only the `OS` and `Cryptex1,SystemOS` disk image members, decrypt with `ipsw fw aea --key` + `/usr/bin/aea decrypt`, convert/measure raw APFS image sizes (`os_image_bytes`, `systemos_image_bytes`), raw SHA-256s, and APFS volume UUIDs (`os_volume_uuid`, `systemos_volume_uuid`).
+   - **Hard Capacity Gate 0A:** Compute `SHNGROOT` total (`1 MiB` header + 1 MiB-aligned `OS` + 1 MiB-aligned `SystemOS` + `.vroot` tables). Verify total is strictly under `23,484,415,488` bytes (`userdata`), leaving enough headroom for whatever persistence plan (none / volatile RAM seed vs sized v2 store) is chosen later.
+4. **Inspect decompressed `KernelCache` `[C]`:**
+   - Decompress LZFSE `IM4P` → Mach-O (`kernelcache.decompressed`); record `kernelcache_sha256` and exact Darwin/XNU banner version (`xnu-11417.*`).
+   - Confirm whether `22H390` `iPad7,11` kernelcache uses coalesced static-prelink segments (`__PRELINK_TEXT`, `__PLK_TEXT_EXEC`, `__PLK_DATA_CONST`, `__PRELINK_DATA`) or fileset collections, and verify `emit_prelink.py` compatibility.
+   - Extract AMFI `__realmain` / `early_security_init` VA and exact `roots` kext bundle ID list.
+   - Extract `IOHIDFamily` (`IOHIDDevice` instance size, vtable slot count, method VAs, instruction bytes), `ApplePMGR` (`sizeof`, vtable count, `readAon`/`writeAon` slots, helper VAs), and `IOMobileGraphicsFamily` `__TEXT` SHA-256.
+5. **Inspect `OS` / `SystemOS` userland `[C]`:**
+   - Check `StaticTrustCache` + `Cryptex1,SystemTrustCache` v2 module hashes and `sbin/launchd` CDHash.
+   - Extract `MobileKeyBag` & `AppleKeyStore` on macOS (`dsc_extractor.bundle`) to inspect selectors `7, 14, 17, 35` and DER keys.
+   - Inspect `private/var` structure and `PurpleBuddy` setup expectations on 18.7.12.
+
+**Gate:** All `[U]` tables from Section 8 of the audit doc are populated and `22H390` `SHNGROOT` fits in `userdata`.
+
+---
+
+### Phase 1 — `UniXNU` OS Profile, `xnu-11417` Kernel & Prelink (Host + QEMU)
+
+1. **Sync/branch `UniXNU` and create `profiles/os/ipados-18.7.12-22H390/` `[S]`/`[C]`:**
+   - Reconcile `gta4lunix/UniXNU` with upstream `UniXNU/UniXNU` (currently 63 commits ahead of `gta4lunix` `[S]`) or carry upstream commits cleanly.
+   - Add `profiles/os/ipados-18.7.12-22H390/profile.toml`, `configs/ipados.config`, and `patches/xnu/series` pinning the verified Darwin 24 OSS commits (`xnu-11417.*`, `libplatform`, `libdispatch`, `libpthread`, `AvailabilityVersions`, `IOStorageFamily`, `IOHIDFamily`).
+   - Fix `UniXNU/scripts/unixnu/kernel.py` `linux_env()` to honor `UNIXNU_IOS_VERSION` / `ios_version` rather than hardcoding `17.0` `[S]`.
+   - Verify `scripts/linux/prepare-xnu.py` and `build-corecrypto-14.py` compile cleanly against `xnu-11417`.
+2. **Rebase/port XNU patches `[C]`:**
+   - Port `profiles/arch/arm64` patches onto `xnu-11417`, adopting `patches/xnu-12377/` patterns where Apple already changed kernel APIs (`CoreEntitlements/V2/API.h`, `TrustCacheMutableRuntime_t`, v5 4 KiB shared-region slide, `preModLoad` lock order, pmap stubs).
+   - Port only the core functional `gta4l` patches first (`sheng-platform-power`, `gta4l-sdhci-*`, `gta4l-emmc-probe`, `gta4l-emmc-block`, `gta4l-s5z25-console-base`, `gta4l-s5z32-smp-secondary`, `gta4l-s5z35-cpufreq`, `gta4l-himax-touch`) under an `18.7.12` defconfig / `[os_overrides."ipados-18.7.12-22H390"]`, deferring historical S5z2–S5z26 diagnostic rungs unless specifically needed for debugging.
+3. **Bootstrap compile + Prelink + Entry Probe `[C]`:**
+   - Update `patch-gta4l-entry-probe.py` for the new `xnu-11417` VAs and instruction caves.
+   - Build bootstrap + prelinked `kernel.macho` via `emit_prelink.py`; confirm zero unexpected `missing`/`stubbed` regressions in `.json` prelink output.
+
+**Gate:** Host kernel build succeeds cleanly; QEMU smoke (`scripts/qemu-smoke.py`) boots the `xnu-11417` prelinked `kernel.macho` to `_bsd_init` without early panic.
+
+---
+
+### Phase 2 — Binary ABI Re-Qualification (Strictly Ordered, Host + QEMU)
+
+Update the 5 ABI-pinned board builders so target deployment checks (`kernel_target.py`) and `22H390` bindings match:
+
+1. **PMGR Bridge (`scripts/build-platform-power.py`) `[C]`:**
+   - Substitute `22H390` `kernelcache_sha256`, `ApplePMGR` size/vtable/VAs, build `libShengPlatformPower.a`, and pass `audit-amfi-pmgr-contract.py`.
+2. **eMMC Block Adapter (`scripts/audit-gta4l-storage-interface.py` + `scripts/build-gta4l-emmc-block.py`) `[S]`/`[C]`:**
+   - Regenerate `build/storage-abi/include` from `22H390` `IOStorageFamily`.
+   - Pass 1 (stub) → QEMU storage-ABI audit → Pass 2 (real `libGta4lEmmcBlock.a`) → final exact-kernel QEMU audit + stack-frame bound gate (`check-gta4l-stack-frames.py`).
+3. **Legacy Display (`scripts/build-gta4l-legacy-display.py` + `scripts/check-gta4l-legacy-display.py`) `[S]`/`[C]`:**
+   - Record a new `22H390` QEMU TCG metaclass reference (`native-owner-mobile-graphics-candidate.macho` + `gdb-stop.json`) and re-verify `IOMobileFramebufferLegacy` & `IOSurfaceRoot` slots (`build-native-legacy-display` + `check-gta4l-legacy-display.py`).
+4. **Touch HID (`scripts/gta4l_hid_abi.py` + `scripts/build-gta4l-hid-input.py` + `scripts/check-gta4l-hid-abi.py`) `[S]`/`[C]`:**
+   - Update `VPTR`, `SLOTS`, `BINDINGS`, `KEXT_SLOTS`, `OWNED`, `CODE`, and instance size for `22H390` `IOHIDFamily`; confirm `check-gta4l-hid-abi.py` passes (keep `gta4l-touch-hid=0` until Device Rung 4).
+5. **AppleKeyStoreState (`scripts/check-gta4l-key-store-abi.py` + `scripts/build-gta4l-key-store.py`) `[S]`/`[C]`:**
+   - Re-run `check-gta4l-key-store-abi.py` against `22H390` extracted `MobileKeyBag` & `AppleKeyStore` images to verify selector 7/14/17/35, DER schema (`ss`, `sls`, `sb`, `sfa`, `sgs`, `sas`, `sgpe`, `srcd`, `sms`, `bh`), and refusal contract.
+6. **Userland `text_fixups` triage `[C]`:**
+   - Start with `text_fixups = []` in `[os_overrides."ipados-18.7.12-22H390"]` rather than blind offsets from `21H461`; add back only fixups proved necessary against `22H390` binaries during Rung 2/3, with an updated per-profile `check-gta4l-text-fixups.py`.
+
+**Gate:** All host unit/ABI checkers (`check-gta4l-hid-abi.py`, `check-gta4l-legacy-display.py`, `check-gta4l-key-store-abi.py`, `check-gta4l-stack-frames.py`, `test-gta4l-emmc-block.py`, `porting-record.py check`) pass on the `22H390` kernel.
+
+---
+
+### Phase 3 — Userdata, Policies, Trust Cache & Fresh `22H390` Data Seed
+
+1. **Build `22H390` `SHNGROOT` & VerifiedRoot Policies `[S]`/`[C]`:**
+   - Stage macOS-decrypted `22H390` `OS` and `SystemOS` disk images into `UniXNU` IPSW cache (`ipsw.py:303-325` check).
+   - Run `./unixnu build userdata --os ipados-18.7.12-22H390 -D ../UniXNU-gta4l`.
+   - Generate `OS.vroot` and `SystemOS.vroot` + C header via updated `scripts/build-gta4l-window-policies.py` using owner key and `22H390` UUIDs/hashes, then rebuild version-2 `userdata-root.img` and rebuild the kernel so it embeds the new `Gta4lEmmcBlockPolicies.h`.
+2. **Build `22H390` Trust Bundle `[S]`/`[C]`:**
+   - Fetch `22H390` `StaticTrustCache` + `Cryptex1,SystemTrustCache`, verify `22H390` `launchd` CDHash coverage, and build `original-static-system.bundle`.
+3. **Create Fresh `22H390` Packed 1 GiB Data Seed (macOS) `[S]`/`[C]`:**
+   - Generate base seed from the mounted `22H390` `OS` image (`UniXNU/scripts/make-data-seed.py`), apply Skip-Setup (`scripts/seed-data-skip-setup.py --build=22H390`), bind the new Data volume UUID into the `18.7.12` defconfig, and rebuild kernel + final exact-kernel storage-ABI audit.
+4. **Package Diagnostic `boot.img` & Enforce `BOOT` Size Gate `[S]`/`[C]`:**
+   - Pack `payload.img` + `boot.img` reusing the existing qualified Mu-Silicium UEFI baseline (`docs/building.md` §5-6).
+   - **Hard Capacity Gate 3A:** Confirm `boot.img` is strictly `<= 100,663,296` bytes (`boot_partition_bytes` in `board.toml:248`).
+   - Run updated `scripts/check-gta4l-preflash.py` (zero overrides).
+
+---
+
+### Phase 4 — Rollback Prep & Ordered Device Acceptance Rungs
+
+1. **Pre-flash Backup / Rollback Plan `[C]`:**
+   - Updating `userdata` replaces the on-device `21H461` `SHNGROOT` windows (and would disturb/overwrite the 6 GiB `21H461` persistent Data store if shrunk or relocated).
+   - Before writing `22H390` `userdata-root.img`, capture/preserve exact hashes & backups of the working `21H461` `BOOT` image, `21H461` `userdata-root.img`, and any wanted `21H461` persistent Data extent snapshot. Rollback = re-flash `21H461` `userdata-root.img` + saved `21H461` `BOOT` in TWRP and verify protected hashes (`RECOVERY`, `EFS`, `sec_efs`, GPT).
+2. **Device Acceptance Rungs (one boot per image, cumulative `[C]`):**
+   - **Rung 1 — Early Boot & Console:** `BOOT <= 100,663,296` B, Mu-Silicium UEFI → DarwinBoot → `xnu-11417` stage bars → kernel video console / panic screen legible.
+   - **Rung 2 — Verified Root, TrustCache & `launchd`:** `gta4l-emmc-block=3` mounts `22H390` `OS` + `Cryptex1,SystemOS` over VerifiedRoot, validates `StaticTrustCache` + `Cryptex1,SystemTrustCache`, mounts volatile 1 GiB `22H390` Data seed, and execs `/sbin/launchd` (compare any early userland faults to determine if any `text_fixups` are needed on 18.7.12).
+   - **Rung 3 — Legacy Display, SpringBoard & Gesture Unlock:** `IOMobileGraphicsFamily` GOP scanout (`1200x2000`), Skip-Setup completes, `backboardd` + `SpringBoard` render Lock Screen / Home Screen with **no** `"Press Home to Open"` prompt (confirming `[adt.buttons] home-button-type = 2` under `iPad7,11`).
+   - **Rung 4 — Touch, 8-Core SMP & Clocks:** Enable `gta4l-touch-hid=1` (`NativeHidInput`), `cpus=8` (`armcpu-timer-intid=19`, `armcpu-spi-ipi-base=536`), and `gta4l-cpufreq=1`; verify exact touch taps/gestures and stability inside 2046 MiB DRAM window.
+   - **Rung 5 — Persistent Data Store (Optional, Separate Approval):** Only after exact `22H390` `SHNGROOT` size is known on-device, compute max safe v2 store size inside `userdata` (`<= userdata_bytes - shngroot_bytes - tail_reserve - guard`), regenerate/qualify a sized `22H390` Data seed, and follow the v2 RamBlock qualification cadence (`docs/storage.md`).
+
+---
+
+## 4. Deferred Implementation File-Change Matrix
+
+For reference when implementation starts (none of these files were created or edited during this read-only audit):
+
+| Repository | Files Requiring Updates When Implementing `18.7.12` |
+| --- | --- |
+| `UniXNU` | New `profiles/os/ipados-18.7.12-22H390/{profile.toml,configs/ipados.config,patches/xnu/series}`; new/rebased `xnu-11417` patches under `patches/xnu-11417/` (or `profiles/arch/arm64/patches/xnu/`); `scripts/unixnu/kernel.py` (`linux_env()` `UNIXNU_IOS_VERSION`); `scripts/linux/prepare-xnu.py` if Darwin 24 host rewrites differ. |
+| `UniXNU-gta4l` | `board.toml` (`[package.defconfig]`, `[os_overrides."ipados-18.7.12-22H390"]`, `text_fixups`); new `configs/gta4l_18_defconfig`; curated 18.7.12 board patch series under `patches/xnu/`; builders/ABI tables (`build-platform-power.py`, `build-gta4l-emmc-block.py`, `audit-gta4l-storage-interface.py`, `build-gta4l-legacy-display.py`, `check-gta4l-legacy-display.py`, `gta4l_hid_abi.py`, `build-gta4l-hid-input.py`, `check-gta4l-hid-abi.py`, `build-gta4l-key-store.py`, `check-gta4l-key-store-abi.py`); policy/trust/seed/payload/preflash tools (`fetch-gta4l-trust-inputs.py`, `build-gta4l-original-trust.py`, `build-gta4l-window-policies.py`, `seed-data-skip-setup.py`, `build-gta4l-diagnostic-payload.py`, `patch-gta4l-entry-probe.py`, `check-gta4l-text-fixups.py`, `check-gta4l-preflash.py`); `porting.toml` record once verified. |
+| `UniXNU-sm6115-common`, `Mu-Silicium` | Expected zero changes (`0` SoC XNU patches; Mu-Silicium UEFI/DTB handoff is OS-independent `[C]`). |

@@ -103,6 +103,25 @@ failure. The next attempt uses `0x7fe00000`.
 The previous `0xC0000000` (3 GiB) request could not be satisfied by any one
 run either.
 
+## Observed 2026-11-29: larger kernel shrinks the run
+
+The survey kernel (53,932,032 bytes; 1.7 MB larger than the T5 kernel) booted
+with `owned_memory_size = 0x7fe00000` and DarwinBoot reported:
+
+```text
+NO WINDOW 7FE00000 BIG RUN 7CC90000 @ 80000000
+FREE 46200000 + 32890000
+...
+```
+
+The largest free run was 1,996.6 MiB, not 2,048 MiB; after the kernel's
+`0x7c000` base offset, the 2,046 MiB request missed by about 50 MiB. The same
+payload with `owned_memory_size = 0x7c000000` (1,984 MiB) leaves about 12 MiB
+against that run. The run shrinks with the kernel image allocation, so the
+window must be sized for the largest kernel the image carries, not only the
+T5 kernel. This is a read-only survey observation; the 1,984 MiB payload has
+not booted yet.
+
 ## Limits
 
 - This is a static host derivation. The runtime UEFI map can differ, especially

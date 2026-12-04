@@ -39,6 +39,16 @@ The `emmc-block-3-root-data` personality adds:
 | `gta4l-emmc-verify=1` | Verify every window block against the embedded VerifiedRoot policy |
 | `gta4l-emmc-dma=1` | Use 32-bit ADMA2 for bulk reads |
 | `gta4l-emmc-root=1` | Mount the verified OS window as root |
+| `gta4l-data-persist=3` | Resume the existing fixed Data store. The normal-boot resume image adds this; omit it and the Data volume stays volatile (default `0`) |
+
+## Persistence modes
+
+| Argument | Effect |
+| --- | --- |
+| `gta4l-data-persist=0` (default) | Volatile Data from the packed seed; no store access |
+| `gta4l-data-persist=1` | Open the fixed Data store read-only for a survey |
+| `gta4l-data-persist=2` | Explicitly initialize a fully zero 4 KiB store header, then open for writes; hardware-qualified for the 1 GiB extent |
+| `gta4l-data-persist=3` | Resume an existing store with a matching header; hardware-qualified for the 1 GiB extent |
 
 ## Diagnostic-only arguments
 
@@ -49,6 +59,12 @@ The `emmc-block-3-root-data` personality adds:
 | `gta4l-emmc-probe=N`, `gta4l-emmc-partobs`, `-partcmp`, `-partread`, `-deblock`, `-breakup`, `-sweep`, `-consume`, `-width`, `-widthhold`, `-widthpub`, `-speed`, `-bulk`, `-live`, `-vread`, `-slow`, `-mb` | Historical eMMC measurement rungs, kept for regression diagnosis; see [storage.md](storage.md) |
 | `gta4l-sdhci-snapshot`, `gta4l-sdhci-audit`, `gta4l-sdhci-host-init` | SDHCI register snapshot, handoff audit and host-init diagnostics |
 | `gta4l-emmc-runcache=1` | Four-slot verified-read run cache (slower on hardware) |
+| `gta4l-data-canary=1\|2\|3` | Diagnostic canary write, full 4 KiB check, or continuous stress loop |
+| `gta4l-emmc-stats=SECONDS` | Sample store, CMD24, controller-gate and RamBlock-lock counters every interval, then panic with a 16-line ring after SECONDS |
+| `gta4l-emmc-stats-interval=SECONDS` | Sampling interval for the above, default 30 |
+| `gta4l-store-cut=1\|2\|3` | Diagnostic stop after a page-slot write (1), after the first record-sector write (2), or before the second record copy of a first-ever page (3) |
+| `gta4l-store-verify=1` | Read every 4 KiB CMD23+CMD25 page slot back and compare it before its record commit; a mismatch latches all writes closed |
+| `gta4l-emmc-scratch=1` | Retired. The legacy scratch LBA lies inside the 6 GiB store; the argument is logged and ignored |
 
 `board.toml` keeps `gta4l-touch-hid=0` in the release argument list; the HID
 path is enabled only in the diagnostic image above.

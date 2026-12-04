@@ -35,6 +35,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "Gta4lEmmcStore.h"
+
 static void gta4l_window_parent(const char *label, uint64_t lba,
     uint32_t nblks, int verify, int error);
 
@@ -122,6 +124,375 @@ struct gta4l_window_activity {
 	volatile uint64_t pid1, pid0, pidother;
 };
 struct gta4l_window_activity gta4l_window_activity[2];
+
+/* Phase 0 timing counters. The store path is synchronous, so these are
+ * accumulated without a lock; the sampling thread only reads them. */
+static volatile uint64_t g_stats_sr_calls, g_stats_sr_blocks;
+static volatile uint64_t g_stats_sw_calls, g_stats_sw_blocks;
+static volatile uint64_t g_stats_gate_wait_us, g_stats_gate_hold_us;
+static volatile uint64_t g_stats_gate_hold_max_us;
+static volatile uint64_t g_stats_c24_count, g_stats_c24_us, g_stats_c24_max_us;
+static volatile uint64_t g_stats_adma_writes, g_stats_adma_write_fails;
+static volatile uint64_t g_stats_record_writes;
+static volatile uint64_t g_stats_open_us;
+/* Set immediately before a diagnostic panic. The panic screen parks only the
+ * calling CPU, so the other cores keep running; from the latch on, every store
+ * write fails closed and nothing changes the Data store after the snapshot. */
+static volatile uint32_t g_store_panic_latched;
+/* 1 when the freeze drained the controller gate, 0 on its bounded timeout. */
+static volatile uint32_t g_store_freeze_drained;
+static volatile uint32_t g_store_device_type, g_store_wr_rel_param;
+static volatile uint32_t g_store_hs_timing;
+static volatile uint32_t g_store_bus_width;
+static volatile uint32_t g_store_ddr;
+static volatile uint32_t g_store_ddr_test;
+static volatile uint64_t g_store_clock_hz;
+static volatile uint32_t g_store_wr_rel_set, g_store_rel_wr_sec_c;
+/* The store handshake crosses threads: RamBlock asks for the persistent
+ * mode before the eMMC driver finishes publishing the verified windows.
+ * These stamps show whether the open had to wait for the owner. */
+static volatile uint32_t g_store_mode_reported;
+static volatile uint64_t g_store_owner_us, g_store_open_call_us;
+static volatile uint64_t g_store_open_wait_us;
+static uint32_t g_stats_deadline_s, g_stats_interval_s;
+static uint32_t g_stats_q1 __attribute__((unused));
+static uint32_t g_stats_started __attribute__((unused));
+static uint32_t g_stats_armed __attribute__((unused));
+
+extern "C" {
+extern volatile uint64_t native_ram_block_reads;
+extern volatile uint64_t native_ram_block_writes;
+extern volatile uint64_t native_ram_block_read_bytes;
+extern volatile uint64_t native_ram_block_write_bytes;
+extern volatile uint64_t native_ram_block_lock_wait_ns;
+extern volatile uint64_t native_ram_block_lock_hold_ns;
+extern volatile uint64_t native_ram_block_lock_hold_max_ns;
+extern volatile uint64_t native_ram_block_read_lock_wait_ns;
+extern volatile uint64_t native_ram_block_write_lock_wait_ns;
+extern volatile uint64_t native_ram_block_read_lock_max_ns;
+extern volatile uint64_t native_ram_block_write_lock_max_ns;
+extern volatile uint64_t native_ram_block_read_waits;
+extern volatile uint64_t native_ram_block_write_waits;
+extern volatile uint64_t native_ram_block_read_wait_1ms;
+extern volatile uint64_t native_ram_block_read_wait_10ms;
+extern volatile uint64_t native_ram_block_read_wait_100ms;
+extern volatile uint64_t native_ram_block_read_lock_hold_max_ns;
+extern volatile uint64_t native_ram_block_write_lock_hold_max_ns;
+extern volatile uint64_t native_ram_block_gate_handoffs;
+extern volatile uint64_t native_ram_block_read_wait_handoffs_max;
+extern volatile uint64_t native_ram_block_write_hold_100ms;
+extern volatile uint64_t native_ram_block_reader_streak_hits;
+extern volatile uint64_t native_ram_block_gate_lost_wakeups;
+extern volatile uint32_t native_ram_block_reader_queue_max;
+extern volatile uint32_t native_ram_block_writer_queue_max;
+extern volatile uint32_t native_data_persist_state;
+#ifdef GTA4L_EMMC_BLOCK_HOST_TEST
+/* The host harness does not link RamBlock; the counters stay zero. */
+volatile uint64_t native_ram_block_reads;
+volatile uint64_t native_ram_block_writes;
+volatile uint64_t native_ram_block_read_bytes;
+volatile uint64_t native_ram_block_write_bytes;
+volatile uint64_t native_ram_block_lock_wait_ns;
+volatile uint64_t native_ram_block_lock_hold_ns;
+volatile uint64_t native_ram_block_lock_hold_max_ns;
+volatile uint64_t native_ram_block_read_lock_wait_ns;
+volatile uint64_t native_ram_block_write_lock_wait_ns;
+volatile uint64_t native_ram_block_read_lock_max_ns;
+volatile uint64_t native_ram_block_write_lock_max_ns;
+volatile uint64_t native_ram_block_read_waits;
+volatile uint64_t native_ram_block_write_waits;
+volatile uint64_t native_ram_block_read_wait_1ms;
+volatile uint64_t native_ram_block_read_wait_10ms;
+volatile uint64_t native_ram_block_read_wait_100ms;
+volatile uint64_t native_ram_block_read_lock_hold_max_ns;
+volatile uint64_t native_ram_block_write_lock_hold_max_ns;
+volatile uint64_t native_ram_block_gate_handoffs;
+volatile uint64_t native_ram_block_read_wait_handoffs_max;
+volatile uint64_t native_ram_block_write_hold_100ms;
+volatile uint64_t native_ram_block_reader_streak_hits;
+volatile uint64_t native_ram_block_gate_lost_wakeups;
+volatile uint32_t native_ram_block_reader_queue_max;
+volatile uint32_t native_ram_block_writer_queue_max;
+volatile uint32_t native_data_persist_state;
+#endif
+}
+
+static uint64_t
+gta4l_stats_now_us(void)
+{
+	uint64_t hz = gta4l_emmc_platform_counter_hz();
+	uint64_t now = gta4l_emmc_platform_counter();
+
+	return (hz != 0u) ? ((now * 1000000ull) / hz) : 0ull;
+}
+
+static void
+gta4l_stats_add(volatile uint64_t *value, uint64_t amount)
+{
+	__atomic_fetch_add(value, amount, __ATOMIC_RELAXED);
+}
+
+static void
+gta4l_stats_max(volatile uint64_t *value, uint64_t amount)
+{
+	uint64_t prior = __atomic_load_n(value, __ATOMIC_RELAXED);
+
+	while ((amount > prior) &&
+	    !__atomic_compare_exchange_n(value, &prior, amount, 0,
+	    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+	}
+}
+
+/* Close one controller-gate hold that started at t1 (microseconds). */
+static void __attribute__((unused))
+gta4l_stats_hold(uint64_t t1)
+{
+	uint64_t hold = gta4l_stats_now_us() - t1;
+
+	gta4l_stats_add(&g_stats_gate_hold_us, hold);
+	gta4l_stats_max(&g_stats_gate_hold_max_us, hold);
+}
+
+struct gta4l_stats_line {
+	uint64_t t;
+	uint64_t ram_r, ram_w, ram_rb, ram_wb;
+	uint64_t sr_calls, sr_blocks, sw_calls, sw_blocks;
+	uint64_t c24, c24_us, c24_max;
+	uint64_t gate_wait, gate_hold, gate_max;
+	uint64_t lock_wait, lock_hold, lock_max;
+	uint64_t r_lock_wait, w_lock_wait, r_lock_max, w_lock_max;
+	uint64_t r_waits, w_waits;
+	uint64_t r_wait_1ms, r_wait_10ms, r_wait_100ms;
+	uint64_t r_hold_max, w_hold_max, r_wait_handoffs;
+	uint64_t w_hold_100ms, reader_streak_hits, gate_lost_wakeups;
+	uint64_t reader_queue_max, writer_queue_max;
+	uint64_t open_us;
+};
+
+#define GTA4L_STATS_RING 16
+static struct gta4l_stats_line g_stats_ring[GTA4L_STATS_RING];
+static uint32_t g_stats_count;
+static char g_stats_text[4096];
+
+static void
+gta4l_stats_sample(uint32_t seconds)
+{
+	struct gta4l_stats_line *line;
+
+	if (g_stats_count >= GTA4L_STATS_RING) {
+		return;
+	}
+	line = &g_stats_ring[g_stats_count++];
+	line->t = seconds;
+	line->ram_r = __atomic_load_n(&native_ram_block_reads, __ATOMIC_RELAXED);
+	line->ram_w = __atomic_load_n(&native_ram_block_writes, __ATOMIC_RELAXED);
+	line->ram_rb = __atomic_load_n(&native_ram_block_read_bytes,
+	    __ATOMIC_RELAXED);
+	line->ram_wb = __atomic_load_n(&native_ram_block_write_bytes,
+	    __ATOMIC_RELAXED);
+	line->sr_calls = __atomic_load_n(&g_stats_sr_calls, __ATOMIC_RELAXED);
+	line->sr_blocks = __atomic_load_n(&g_stats_sr_blocks, __ATOMIC_RELAXED);
+	line->sw_calls = __atomic_load_n(&g_stats_sw_calls, __ATOMIC_RELAXED);
+	line->sw_blocks = __atomic_load_n(&g_stats_sw_blocks, __ATOMIC_RELAXED);
+	line->c24 = __atomic_load_n(&g_stats_c24_count, __ATOMIC_RELAXED);
+	line->c24_us = __atomic_load_n(&g_stats_c24_us, __ATOMIC_RELAXED);
+	line->c24_max = __atomic_load_n(&g_stats_c24_max_us, __ATOMIC_RELAXED);
+	line->gate_wait = __atomic_load_n(&g_stats_gate_wait_us, __ATOMIC_RELAXED);
+	line->gate_hold = __atomic_load_n(&g_stats_gate_hold_us, __ATOMIC_RELAXED);
+	line->gate_max = __atomic_load_n(&g_stats_gate_hold_max_us,
+	    __ATOMIC_RELAXED);
+	line->lock_wait = __atomic_load_n(&native_ram_block_lock_wait_ns,
+	    __ATOMIC_RELAXED) / 1000u;
+	line->lock_hold = __atomic_load_n(&native_ram_block_lock_hold_ns,
+	    __ATOMIC_RELAXED) / 1000u;
+	line->lock_max = __atomic_load_n(&native_ram_block_lock_hold_max_ns,
+	    __ATOMIC_RELAXED) / 1000u;
+	line->r_lock_wait = __atomic_load_n(
+	    &native_ram_block_read_lock_wait_ns, __ATOMIC_RELAXED) / 1000u;
+	line->w_lock_wait = __atomic_load_n(
+	    &native_ram_block_write_lock_wait_ns, __ATOMIC_RELAXED) / 1000u;
+	line->r_lock_max = __atomic_load_n(
+	    &native_ram_block_read_lock_max_ns, __ATOMIC_RELAXED) / 1000u;
+	line->w_lock_max = __atomic_load_n(
+	    &native_ram_block_write_lock_max_ns, __ATOMIC_RELAXED) / 1000u;
+	line->r_waits = __atomic_load_n(&native_ram_block_read_waits,
+	    __ATOMIC_RELAXED);
+	line->w_waits = __atomic_load_n(&native_ram_block_write_waits,
+	    __ATOMIC_RELAXED);
+	line->r_wait_1ms = __atomic_load_n(&native_ram_block_read_wait_1ms,
+	    __ATOMIC_RELAXED);
+	line->r_wait_10ms = __atomic_load_n(&native_ram_block_read_wait_10ms,
+	    __ATOMIC_RELAXED);
+	line->r_wait_100ms = __atomic_load_n(&native_ram_block_read_wait_100ms,
+	    __ATOMIC_RELAXED);
+	line->r_hold_max = __atomic_load_n(
+	    &native_ram_block_read_lock_hold_max_ns,
+	    __ATOMIC_RELAXED) / 1000u;
+	line->w_hold_max = __atomic_load_n(
+	    &native_ram_block_write_lock_hold_max_ns,
+	    __ATOMIC_RELAXED) / 1000u;
+	line->r_wait_handoffs = __atomic_load_n(
+	    &native_ram_block_read_wait_handoffs_max, __ATOMIC_RELAXED);
+	line->w_hold_100ms = __atomic_load_n(
+	    &native_ram_block_write_hold_100ms, __ATOMIC_RELAXED);
+	line->reader_streak_hits = __atomic_load_n(
+	    &native_ram_block_reader_streak_hits, __ATOMIC_RELAXED);
+	line->gate_lost_wakeups = __atomic_load_n(
+	    &native_ram_block_gate_lost_wakeups, __ATOMIC_RELAXED);
+	line->reader_queue_max = __atomic_load_n(
+	    &native_ram_block_reader_queue_max, __ATOMIC_RELAXED);
+	line->writer_queue_max = __atomic_load_n(
+	    &native_ram_block_writer_queue_max, __ATOMIC_RELAXED);
+	line->open_us = __atomic_load_n(&g_stats_open_us, __ATOMIC_RELAXED);
+}
+
+static void gta4l_stats_freeze(void);
+
+/* Runs on the report thread after the windows are published, so the panic
+ * path is the one already proven by the scratch and deadline images. */
+static void __attribute__((unused))
+gta4l_stats_run(void)
+{
+	uint32_t elapsed = 0u;
+
+	while ((elapsed + g_stats_interval_s) < g_stats_deadline_s) {
+		IOSleep(g_stats_interval_s * 1000u);
+		elapsed += g_stats_interval_s;
+		gta4l_stats_sample(elapsed);
+	}
+	if (elapsed < g_stats_deadline_s) {
+		IOSleep((g_stats_deadline_s - elapsed) * 1000u);
+		gta4l_stats_freeze();
+		gta4l_stats_sample(g_stats_deadline_s);
+	} else {
+		gta4l_stats_freeze();
+	}
+	{
+		uint32_t i;
+		size_t used = 0u;
+		uint64_t hz = gta4l_emmc_platform_counter_hz();
+		uint64_t verifyCalls = __atomic_load_n(
+		    &gta4l_emmc_verify_calls, __ATOMIC_RELAXED);
+		uint64_t verifySpans = __atomic_load_n(
+		    &gta4l_emmc_verify_spans, __ATOMIC_RELAXED);
+		uint64_t verifyTicks = __atomic_load_n(
+		    &gta4l_emmc_verify_io_ticks, __ATOMIC_RELAXED);
+		uint64_t verifyMs = (hz != 0u) ?
+		    (verifyTicks * 1000u) / hz : 0u;
+		uint64_t recordWrites = __atomic_load_n(
+		    &g_stats_record_writes, __ATOMIC_RELAXED);
+		uint32_t freezeDrained = __atomic_load_n(
+		    &g_store_freeze_drained, __ATOMIC_RELAXED);
+		uint64_t rHoldMax = 0u, wHoldMax = 0u, rWaitHandoffs = 0u;
+		uint64_t wHold100 = 0u, rsc = 0u, glw = 0u;
+		uint64_t qrm = 0u, qwm = 0u;
+
+		if (g_stats_count != 0u) {
+			const struct gta4l_stats_line *last =
+			    &g_stats_ring[g_stats_count - 1u];
+
+			rHoldMax = last->r_hold_max;
+			wHoldMax = last->w_hold_max;
+			rWaitHandoffs = last->r_wait_handoffs;
+			wHold100 = last->w_hold_100ms;
+			rsc = last->reader_streak_hits;
+			glw = last->gate_lost_wakeups;
+			qrm = last->reader_queue_max;
+			qwm = last->writer_queue_max;
+		}
+
+		used += (size_t)snprintf(g_stats_text + used,
+		    sizeof(g_stats_text) - used,
+		    "GTA4L-EMMC-STATS n=%u interval=%us dt=%u wrp=%u wrs=%u "
+		    "rws=%u hs=%u bw=%u ddr=%u ddrt=%u clk=%llu vr=%llu "
+		    "vs=%llu vi=%llu pm=%u ps=%u ow=%llu at=%llu aw=%llu "
+		    "dw=%llu dx=%llu rk=%llu lk=%u q1=%u "
+		    "rmx=%llu wmx=%llu rhm=%llu wh100=%llu rsc=%llu glw=%llu "
+		    "qrm=%llu qwm=%llu\n",
+		    g_stats_count, g_stats_interval_s, g_store_device_type,
+		    g_store_wr_rel_param, g_store_wr_rel_set,
+		    g_store_rel_wr_sec_c, g_store_hs_timing,
+		    g_store_bus_width, g_store_ddr, g_store_ddr_test,
+		    (unsigned long long)g_store_clock_hz,
+		    (unsigned long long)verifyCalls,
+		    (unsigned long long)verifySpans,
+		    (unsigned long long)verifyMs,
+		    g_store_mode_reported,
+		    __atomic_load_n(&native_data_persist_state, __ATOMIC_RELAXED),
+		    (unsigned long long)(__atomic_load_n(&g_store_owner_us,
+		    __ATOMIC_RELAXED) / 1000u),
+		    (unsigned long long)(__atomic_load_n(&g_store_open_call_us,
+		    __ATOMIC_RELAXED) / 1000u),
+		    (unsigned long long)(__atomic_load_n(&g_store_open_wait_us,
+		    __ATOMIC_RELAXED) / 1000u),
+		    (unsigned long long)__atomic_load_n(&g_stats_adma_writes,
+		    __ATOMIC_RELAXED),
+		    (unsigned long long)__atomic_load_n(
+		    &g_stats_adma_write_fails, __ATOMIC_RELAXED),
+		    (unsigned long long)recordWrites, freezeDrained,
+		    g_stats_q1, (unsigned long long)rHoldMax,
+		    (unsigned long long)wHoldMax,
+		    (unsigned long long)rWaitHandoffs,
+		    (unsigned long long)wHold100,
+		    (unsigned long long)rsc,
+		    (unsigned long long)glw,
+		    (unsigned long long)qrm,
+		    (unsigned long long)qwm);
+		for (i = 0u; (i < g_stats_count) && (used < sizeof(g_stats_text));
+		    i++) {
+			const struct gta4l_stats_line *l = &g_stats_ring[i];
+
+			if (g_stats_q1 != 0u) {
+				used += (size_t)snprintf(g_stats_text + used,
+				    sizeof(g_stats_text) - used,
+				    "t=%llu wbk=%llu lwr=%llu lww=%llu "
+				    "lmr=%llu lmw=%llu nr=%llu nw=%llu "
+				    "h1=%llu h10=%llu h100=%llu\n",
+				    (unsigned long long)l->t,
+				    (unsigned long long)l->sw_blocks,
+				    (unsigned long long)l->r_lock_wait,
+				    (unsigned long long)l->w_lock_wait,
+				    (unsigned long long)l->r_lock_max,
+				    (unsigned long long)l->w_lock_max,
+				    (unsigned long long)l->r_waits,
+				    (unsigned long long)l->w_waits,
+				    (unsigned long long)l->r_wait_1ms,
+				    (unsigned long long)l->r_wait_10ms,
+				    (unsigned long long)l->r_wait_100ms);
+				continue;
+			}
+			used += (size_t)snprintf(g_stats_text + used,
+			    sizeof(g_stats_text) - used,
+			    "t=%llu rr=%llu rw=%llu rb=%llu wb=%llu "
+			    "sr=%llu sb=%llu sw=%llu wbk=%llu "
+			    "cw=%llu cus=%llu cmx=%llu "
+			    "gw=%llu gh=%llu gmx=%llu "
+			    "lw=%llu lh=%llu lmx=%llu op=%llu\n",
+			    (unsigned long long)l->t,
+			    (unsigned long long)l->ram_r,
+			    (unsigned long long)l->ram_w,
+			    (unsigned long long)l->ram_rb,
+			    (unsigned long long)l->ram_wb,
+			    (unsigned long long)l->sr_calls,
+			    (unsigned long long)l->sr_blocks,
+			    (unsigned long long)l->sw_calls,
+			    (unsigned long long)l->sw_blocks,
+			    (unsigned long long)l->c24,
+			    (unsigned long long)l->c24_us,
+			    (unsigned long long)l->c24_max,
+			    (unsigned long long)l->gate_wait,
+			    (unsigned long long)l->gate_hold,
+			    (unsigned long long)l->gate_max,
+			    (unsigned long long)l->lock_wait,
+			    (unsigned long long)l->lock_hold,
+			    (unsigned long long)l->lock_max,
+			    (unsigned long long)l->open_us);
+		}
+	}
+	__atomic_store_n(&g_store_panic_latched, 1u, __ATOMIC_RELEASE);
+	panic("%s", g_stats_text);
+}
+
 
 static void
 gta4l_window_parent(const char *label, uint64_t lba, uint32_t nblks,
@@ -890,6 +1261,23 @@ public:
 	void speedSummary(uint64_t out[6]) const;
 #endif
 
+	unsigned storeMode(void);
+	unsigned storeVerify(void);
+	int storeOpen(uint64_t blocks, uint64_t *firstLba,
+	    const char **why);
+	int storeRead(uint64_t relativeBlock, uint32_t blocks,
+	    void *destination);
+	int storeWrite(uint64_t relativeBlock, uint32_t blocks,
+	    const void *source);
+	int storeWriteMulti(uint32_t lba, const void *source);
+	int storeWriteSector(uint64_t relativeBlock, uint32_t sector,
+	    const void *source);
+	IOLock *storeGate(void) const { return gate; }
+	int storeSync(void);
+	unsigned storeGptCheck(void);
+	bool storeVerifyGpt(void);
+	void runScratch(void);
+
 	IOReturn doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block,
 	    UInt64 nblks, IOStorageAttributes *attributes,
 	    IOStorageCompletion *completion) override;
@@ -1124,6 +1512,14 @@ private:
 
 	IOLock *gate = nullptr;
 	IOLock *reportLock = nullptr;
+	int32_t storeModeValue = -1;
+	int32_t storeVerifyValue = -1;
+	uint32_t storeArmed = 0;
+	uint32_t storeCacheCtrl = 0xffffffffu;
+	uint32_t storeCacheSize = 0xffffffffu;
+	bool storeWriteFailed = false;
+	bool storeMultiWrite = true;
+	struct gta4l_emmc_store_plan storePlan = {};
 	struct gta4l_emmc_platform platform;
 	struct gta4l_emmc_host host;
 	struct gta4l_emmc_block block;
@@ -1435,6 +1831,49 @@ static_assert(sizeof(Gta4lEmmcBlock) <= (16u * 1024u),
     "Gta4lEmmcBlock must fit the kalloc safe allocation size");
 
 OSDefineMetaClassAndStructors(Gta4lEmmcBlock, IOBlockStorageDevice)
+
+#if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
+static Gta4lEmmcBlock *gta4l_store_owner = nullptr;
+#endif
+
+/* Close the store before the last stats sample so the audit and the header
+ * describe the same instant. The latch stops new writes; the bounded gate
+ * drain lets the command in flight finish and count, then guarantees that no
+ * later command starts. A timeout still publishes the sample (lk=0); the
+ * latch alone already keeps every later write out. */
+#define GTA4L_STATS_DRAIN_MS 2000u
+
+static void
+gta4l_stats_freeze(void)
+{
+	uint32_t drained = 1u;
+
+	__atomic_store_n(&g_store_panic_latched, 1u, __ATOMIC_RELEASE);
+#if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
+	{
+		Gta4lEmmcBlock *owner = gta4l_store_owner;
+		uint32_t waited = 0u;
+
+		if ((owner != nullptr) && (owner->storeGate() != nullptr)) {
+			uint64_t start = gta4l_stats_now_us();
+
+			drained = 0u;
+			while ((waited < GTA4L_STATS_DRAIN_MS) &&
+			    ((gta4l_stats_now_us() - start) <
+			    (uint64_t)GTA4L_STATS_DRAIN_MS * 1000u)) {
+				if (IOLockTryLock(owner->storeGate())) {
+					IOLockUnlock(owner->storeGate());
+					drained = 1u;
+					break;
+				}
+				IOSleep(1);
+				waited++;
+			}
+		}
+	}
+#endif
+	__atomic_store_n(&g_store_freeze_drained, drained, __ATOMIC_RELEASE);
+}
 
 static uint8_t
 gta4l_emmc_block_read8(void *context, uint32_t space, uint32_t offset)
@@ -3287,6 +3726,170 @@ Gta4lEmmcBlock::start(IOService *provider)
 		}
 	}
 
+	if ((speedMode || bulkMode || windowsMode) && !slowMode &&
+	    (host.bus_width == GTA4L_EMMC_EXT_CSD_BUS_WIDTH_8)) {
+		uint32_t ddr52 = 0u;
+
+		/* Opt-in: 1 = bounded test that returns to SDR, 2 = keep DDR.
+		 * A failed attempt can never break a normal boot. */
+		(void)PE_parse_boot_argn("gta4l-emmc-ddr52", &ddr52,
+		    sizeof(ddr52));
+		if ((ddr52 == 1u) || (ddr52 == 2u)) {
+			struct gta4l_emmc_ddr_result speedDdr;
+			int ddrRc;
+
+			bzero(&speedDdr, sizeof(speedDdr));
+			IOLockLock(gate);
+			ddrRc = gta4l_emmc_set_ddr52(&host, &speedDdr);
+			IOLockUnlock(gate);
+			if (ddrRc != GTA4L_EMMC_OK) {
+				IOLog("GTA4L-EMMC DDR52: rc=%d sw=%d clk=%d "
+				    "ver=%d reverted=%u bus=%u hz=%u\n",
+				    ddrRc, speedDdr.switch_result,
+				    speedDdr.clock_result,
+				    speedDdr.verify_result,
+				    speedDdr.reverted, speedDdr.bus_after,
+				    host.clock_hz);
+				if (speedDdr.reverted == 0u) {
+					/* The card may still be on the DDR
+					 * width: continuing would corrupt the
+					 * store. */
+					gta4l_emmc_deadline_clear(&host);
+					panic("GTA4L-EMMC DDR52 revert "
+					    "failed sw=%d clk=%d ver=%d "
+					    "bus=%u hz=%u",
+					    speedDdr.switch_result,
+					    speedDdr.clock_result,
+					    speedDdr.verify_result,
+					    speedDdr.bus_after,
+					    host.clock_hz);
+					return false;
+				}
+			} else if (ddr52 == 1u) {
+				/* Bounded test: one known block at DDR, then
+				 * back to SDR and the same block again. The
+				 * boot continues at SDR either way; a failed
+				 * revert or a read mismatch stops here where
+				 * the panic screen is available. */
+				/* 128 KiB in one CMD18 data phase: closer to
+				 * the window reads than a single block. */
+				const uint32_t testBlocks = 256u;
+				const uint64_t testBytes =
+				    (uint64_t)testBlocks * 512u;
+				uint8_t *ddrTest = (uint8_t *)IOMallocAligned(
+				    (vm_size_t)testBytes, PAGE_SIZE);
+				uint8_t *sdrTest = (uint8_t *)IOMallocAligned(
+				    (vm_size_t)testBytes, PAGE_SIZE);
+				int ddrRead = -1;
+				int sdrRead = -1;
+				int clearRc = -1;
+
+				if ((ddrTest == nullptr) ||
+				    (sdrTest == nullptr)) {
+					if (ddrTest != nullptr) {
+						IOFreeAligned(ddrTest,
+						    testBytes);
+					}
+					if (sdrTest != nullptr) {
+						IOFreeAligned(sdrTest,
+						    testBytes);
+					}
+					gta4l_emmc_deadline_clear(&host);
+					panic("GTA4L-EMMC DDR52: test "
+					    "buffer");
+					return false;
+				}
+				IOLockLock(gate);
+				ddrRead = gta4l_emmc_read_multi(&host,
+				    GTA4L_EMMC_BLOCK_REPORT_LBA,
+				    testBlocks, ddrTest);
+				IOLockUnlock(gate);
+				IOLockLock(gate);
+				clearRc = gta4l_emmc_clear_ddr52(&host,
+				    &speedDdr);
+				IOLockUnlock(gate);
+				IOLockLock(gate);
+				sdrRead = gta4l_emmc_read_multi(&host,
+				    GTA4L_EMMC_BLOCK_REPORT_LBA,
+				    testBlocks, sdrTest);
+				IOLockUnlock(gate);
+				if ((ddrRead != 0) || (clearRc != 0) ||
+				    (sdrRead != 0) ||
+				    (memcmp(ddrTest, sdrTest,
+				    (size_t)testBytes) != 0)) {
+					uint64_t bad = 0u;
+					uint64_t badOffset = 0u;
+					uint64_t index;
+
+					if ((ddrRead == 0) &&
+					    (sdrRead == 0)) {
+						for (index = 0u;
+						    index < testBytes;
+						    index++) {
+							if (ddrTest[index] !=
+							    sdrTest[index]) {
+								if (bad == 0u) {
+									badOffset =
+									    index;
+								}
+								bad++;
+							}
+						}
+					}
+					IOLog("GTA4L-EMMC DDR52 test: r=%d "
+					    "clear=%d s=%d reverted=%u "
+					    "bad=%u off=%u\n",
+					    ddrRead, clearRc, sdrRead,
+					    speedDdr.reverted,
+					    (unsigned)bad,
+					    (unsigned)badOffset);
+					gta4l_emmc_deadline_clear(&host);
+					/* No free: the panic is the result and
+					 * keeps the two buffers for the dump. */
+					panic("GTA4L-EMMC DDR52 test failed "
+					    "r=%d clear=%d s=%d bad=%u "
+					    "off=%u",
+					    ddrRead, clearRc, sdrRead,
+					    (unsigned)bad,
+					    (unsigned)badOffset);
+					return false;
+				}
+				IOFreeAligned(ddrTest, testBytes);
+				IOFreeAligned(sdrTest, testBytes);
+				g_store_ddr_test = 1u;
+				IOLog("GTA4L-EMMC DDR52: 128 KiB matched "
+				    "at SDR; bus=%u hz=%u\n",
+				    host.bus_width, host.clock_hz);
+			} else {
+				IOLog("GTA4L-EMMC DDR52: active bus=%u "
+				    "hz=%u\n", speedDdr.bus_after,
+				    host.clock_hz);
+			}
+		}
+	}
+
+	if ((speedMode || bulkMode || windowsMode) && !slowMode) {
+		uint8_t modeExt[GTA4L_EMMC_EXT_CSD_BYTES];
+		uint8_t modeWidth = host.bus_width;
+
+		/* Capture the mode here as well as in storeOpen: a boot that
+		 * never opens the store must still report hs/bw/ddr/clk. The
+		 * EXT_CSD parse clobbers bus_width from the write-only byte
+		 * 183, so the saved value is used. */
+		IOLockLock(gate);
+		if (gta4l_emmc_read_ext_csd(&host, modeExt) ==
+		    GTA4L_EMMC_OK) {
+			g_store_hs_timing =
+			    modeExt[GTA4L_EMMC_EXT_CSD_HS_TIMING_OFF];
+		}
+		IOLockUnlock(gate);
+		g_store_bus_width = modeWidth;
+		g_store_ddr = ((gta4l_emmc_read_host_control2(&host) &
+		    GTA4L_EMMC_HOST_CONTROL2_UHS_MASK) ==
+		    GTA4L_EMMC_HOST_CONTROL2_UHS_DDR50) ? 1u : 0u;
+		g_store_clock_hz = host.clock_hz;
+	}
+
 	if (widthholdMode || widthpubMode) {
 		/* The 1-bit reference and the 4-bit observed window never
 		 * alias. Both are page-aligned and contiguous so the media
@@ -4112,6 +4715,11 @@ Gta4lEmmcBlock::waitWindowMedia(Gta4lEmmcBlock *window,
 void
 Gta4lEmmcBlock::stop(IOService *provider)
 {
+#if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
+	if (gta4l_store_owner == this) {
+		gta4l_store_owner = nullptr;
+	}
+#endif
 	if (windowRole) {
 		online = false;
 		IOBlockStorageDevice::stop(provider);
@@ -4131,6 +4739,11 @@ Gta4lEmmcBlock::stop(IOService *provider)
 void
 Gta4lEmmcBlock::free()
 {
+#if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
+	if (gta4l_store_owner == this) {
+		gta4l_store_owner = nullptr;
+	}
+#endif
 	windowOwner = nullptr;
 	windowRole = false;
 	for (uint32_t slot = 0; slot < GTA4L_EMMC_BLOCK_RUN_SLOTS; slot++) {
@@ -10821,8 +11434,7 @@ Gta4lEmmcBlock::dmaCacheStore(uint32_t bytes)
 	}
 	report.dma_cache |= GTA4L_EMMC_BLOCK_DMA_CACHE_TABLE_STORE;
 	rc = dmaBufferDescriptor->performOperation(
-	    kIOMemoryIncoherentIOStore, 0,
-	    (IOByteCount)bytes + PAGE_SIZE);
+	    kIOMemoryIncoherentIOStore, 0, (IOByteCount)bytes);
 	if (rc != kIOReturnSuccess) {
 		return false;
 	}
@@ -10844,7 +11456,7 @@ Gta4lEmmcBlock::dmaCacheFlush(uint32_t bytes)
 	 * table is not flushed: the failure report must keep the CPU-side
 	 * image even if the Store was dropped. */
 	rc = dmaBufferDescriptor->performOperation(
-	    kIOMemoryIncoherentIOFlush, 0, (IOByteCount)bytes + PAGE_SIZE);
+	    kIOMemoryIncoherentIOFlush, 0, (IOByteCount)bytes);
 	if (rc != kIOReturnSuccess) {
 		return false;
 	}
@@ -11011,12 +11623,28 @@ Gta4lEmmcBlock::dmaCompare()
 		}
 		memset(dmaBuffer, 0xA5, bytes);
 		memset(dmaBuffer + bytes, 0, PAGE_SIZE);
+		/* Push the canary to DRAM before the transfer as the old
+		 * bytes+PAGE_SIZE Store did, so an overrun cannot be hidden by a
+		 * dirty cache line. Production reads skip this. */
+		if (dmaBufferDescriptor != nullptr) {
+			(void)dmaBufferDescriptor->performOperation(
+			    kIOMemoryIncoherentIOStore, (IOByteCount)bytes,
+			    PAGE_SIZE);
+		}
 		if (!dmaRead(lba, blocks, bytes)) {
 			return false;
 		}
 		if (memcmp(dmaPio, dmaBuffer, bytes) != 0) {
 			dmaFails++;
 			return false;
+		}
+		/* Production reads flush only the transferred bytes; this
+		 * diagnostic still checks the canary page, so invalidate it
+		 * here to make a controller overrun visible. */
+		if (dmaBufferDescriptor != nullptr) {
+			(void)dmaBufferDescriptor->performOperation(
+			    kIOMemoryIncoherentIOFlush, (IOByteCount)bytes,
+			    PAGE_SIZE);
 		}
 		for (canary = 0; canary < PAGE_SIZE; canary++) {
 			if (dmaBuffer[bytes + canary] != 0u) {
@@ -12023,6 +12651,11 @@ done:
 #if defined(XNU_OWNER_ROOT_AUDIT) && XNU_OWNER_ROOT_AUDIT
 		gta4l_root_summary_owner = this;
 #endif
+#if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
+		gta4l_store_owner = this;
+		__atomic_store_n(&g_store_owner_us, gta4l_stats_now_us(),
+		    __ATOMIC_RELAXED);
+#endif
 		return false;
 	}
 	panicWithReport();
@@ -12064,10 +12697,11 @@ Gta4lEmmcBlock::rootSummary(char *buffer, size_t size) const
 		return;
 	}
 	snprintf(buffer, size,
-	    "drv=online=%u win=%u errors=%u recov=%u offline=%u mount=%u",
-	    online ? 1u : 0u, report.windows_published, rootErrors,
-	    rootRecoveries, rootOfflineNotified ? 1u : 0u,
-	    gta4l_root_mount_seen ? 1u : 0u);
+	    "drv=online=%u win=%u errors=%u recov=%u offline=%u mount=%u "
+	    "st=%u cc=%u", online ? 1u : 0u, report.windows_published,
+	    rootErrors, rootRecoveries, rootOfflineNotified ? 1u : 0u,
+	    gta4l_root_mount_seen ? 1u : 0u, storeArmed,
+	    (storeArmed != 0u) ? storeCacheCtrl : 0u);
 	IOLockUnlock(reportLock);
 }
 
@@ -12135,6 +12769,8 @@ native_owner_root_summary(char *buffer, size_t size)
 }
 #endif
 
+#endif /* GTA4L_EMMC_BLOCK_VERIFY_BUILT */
+
 #if !defined(XNU_NATIVE_RAM_BLOCK) || !XNU_NATIVE_RAM_BLOCK
 extern "C" int
 native_ram_block_gpu_addon(const uint8_t **addon, uint64_t *bytes)
@@ -12144,50 +12780,1144 @@ native_ram_block_gpu_addon(const uint8_t **addon, uint64_t *bytes)
 	return 0;
 }
 #else
-/* This board has no persistent UFS store window, so the native RAM-block
- * provider's optional backend stays off and the Data seed is volatile.
- * The provider declares these weak imports, which this static kernel link
- * still has to resolve. */
+/* The board's persistent Data store: one bounded window inside userdata,
+ * owned by the RamBlock overlay and opened only by gta4l-data-persist.
+ * Mode 1 proves the window read-only; mode 2 initializes a blank window;
+ * mode 3 resumes only an overlay whose header matches this exact seed.
+ * RamBlock still sees 2 for both write policies. */
+extern uint8_t native_ram_block_seed_sha256[32];
+
+unsigned
+Gta4lEmmcBlock::storeMode(void)
+{
+	uint32_t value = 0;
+
+	if (storeModeValue >= 0) {
+		return (unsigned)storeModeValue;
+	}
+	if (!PE_parse_boot_argn("gta4l-data-persist", &value,
+	    sizeof(value)) || (value > 3u)) {
+		value = 0u;
+	}
+	storeModeValue = (int32_t)value;
+	return (unsigned)value;
+}
+
+/* First CMD23+CMD25 qualification: read the 4 KiB slot back and compare it
+ * before the commit record is written. Off by default; a failed compare
+ * stops all writes, and the old slot stays the committed one. */
+unsigned
+Gta4lEmmcBlock::storeVerify(void)
+{
+	uint32_t value = 0;
+
+	if (storeVerifyValue >= 0) {
+		return (unsigned)storeVerifyValue;
+	}
+	if (!PE_parse_boot_argn("gta4l-store-verify", &value,
+	    sizeof(value))) {
+		value = 0u;
+	}
+	storeVerifyValue = (int32_t)(value != 0u);
+	return (unsigned)storeVerifyValue;
+}
+
+int
+Gta4lEmmcBlock::storeOpen(uint64_t blocks, uint64_t *firstLba,
+    const char **why)
+{
+	struct gta4l_emmc_store_geometry geometry;
+	uint8_t ext_csd[GTA4L_EMMC_EXT_CSD_BYTES];
+	uint64_t pages;
+	uint64_t capacity;
+	uint64_t image = 0u;
+	uint32_t valid = 0u;
+	uint32_t published = 0u;
+	uint32_t reason = GTA4L_EMMC_STORE_OK;
+	unsigned mode = storeMode();
+	unsigned ramMode;
+	uint64_t openBegin = gta4l_stats_now_us();
+	int result;
+
+	ramMode = (mode == 3u) ? 2u : mode;
+	if (why != nullptr) {
+		*why = "";
+	}
+	if (mode == 0u) {
+		if (why != nullptr) {
+			*why = "off";
+		}
+		return 0;
+	}
+	if ((firstLba == nullptr) || (blocks == 0u)) {
+		if (why != nullptr) {
+			*why = "argument";
+		}
+		return 0;
+	}
+	if (mode == 3u) {
+		uint32_t reset = 0;
+
+		/* Resume must never recreate the overlay. RamBlock's
+		 * sheng-data-reset argument would turn a valid header into a
+		 * fresh one, so refuse it in this mode. */
+		if (PE_parse_boot_argn("sheng-data-reset", &reset,
+		    sizeof(reset)) && ((reset == 1u) || (reset == 2u))) {
+			if (why != nullptr) {
+				*why = "reset not allowed";
+			}
+			return 0;
+		}
+	}
+	if ((gate == nullptr) || !online || (capacityBlocks == 0u)) {
+		if (why != nullptr) {
+			*why = "no driver";
+		}
+		return 0;
+	}
+	IOLockLock(reportLock);
+	valid = report.windows_valid;
+	published = report.windows_published;
+	image = report.windows_image_bytes;
+	IOLockUnlock(reportLock);
+	if ((valid == 0u) || (published != 2u) || (image == 0u)) {
+		if (why != nullptr) {
+			*why = "no verified layout";
+		}
+		return 0;
+	}
+	capacity = (uint64_t)capacityBlocks;
+	if (((uint64_t)GTA4L_EMMC_BLOCK_USERDATA_BASE_LBA +
+	    GTA4L_EMMC_BLOCK_USERDATA_BLOCKS) > capacity) {
+		if (why != nullptr) {
+			*why = "geometry";
+		}
+		return 0;
+	}
+
+	IOLockLock(gate);
+	if (storeArmed != 0u) {
+		result = (storeArmed == ramMode) ? 1 : 0;
+		if (result != 0) {
+			*firstLba = storePlan.first_lba;
+		} else if (why != nullptr) {
+			*why = "already open";
+		}
+		IOLockUnlock(gate);
+		return result;
+	}
+	if (!storeVerifyGpt()) {
+		if (why != nullptr) {
+			*why = "gpt";
+		}
+		IOLockUnlock(gate);
+		return 0;
+	}
+	result = gta4l_emmc_read_ext_csd(&host, ext_csd);
+	if (result != GTA4L_EMMC_OK) {
+		if (why != nullptr) {
+			*why = "ext_csd";
+		}
+		IOLockUnlock(gate);
+		return 0;
+	}
+	storeCacheCtrl = ext_csd[GTA4L_EMMC_EXT_CSD_CACHE_CTRL_OFF] & 1u;
+	storeCacheSize = (uint32_t)ext_csd[249] |
+	    ((uint32_t)ext_csd[250] << 8) |
+	    ((uint32_t)ext_csd[251] << 16) |
+	    ((uint32_t)ext_csd[252] << 24);
+	g_store_hs_timing = ext_csd[GTA4L_EMMC_EXT_CSD_HS_TIMING_OFF];
+	/* Byte 183 is write-only, so report the driver's verified mode. */
+	g_store_bus_width = host.bus_width;
+	g_store_ddr = ((gta4l_emmc_read_host_control2(&host) &
+	    GTA4L_EMMC_HOST_CONTROL2_UHS_MASK) ==
+	    GTA4L_EMMC_HOST_CONTROL2_UHS_DDR50) ? 1u : 0u;
+	g_store_clock_hz = host.clock_hz;
+	g_store_device_type = ext_csd[GTA4L_EMMC_EXT_CSD_DEVICE_TYPE_OFF];
+	g_store_wr_rel_param = ext_csd[GTA4L_EMMC_EXT_CSD_WR_REL_PARAM_OFF];
+	g_store_wr_rel_set = ext_csd[GTA4L_EMMC_EXT_CSD_WR_REL_SET_OFF];
+	g_store_rel_wr_sec_c = ext_csd[GTA4L_EMMC_EXT_CSD_REL_WR_SEC_C_OFF];
+	IOLog("GTA4L-EMMC STORE: ext_csd device_type=%u wr_rel_param=%u "
+	    "wr_rel_set=%u rel_wr_sec_c=%u\n",
+	    ext_csd[GTA4L_EMMC_EXT_CSD_DEVICE_TYPE_OFF],
+	    ext_csd[GTA4L_EMMC_EXT_CSD_WR_REL_PARAM_OFF],
+	    ext_csd[GTA4L_EMMC_EXT_CSD_WR_REL_SET_OFF],
+	    ext_csd[GTA4L_EMMC_EXT_CSD_REL_WR_SEC_C_OFF]);
+	if ((ramMode == 2u) && (storeCacheCtrl != 0u)) {
+		if (why != nullptr) {
+			*why = "cache enabled";
+		}
+		IOLockUnlock(gate);
+		return 0;
+	}
+	if (gta4l_emmc_store_pages(blocks, &pages) == 0) {
+		if (why != nullptr) {
+			*why = "size";
+		}
+		IOLockUnlock(gate);
+		return 0;
+	}
+	bzero(&geometry, sizeof(geometry));
+	geometry.partition_first_lba = GTA4L_EMMC_BLOCK_USERDATA_BASE_LBA;
+	geometry.partition_last_lba = (uint64_t)
+	    GTA4L_EMMC_BLOCK_USERDATA_BASE_LBA +
+	    GTA4L_EMMC_BLOCK_USERDATA_BLOCKS - 1u;
+	geometry.root_image_bytes = image;
+	geometry.disk_bytes = pages * GTA4L_EMMC_STORE_BLOCK_BYTES;
+	geometry.reserve_blocks = GTA4L_EMMC_STORE_RESERVE_BLOCKS;
+	geometry.guard_blocks = GTA4L_EMMC_STORE_GUARD_BLOCKS;
+	if (gta4l_emmc_store_plan_build(&geometry, &storePlan, &reason) == 0) {
+		if (why != nullptr) {
+			*why = gta4l_emmc_store_reason_string(reason);
+		}
+		IOLockUnlock(gate);
+		return 0;
+	}
+	if (storePlan.blocks != blocks) {
+		if (why != nullptr) {
+			*why = "size";
+		}
+		IOLockUnlock(gate);
+		return 0;
+	}
+	if (mode >= 2u) {
+		uint8_t *header;
+		uint32_t hindex;
+		int headerState;
+
+		header = (uint8_t *)IOMallocAligned(
+		    GTA4L_EMMC_STORE_BLOCK_BYTES, PAGE_SIZE);
+		if (header == nullptr) {
+			if (why != nullptr) {
+				*why = "header memory";
+			}
+			IOLockUnlock(gate);
+			return 0;
+		}
+		for (hindex = 0u;
+		    hindex < GTA4L_EMMC_STORE_SECTORS_PER_BLOCK; hindex++) {
+			if (gta4l_emmc_read_block(&host,
+			    storePlan.first_lba + hindex,
+			    header + hindex * GTA4L_EMMC_STORE_SECTOR_BYTES) !=
+			    GTA4L_EMMC_OK) {
+				IOFreeAligned(header,
+				    GTA4L_EMMC_STORE_BLOCK_BYTES);
+				if (why != nullptr) {
+					*why = "header read";
+				}
+				IOLockUnlock(gate);
+				return 0;
+			}
+		}
+		headerState = gta4l_emmc_store_header_state(header,
+		    GTA4L_EMMC_STORE_BLOCK_BYTES, pages,
+		    native_ram_block_seed_sha256);
+		IOFreeAligned(header, GTA4L_EMMC_STORE_BLOCK_BYTES);
+		if (!gta4l_emmc_store_mode_allows(mode, headerState)) {
+			if (why != nullptr) {
+				if (headerState ==
+				    GTA4L_EMMC_STORE_HEADER_DAMAGED) {
+					*why = "damaged metadata";
+				} else if (headerState ==
+				    GTA4L_EMMC_STORE_HEADER_OTHER_SEED) {
+					*why = "other seed";
+				} else if (headerState ==
+				    GTA4L_EMMC_STORE_HEADER_FOREIGN) {
+					*why = "foreign metadata";
+				} else if (mode == 2u) {
+					*why = "already initialized";
+				} else {
+					*why = "not initialized";
+				}
+			}
+			IOLockUnlock(gate);
+			return 0;
+		}
+	}
+	storeArmed = ramMode;
+	storeWriteFailed = false;
+	storeMultiWrite = true;
+	*firstLba = storePlan.first_lba;
+	IOLog("GTA4L-EMMC STORE: mode=%u ram=%u open=1 blocks=%llu lba=%llu "
+	    "cache=%u/%u\n", mode, ramMode, (unsigned long long)blocks,
+	    (unsigned long long)storePlan.first_lba, storeCacheCtrl,
+	    storeCacheSize);
+	__atomic_store_n(&g_stats_open_us,
+	    gta4l_stats_now_us() - openBegin, __ATOMIC_RELAXED);
+	IOLockUnlock(gate);
+	return 1;
+}
+
+int
+Gta4lEmmcBlock::storeRead(uint64_t relativeBlock, uint32_t blocks,
+    void *destination)
+{
+	uint64_t first = 0u;
+	uint64_t last = 0u;
+	uint32_t reason = GTA4L_EMMC_STORE_OK;
+	uint32_t index;
+	uint8_t *bytes = (uint8_t *)destination;
+
+	if ((destination == nullptr) || (blocks == 0u) || (gate == nullptr)) {
+		return 0;
+	}
+	gta4l_stats_add(&g_stats_sr_calls, 1u);
+	gta4l_stats_add(&g_stats_sr_blocks, blocks);
+	{
+		uint64_t t0 = gta4l_stats_now_us();
+		uint64_t t1;
+
+		IOLockLock(gate);
+		t1 = gta4l_stats_now_us();
+		gta4l_stats_add(&g_stats_gate_wait_us, t1 - t0);
+		if ((storeArmed == 0u) ||
+		    (gta4l_emmc_store_extent(&storePlan, relativeBlock, blocks,
+		    storeArmed, &first, &last, &reason) == 0)) {
+			gta4l_stats_hold(t1);
+			IOLockUnlock(gate);
+			return 0;
+		}
+		gta4l_stats_hold(t1);
+		IOLockUnlock(gate);
+	}
+	for (index = 0u; index < blocks; ) {
+		/* One CMD18 for up to eight 4 KiB blocks (32 KiB). The previous
+		 * path issued eight CMD17 per block, so the 6 GiB record-area
+		 * open alone paid 98,304 single-block reads. The gate is still
+		 * released between batches so verified-root reads interleave. */
+		const uint32_t kBatchBlocks = 8u;
+		struct gta4l_emmc_multi_result multi;
+		uint64_t t0 = gta4l_stats_now_us();
+		uint64_t t1;
+		uint32_t batch = blocks - index;
+		uint32_t sectors;
+		int rc;
+
+		if (batch > kBatchBlocks) {
+			batch = kBatchBlocks;
+		}
+		sectors = batch * GTA4L_EMMC_STORE_SECTORS_PER_BLOCK;
+		IOLockLock(gate);
+		t1 = gta4l_stats_now_us();
+		gta4l_stats_add(&g_stats_gate_wait_us, t1 - t0);
+		if (storeArmed == 0u) {
+			gta4l_stats_hold(t1);
+			IOLockUnlock(gate);
+			return 0;
+		}
+		rc = gta4l_emmc_read_multi_result(&host,
+		    first + (uint64_t)index *
+		    GTA4L_EMMC_STORE_SECTORS_PER_BLOCK, sectors,
+		    bytes + (uint64_t)index * GTA4L_EMMC_STORE_BLOCK_BYTES,
+		    &multi);
+		gta4l_stats_hold(t1);
+		IOLockUnlock(gate);
+		if ((rc != GTA4L_EMMC_OK) ||
+		    (multi.transport_result != GTA4L_EMMC_OK) ||
+		    (multi.requested_blocks != sectors) ||
+		    (multi.completed_blocks != sectors) ||
+		    (multi.stop_attempted == 0u) ||
+		    (multi.stop_result != 0)) {
+			return 0;
+		}
+		index += batch;
+	}
+	return 1;
+}
+
+int
+Gta4lEmmcBlock::storeWriteMulti(uint32_t lba, const void *source)
+{
+	struct gta4l_emmc_adma_result result;
+	uint32_t entries;
+	int rc;
+
+	if (!dmaMode) {
+		return gta4l_emmc_write_blocks(&host, lba,
+		    GTA4L_EMMC_STORE_SECTORS_PER_BLOCK, source);
+	}
+	gta4l_stats_add(&g_stats_adma_writes, 1u);
+	if ((dmaTable == nullptr) || (dmaBuffer == nullptr) ||
+	    (dmaBufferDescriptor == nullptr) ||
+	    (dmaTableDescriptor == nullptr)) {
+		gta4l_stats_add(&g_stats_adma_write_fails, 1u);
+		return GTA4L_EMMC_ERR_ARG;
+	}
+	/* SDR-only first qualification: copy the 4 KiB slot into the existing
+	 * 32-bit bounce buffer, clean it and the descriptor table, then run
+	 * CMD23+CMD25 with ADMA2. The caller holds the controller gate. */
+	memcpy(dmaBuffer, source, GTA4L_EMMC_STORE_BLOCK_BYTES);
+	entries = gta4l_emmc_block_adma_build(dmaTable,
+	    GTA4L_EMMC_BLOCK_DMA_TABLE_BYTES, dmaBufferPhysical,
+	    GTA4L_EMMC_STORE_BLOCK_BYTES,
+	    GTA4L_EMMC_BLOCK_DMA_MAX_ENTRY_BYTES);
+	if (entries == 0u) {
+		gta4l_stats_add(&g_stats_adma_write_fails, 1u);
+		return GTA4L_EMMC_ERR_ARG;
+	}
+	if (!dmaCacheStore(GTA4L_EMMC_STORE_BLOCK_BYTES)) {
+		gta4l_stats_add(&g_stats_adma_write_fails, 1u);
+		return GTA4L_EMMC_ERR_ARG;
+	}
+	rc = gta4l_emmc_write_blocks_adma(&host, lba,
+	    GTA4L_EMMC_STORE_SECTORS_PER_BLOCK, dmaTablePhysical,
+	    entries * 8u, &result);
+	if ((rc == GTA4L_EMMC_OK) &&
+	    (result.completed_blocks != GTA4L_EMMC_STORE_SECTORS_PER_BLOCK)) {
+		rc = GTA4L_EMMC_ERR_IO;
+	}
+	if (rc != GTA4L_EMMC_OK) {
+		gta4l_stats_add(&g_stats_adma_write_fails, 1u);
+	}
+	return rc;
+}
+
+int
+Gta4lEmmcBlock::storeWrite(uint64_t relativeBlock, uint32_t blocks,
+    const void *source)
+{
+	uint64_t first = 0u;
+	uint64_t last = 0u;
+	uint64_t lba;
+	uint32_t reason = GTA4L_EMMC_STORE_OK;
+	uint32_t index;
+	uint32_t sector;
+	const uint8_t *bytes = (const uint8_t *)source;
+
+	if ((source == nullptr) || (blocks == 0u) || (gate == nullptr)) {
+		return 0;
+	}
+	gta4l_stats_add(&g_stats_sw_calls, 1u);
+	gta4l_stats_add(&g_stats_sw_blocks, blocks);
+	{
+		uint64_t t0 = gta4l_stats_now_us();
+		uint64_t t1;
+
+		IOLockLock(gate);
+		t1 = gta4l_stats_now_us();
+		gta4l_stats_add(&g_stats_gate_wait_us, t1 - t0);
+		if ((storeArmed != 2u) || storeWriteFailed ||
+		    (__atomic_load_n(&g_store_panic_latched, __ATOMIC_ACQUIRE) != 0u) ||
+		    (gta4l_emmc_store_extent(&storePlan, relativeBlock, blocks,
+		    storeArmed, &first, &last, &reason) == 0)) {
+			gta4l_stats_hold(t1);
+			IOLockUnlock(gate);
+			return 0;
+		}
+		gta4l_stats_hold(t1);
+		IOLockUnlock(gate);
+	}
+	for (index = 0u; index < blocks; index++) {
+		/* One block under the gate, then let a verified-root read in.
+		 * The extent is fixed for the boot, so only the closed latch can
+		 * change here; RamBlock releases its own lock between page
+		 * commits, so store calls from two Data requests can interleave. */
+		uint64_t t0 = gta4l_stats_now_us();
+		uint64_t t1;
+		uint64_t blockLba;
+		int rc;
+
+		IOLockLock(gate);
+		t1 = gta4l_stats_now_us();
+		gta4l_stats_add(&g_stats_gate_wait_us, t1 - t0);
+		if ((storeArmed != 2u) || storeWriteFailed ||
+		    (__atomic_load_n(&g_store_panic_latched, __ATOMIC_ACQUIRE) != 0u)) {
+			gta4l_stats_hold(t1);
+			IOLockUnlock(gate);
+			return 0;
+		}
+		blockLba = first + (uint64_t)index *
+		    GTA4L_EMMC_STORE_SECTORS_PER_BLOCK;
+		if (blockLba > 0xFFFFFFFFull) {
+			storeWriteFailed = true;
+			IOLog("GTA4L-EMMC STORE: media write failed at "
+			    "lba %llu; writes disabled\n",
+			    (unsigned long long)blockLba);
+			gta4l_stats_hold(t1);
+			IOLockUnlock(gate);
+			return 0;
+		}
+		if (gta4l_emmc_store_sector(&storePlan, blockLba,
+		    GTA4L_EMMC_STORE_SECTORS_PER_BLOCK, storeArmed,
+		    &reason) == 0) {
+			storeWriteFailed = true;
+			IOLog("GTA4L-EMMC STORE: sector bound failed at "
+			    "lba %llu; writes disabled\n",
+			    (unsigned long long)blockLba);
+			gta4l_stats_hold(t1);
+			IOLockUnlock(gate);
+			return 0;
+		}
+		if (storeMultiWrite) {
+			/* One CMD23 + CMD25 for the whole 4 KiB slot instead of
+			 * eight CMD24s. Record sectors stay single-sector. */
+			uint64_t w0 = gta4l_stats_now_us();
+			uint64_t w1;
+
+			rc = storeWriteMulti((uint32_t)blockLba,
+			    bytes + (uint64_t)index *
+			    GTA4L_EMMC_STORE_BLOCK_BYTES);
+			w1 = gta4l_stats_now_us();
+			if (rc == GTA4L_EMMC_ERR_NO_CMD23) {
+				/* The card refused SET_BLOCK_COUNT and no data
+				 * was sent; retry this slot with CMD24. */
+				storeMultiWrite = false;
+				IOLog("GTA4L-EMMC STORE: CMD23 refused; "
+				    "using CMD24\n");
+			} else if (rc != GTA4L_EMMC_OK) {
+				storeWriteFailed = true;
+				IOLog("GTA4L-EMMC STORE: multi-block write "
+				    "failed at lba %llu; writes disabled\n",
+				    (unsigned long long)blockLba);
+				gta4l_stats_hold(t1);
+				IOLockUnlock(gate);
+				return 0;
+			} else {
+				if (storeVerify() != 0u) {
+					uint8_t check[
+					    GTA4L_EMMC_STORE_SECTOR_BYTES];
+					int verifyError = 0;
+
+					/* Qualify CMD25 before its record can be
+					 * committed: a failed or misplaced slot
+					 * must keep the old committed slot. */
+					for (sector = 0u;
+					    sector <
+					    GTA4L_EMMC_STORE_SECTORS_PER_BLOCK;
+					    sector++) {
+						rc = gta4l_emmc_read_block(&host,
+						    blockLba + sector, check);
+						if ((rc != GTA4L_EMMC_OK) ||
+						    (memcmp(check,
+						    bytes + (uint64_t)index *
+						    GTA4L_EMMC_STORE_BLOCK_BYTES +
+						    sector *
+						    GTA4L_EMMC_STORE_SECTOR_BYTES,
+						    GTA4L_EMMC_STORE_SECTOR_BYTES)
+						    != 0)) {
+							verifyError = 1;
+							break;
+						}
+					}
+					if (verifyError != 0) {
+						storeWriteFailed = true;
+						IOLog("GTA4L-EMMC STORE: "
+						    "multi-block verify failed at "
+						    "lba %llu; writes disabled\n",
+						    (unsigned long long)
+						    blockLba);
+						gta4l_stats_hold(t1);
+						IOLockUnlock(gate);
+						return 0;
+					}
+				}
+				gta4l_stats_add(&g_stats_c24_count, 1u);
+				gta4l_stats_add(&g_stats_c24_us, w1 - w0);
+				gta4l_stats_max(&g_stats_c24_max_us,
+				    w1 - w0);
+				gta4l_stats_hold(t1);
+				IOLockUnlock(gate);
+				continue;
+			}
+		}
+		for (sector = 0u;
+		    sector < GTA4L_EMMC_STORE_SECTORS_PER_BLOCK; sector++) {
+			uint64_t w0;
+			uint64_t w1;
+
+			lba = blockLba + sector;
+			w0 = gta4l_stats_now_us();
+			rc = gta4l_emmc_write_sector(&host, (uint32_t)lba,
+			    bytes + (uint64_t)index *
+			    GTA4L_EMMC_STORE_BLOCK_BYTES +
+			    sector * GTA4L_EMMC_STORE_SECTOR_BYTES);
+			w1 = gta4l_stats_now_us();
+			gta4l_stats_add(&g_stats_c24_count, 1u);
+			gta4l_stats_add(&g_stats_c24_us, w1 - w0);
+			gta4l_stats_max(&g_stats_c24_max_us, w1 - w0);
+			if (rc != GTA4L_EMMC_OK) {
+				storeWriteFailed = true;
+				IOLog("GTA4L-EMMC STORE: media write failed at "
+				    "lba %llu; writes disabled\n",
+				    (unsigned long long)lba);
+				gta4l_stats_hold(t1);
+				IOLockUnlock(gate);
+				return 0;
+			}
+		}
+		gta4l_stats_hold(t1);
+		IOLockUnlock(gate);
+	}
+	return 1;
+}
+
+int
+Gta4lEmmcBlock::storeWriteSector(uint64_t relativeBlock, uint32_t sector,
+    const void *source)
+{
+	uint64_t first = 0u;
+	uint64_t last = 0u;
+	uint64_t lba;
+	uint32_t reason = GTA4L_EMMC_STORE_OK;
+	uint64_t t0;
+	uint64_t t1;
+	uint64_t w0;
+	uint64_t w1;
+	int rc;
+
+	if ((source == nullptr) ||
+	    (sector >= GTA4L_EMMC_STORE_SECTORS_PER_BLOCK) ||
+	    (gate == nullptr)) {
+		return 0;
+	}
+	gta4l_stats_add(&g_stats_sw_calls, 1u);
+	t0 = gta4l_stats_now_us();
+	IOLockLock(gate);
+	t1 = gta4l_stats_now_us();
+	gta4l_stats_add(&g_stats_gate_wait_us, t1 - t0);
+	if ((storeArmed != 2u) || storeWriteFailed ||
+	    (__atomic_load_n(&g_store_panic_latched, __ATOMIC_ACQUIRE) != 0u) ||
+	    (gta4l_emmc_store_extent(&storePlan, relativeBlock, 1u,
+	    storeArmed, &first, &last, &reason) == 0)) {
+		gta4l_stats_hold(t1);
+		IOLockUnlock(gate);
+		return 0;
+	}
+	lba = first + sector;
+	/* Second bound check, immediately before the media command. */
+	if ((lba > 0xFFFFFFFFull) ||
+	    (gta4l_emmc_store_sector(&storePlan, lba, 1u, storeArmed,
+	    &reason) == 0)) {
+		gta4l_stats_hold(t1);
+		IOLockUnlock(gate);
+		return 0;
+	}
+	w0 = gta4l_stats_now_us();
+	rc = gta4l_emmc_write_sector(&host, (uint32_t)lba,
+	    source);
+	w1 = gta4l_stats_now_us();
+	gta4l_stats_add(&g_stats_c24_count, 1u);
+	gta4l_stats_add(&g_stats_c24_us, w1 - w0);
+	gta4l_stats_max(&g_stats_c24_max_us, w1 - w0);
+	if (rc != GTA4L_EMMC_OK) {
+		storeWriteFailed = true;
+		IOLog("GTA4L-EMMC STORE: media write failed at lba %llu; "
+		    "writes disabled\n", (unsigned long long)lba);
+		gta4l_stats_hold(t1);
+		IOLockUnlock(gate);
+		return 0;
+	}
+	gta4l_stats_add(&g_stats_record_writes, 1u);
+	gta4l_stats_hold(t1);
+	IOLockUnlock(gate);
+	return 1;
+}
+
+int
+Gta4lEmmcBlock::storeSync(void)
+{
+	return ((storeArmed == 2u) && !storeWriteFailed) ? 1 : 0;
+}
+
+bool
+Gta4lEmmcBlock::storeVerifyGpt(void)
+{
+	uint8_t pmbr[GTA4L_EMMC_BLOCK_BYTES];
+	uint8_t header[GTA4L_EMMC_BLOCK_BYTES];
+	uint8_t *array = nullptr;
+	struct gta4l_emmc_block_gpt *gpt = nullptr;
+	struct gta4l_emmc_block_gpt *backup = nullptr;
+	uint64_t entry_lba = 0u;
+	uint32_t slots = 0u;
+	uint32_t index;
+	uint32_t arrayBytes = 0u;
+	uint32_t found = 0u;
+	bool result = false;
+
+	if ((gate == nullptr) || (capacityBlocks == 0u)) {
+		return false;
+	}
+	if ((gta4l_emmc_read_block(&host, 0u, pmbr) != GTA4L_EMMC_OK) ||
+	    (gta4l_emmc_read_block(&host, 1u, header) != GTA4L_EMMC_OK)) {
+		return false;
+	}
+	if ((gta4l_emmc_block_gpt_geometry(header, capacityBlocks, 1,
+	    &entry_lba, &slots) == 0) || (slots == 0u) ||
+	    (slots > GTA4L_EMMC_BLOCK_PARTMAP_MAX_SLOTS)) {
+		return false;
+	}
+	arrayBytes = slots * GTA4L_EMMC_BLOCK_WINDOWS_ENTRY_BYTES;
+	array = (uint8_t *)IOMallocAligned(arrayBytes, PAGE_SIZE);
+	gpt = (struct gta4l_emmc_block_gpt *)IOMalloc(sizeof(*gpt));
+	backup = (struct gta4l_emmc_block_gpt *)IOMalloc(sizeof(*backup));
+	if ((array == nullptr) || (gpt == nullptr) || (backup == nullptr)) {
+		goto out;
+	}
+	bzero(gpt, sizeof(*gpt));
+	bzero(backup, sizeof(*backup));
+	for (index = 0u;
+	    index < arrayBytes / GTA4L_EMMC_BLOCK_BYTES; index++) {
+		if (gta4l_emmc_read_block(&host, entry_lba + index,
+		    array + index * GTA4L_EMMC_BLOCK_BYTES) !=
+		    GTA4L_EMMC_OK) {
+			goto out;
+		}
+	}
+	if (gta4l_emmc_block_gpt_primary(pmbr, header, array,
+	    capacityBlocks, gpt) == 0) {
+		goto out;
+	}
+	if (gta4l_emmc_read_block(&host, (uint64_t)capacityBlocks - 1u,
+	    header) != GTA4L_EMMC_OK) {
+		goto out;
+	}
+	if ((gta4l_emmc_block_gpt_geometry(header, capacityBlocks, 0,
+	    &entry_lba, &slots) == 0) || (slots == 0u) ||
+	    (slots > GTA4L_EMMC_BLOCK_PARTMAP_MAX_SLOTS)) {
+		goto out;
+	}
+	if (slots * GTA4L_EMMC_BLOCK_WINDOWS_ENTRY_BYTES > arrayBytes) {
+		goto out;
+	}
+	for (index = 0u;
+	    index < slots * GTA4L_EMMC_BLOCK_WINDOWS_ENTRY_BYTES /
+	    GTA4L_EMMC_BLOCK_BYTES; index++) {
+		if (gta4l_emmc_read_block(&host, entry_lba + index,
+		    array + index * GTA4L_EMMC_BLOCK_BYTES) !=
+		    GTA4L_EMMC_OK) {
+			goto out;
+		}
+	}
+	if (gta4l_emmc_block_gpt_backup(header, array, capacityBlocks,
+	    gpt, backup) == 0) {
+		goto out;
+	}
+	if ((gpt->pmbr == 0u) || (gpt->hdr == 0u) || (gpt->arr == 0u) ||
+	    (gpt->bak == 0u) || (gpt->xcheck == 0u) ||
+	    (gpt->reason != GTA4L_EMMC_BLOCK_PARTMAP_REASON_NONE)) {
+		goto out;
+	}
+	for (index = 0u; index < gpt->used; index++) {
+		if ((gpt->entry[index].base ==
+		    GTA4L_EMMC_BLOCK_USERDATA_BASE_BYTES) &&
+		    (gpt->entry[index].size ==
+		    GTA4L_EMMC_BLOCK_USERDATA_SIZE_BYTES)) {
+			found++;
+		}
+	}
+	if (found != 1u) {
+		goto out;
+	}
+	IOLog("GTA4L-EMMC STORE: gpt ok slots=%u used=%u\n", gpt->slots,
+	    gpt->used);
+	result = true;
+out:
+	if (array != nullptr) {
+		IOFreeAligned(array, arrayBytes);
+	}
+	if (gpt != nullptr) {
+		IOFree(gpt, sizeof(*gpt));
+	}
+	if (backup != nullptr) {
+		IOFree(backup, sizeof(*backup));
+	}
+	return result;
+}
+
+unsigned
+Gta4lEmmcBlock::storeGptCheck(void)
+{
+	unsigned valid;
+
+	if (reportLock == nullptr) {
+		return 0;
+	}
+	IOLockLock(reportLock);
+	valid = ((report.windows_valid != 0u) &&
+	    (report.windows_published == 2u)) ? 1u : 0u;
+	IOLockUnlock(reportLock);
+	return valid;
+}
+
+extern volatile uint64_t native_ram_block_bytes;
+
+void
+Gta4lEmmcBlock::runScratch(void)
+{
+	/*
+	 * Retired. The legacy scratch LBA 0x03000000 now lies inside the
+	 * installed 6 GiB page-slot area, so writing it can destroy live Data.
+	 * The size guard that used to protect the expanded layouts read
+	 * native_ram_block_bytes, which is still 0 when this report thread runs
+	 * (and after a failed RamBlock start), so it could pass when it must
+	 * not. Refuse unconditionally; the boot argument is no longer wired to
+	 * this function.
+	 */
+	IOLog("GTA4L-EMMC SCRATCH: retired; refusing LBA %llu\n",
+	    (unsigned long long)GTA4L_EMMC_SCRATCH_LBA);
+	return;
+#if 0
+	uint8_t *original = nullptr;
+	uint8_t *pattern = nullptr;
+	uint8_t *readback = nullptr;
+	uint8_t *guards = nullptr;
+	uint8_t ext_csd[GTA4L_EMMC_EXT_CSD_BYTES];
+	const uint64_t lba = GTA4L_EMMC_SCRATCH_LBA;
+	const uint64_t before = lba - 8u;
+	const uint64_t after = lba + 8u;
+	uint32_t rc = 0u;
+	uint32_t stage = 0u;
+	uint32_t pw = 0u;
+	uint32_t pr = 0u;
+	uint32_t rw = 0u;
+	uint32_t rr = 0u;
+	uint32_t gd = 0u;
+	uint32_t cc = 0xffffffffu;
+	uint32_t ph = 0u;
+	uint32_t fed = 0u;
+	uint32_t c13a = 0u;
+	uint32_t c13t = 0u;
+	uint32_t t13a = 0u;
+	uint32_t t13t = 0u;
+	uint32_t sok = 0u;
+	uint32_t flba = 0u;
+	int ferr = 0;
+	uint32_t fr1 = 0u;
+	uint32_t fpresent = 0u;
+	uint32_t fnormal = 0u;
+	uint32_t ferror = 0u;
+	uint32_t index;
+	uint32_t sector;
+	uint32_t word;
+	int wr;
+
+	if ((gate == nullptr) || (capacityBlocks == 0u)) {
+		stage = 1u;
+		rc = 1u;
+		goto done;
+	}
+	original = (uint8_t *)IOMallocAligned(GTA4L_EMMC_BLOCK_BYTES * 8u,
+	    PAGE_SIZE);
+	pattern = (uint8_t *)IOMallocAligned(GTA4L_EMMC_BLOCK_BYTES * 8u,
+	    PAGE_SIZE);
+	readback = (uint8_t *)IOMallocAligned(GTA4L_EMMC_BLOCK_BYTES * 8u,
+	    PAGE_SIZE);
+	guards = (uint8_t *)IOMallocAligned(GTA4L_EMMC_BLOCK_BYTES * 16u,
+	    PAGE_SIZE);
+	if ((original == nullptr) || (pattern == nullptr) ||
+	    (readback == nullptr) || (guards == nullptr)) {
+		stage = 2u;
+		rc = 1u;
+		goto done;
+	}
+	IOLockLock(gate);
+	if (!storeVerifyGpt()) {
+		stage = 3u;
+		rc = 1u;
+		goto unlock;
+	}
+	if (((lba % 8u) != 0u) ||
+	    (lba < (uint64_t)GTA4L_EMMC_BLOCK_USERDATA_BASE_LBA) ||
+	    ((lba + 8u) > ((uint64_t)GTA4L_EMMC_BLOCK_USERDATA_BASE_LBA +
+	    GTA4L_EMMC_BLOCK_USERDATA_BLOCKS))) {
+		stage = 4u;
+		rc = 1u;
+		goto unlock;
+	}
+	if (gta4l_emmc_read_ext_csd(&host, ext_csd) != GTA4L_EMMC_OK) {
+		stage = 5u;
+		rc = 1u;
+		goto unlock;
+	}
+	cc = ext_csd[GTA4L_EMMC_EXT_CSD_CACHE_CTRL_OFF] & 1u;
+	if (cc != 0u) {
+		stage = 6u;
+		rc = 1u;
+		goto unlock;
+	}
+	for (index = 0u; index < 8u; index++) {
+		if (gta4l_emmc_read_block(&host, before + index,
+		    guards + index * GTA4L_EMMC_BLOCK_BYTES) !=
+		    GTA4L_EMMC_OK) {
+			stage = 7u;
+			rc = 1u;
+			goto unlock;
+		}
+	}
+	for (index = 0u; index < 8u; index++) {
+		if (gta4l_emmc_read_block(&host, lba + index,
+		    original + index * GTA4L_EMMC_BLOCK_BYTES) !=
+		    GTA4L_EMMC_OK) {
+			stage = 8u;
+			rc = 1u;
+			goto unlock;
+		}
+	}
+	for (index = 0u; index < 8u; index++) {
+		if (gta4l_emmc_read_block(&host, after + index,
+		    guards + GTA4L_EMMC_BLOCK_BYTES * 8u +
+		    index * GTA4L_EMMC_BLOCK_BYTES) != GTA4L_EMMC_OK) {
+			stage = 9u;
+			rc = 1u;
+			goto unlock;
+		}
+	}
+	/* Every byte, not only the first sector: the earlier candidate filled
+	 * 512 bytes and submitted the same buffer eight times. */
+	for (index = 0u;
+	    index < ((GTA4L_EMMC_BLOCK_BYTES * 8u) / 4u); index++) {
+		word = 0xa5c30000u ^ (index * 0x01010101u);
+		memcpy(pattern + index * 4u, &word, 4u);
+	}
+	for (sector = 0u; sector < 8u; sector++) {
+		wr = gta4l_emmc_write_sector(&host, (uint32_t)(lba + sector),
+		    pattern + sector * GTA4L_EMMC_BLOCK_BYTES);
+		t13a += host.cmd13_attempts;
+		t13t += host.cmd13_timeouts;
+		if (wr != GTA4L_EMMC_OK) {
+			stage = 10u;
+			rc = 1u;
+			flba = (uint32_t)(lba + sector);
+			ph = host.write_phase;
+			fed = host.write_fed;
+			c13a = host.cmd13_attempts;
+			c13t = host.cmd13_timeouts;
+			ferr = wr;
+			fr1 = host.card_status;
+			fpresent = host.fail_present;
+			fnormal = host.fail_normal;
+			ferror = host.fail_error;
+			goto unlock;
+		}
+		sok++;
+	}
+	pw = 1u;
+	for (sector = 0u; sector < 8u; sector++) {
+		if (gta4l_emmc_read_block(&host, lba + sector,
+		    readback + sector * GTA4L_EMMC_BLOCK_BYTES) !=
+		    GTA4L_EMMC_OK) {
+			stage = 11u;
+			rc = 1u;
+			goto unlock;
+		}
+	}
+	if (memcmp(readback, pattern, GTA4L_EMMC_BLOCK_BYTES * 8u) != 0) {
+		stage = 12u;
+		rc = 1u;
+		goto unlock;
+	}
+	pr = 1u;
+	for (sector = 0u; sector < 8u; sector++) {
+		wr = gta4l_emmc_write_sector(&host, (uint32_t)(lba + sector),
+		    original + sector * GTA4L_EMMC_BLOCK_BYTES);
+		t13a += host.cmd13_attempts;
+		t13t += host.cmd13_timeouts;
+		if (wr != GTA4L_EMMC_OK) {
+			stage = 13u;
+			rc = 1u;
+			flba = (uint32_t)(lba + sector);
+			ph = host.write_phase;
+			fed = host.write_fed;
+			c13a = host.cmd13_attempts;
+			c13t = host.cmd13_timeouts;
+			ferr = wr;
+			fr1 = host.card_status;
+			fpresent = host.fail_present;
+			fnormal = host.fail_normal;
+			ferror = host.fail_error;
+			goto unlock;
+		}
+		sok++;
+	}
+	rw = 1u;
+	for (sector = 0u; sector < 8u; sector++) {
+		if (gta4l_emmc_read_block(&host, lba + sector,
+		    readback + sector * GTA4L_EMMC_BLOCK_BYTES) !=
+		    GTA4L_EMMC_OK) {
+			stage = 14u;
+			rc = 1u;
+			goto unlock;
+		}
+	}
+	if (memcmp(readback, original, GTA4L_EMMC_BLOCK_BYTES * 8u) != 0) {
+		stage = 15u;
+		rc = 1u;
+		goto unlock;
+	}
+	rr = 1u;
+	for (index = 0u; index < 8u; index++) {
+		if (gta4l_emmc_read_block(&host, before + index,
+		    readback + index * GTA4L_EMMC_BLOCK_BYTES) !=
+		    GTA4L_EMMC_OK) {
+			stage = 16u;
+			rc = 1u;
+			goto unlock;
+		}
+	}
+	if (memcmp(readback, guards, GTA4L_EMMC_BLOCK_BYTES * 8u) != 0) {
+		stage = 17u;
+		rc = 1u;
+		goto unlock;
+	}
+	for (index = 0u; index < 8u; index++) {
+		if (gta4l_emmc_read_block(&host, after + index,
+		    readback + index * GTA4L_EMMC_BLOCK_BYTES) !=
+		    GTA4L_EMMC_OK) {
+			stage = 18u;
+			rc = 1u;
+			goto unlock;
+		}
+	}
+	if (memcmp(readback, guards + GTA4L_EMMC_BLOCK_BYTES * 8u,
+	    GTA4L_EMMC_BLOCK_BYTES * 8u) != 0) {
+		stage = 19u;
+		rc = 1u;
+		goto unlock;
+	}
+	gd = 1u;
+unlock:
+	IOLockUnlock(gate);
+done:
+	panic("GTA4L-EMMC SCRATCH: rc=%u st=%u ph=%u fed=%u c13a=%u c13t=%u "
+	    "t13a=%u t13t=%u lba=0x%x sok=%u flba=0x%x err=%d r1=0x%x "
+	    "ps=0x%x ni=0x%x ei=0x%x pw=%u pr=%u rw=%u rr=%u gd=%u cc=%u",
+	    rc, stage, ph, fed, c13a, c13t, t13a, t13t, (unsigned)lba, sok,
+	    flba, ferr, fr1, fpresent, fnormal, ferror, pw, pr, rw, rr, gd,
+	    cc);
+#endif /* 0 */
+}
+
+/* The kernel can reach the Data mount before runWindows() has published the
+ * verified windows and registered the owner. Persistence was requested, so
+ * wait for the owner rather than behaving as if the store were absent; a
+ * timeout refuses the mount instead of publishing a volatile Data volume. */
+#define GTA4L_EMMC_STORE_OWNER_WAIT_MS 60000u
+#define GTA4L_EMMC_STORE_OWNER_POLL_MS 50u
+
+static bool
+gta4l_store_owner_wait(uint32_t *waitedMs)
+{
+	uint32_t waited = 0u;
+
+	while ((gta4l_store_owner == nullptr) &&
+	    (waited < GTA4L_EMMC_STORE_OWNER_WAIT_MS)) {
+		IOSleep(GTA4L_EMMC_STORE_OWNER_POLL_MS);
+		waited += GTA4L_EMMC_STORE_OWNER_POLL_MS;
+#ifdef GTA4L_EMMC_BLOCK_HOST_TEST
+		if ((gta4l_store_owner == nullptr) &&
+		    (gta4l_test_store_owner_hook != nullptr)) {
+			gta4l_test_store_owner_hook();
+		}
+#endif
+	}
+	if (waitedMs != nullptr) {
+		*waitedMs = waited;
+	}
+	return (gta4l_store_owner != nullptr);
+}
+
 extern "C" unsigned
 native_ufs_store_mode(void)
 {
-	return 0;
+	uint32_t value = 0;
+	unsigned mode;
+
+	if (gta4l_store_owner != nullptr) {
+		mode = gta4l_store_owner->storeMode();
+	} else if (PE_parse_boot_argn("gta4l-data-persist", &value,
+	    sizeof(value)) && (value <= 3u)) {
+		/* RamBlock asks before runWindows() registers the owner. Report
+		 * the requested policy so it never takes the volatile path
+		 * while persistence was asked for. */
+		mode = (unsigned)value;
+	} else {
+		mode = 0u;
+	}
+	__atomic_store_n(&g_store_mode_reported, mode, __ATOMIC_RELAXED);
+
+	/* RamBlock knows read-only (1) and read-write (2). Resume (3) uses the
+	 * read-write path only after storeOpen validated the exact header. */
+	return (mode == 3u) ? 2u : mode;
 }
 
 extern "C" int
-native_ufs_store_open(uint64_t, uint64_t *, const char **)
+native_ufs_store_open(uint64_t blocks, uint64_t *firstLba,
+    const char **why)
 {
-	return 0;
+	uint64_t openBegin = gta4l_stats_now_us();
+	uint32_t waitedMs = 0u;
+	Gta4lEmmcBlock *owner = nullptr;
+	int result;
+
+	__atomic_store_n(&g_store_open_call_us, openBegin, __ATOMIC_RELAXED);
+	if (!gta4l_store_owner_wait(&waitedMs) ||
+	    ((owner = gta4l_store_owner) == nullptr)) {
+		__atomic_store_n(&g_store_open_wait_us,
+		    gta4l_stats_now_us() - openBegin, __ATOMIC_RELAXED);
+		IOLog("GTA4L-EMMC STORE: open refused: owner timeout after "
+		    "%u ms\n", waitedMs);
+		if (why != nullptr) {
+			*why = "owner timeout";
+		}
+		return 0;
+	}
+	__atomic_store_n(&g_store_open_wait_us,
+	    gta4l_stats_now_us() - openBegin, __ATOMIC_RELAXED);
+	result = owner->storeOpen(blocks, firstLba, why);
+	if (result == 0) {
+		IOLog("GTA4L-EMMC STORE: mode=%u open refused: %s\n",
+		    owner->storeMode(),
+		    ((why != nullptr) && (*why != nullptr) && (**why != 0)) ?
+		    *why : "unknown");
+	}
+	return result;
 }
 
 extern "C" int
-native_ufs_store_read(uint64_t, uint32_t, void *)
+native_ufs_store_read(uint64_t relativeBlock, uint32_t blocks,
+    void *destination)
 {
-	return 0;
+	return (gta4l_store_owner != nullptr) ?
+	    gta4l_store_owner->storeRead(relativeBlock, blocks,
+	    destination) : 0;
 }
 
 extern "C" int
-native_ufs_store_write(uint64_t, uint32_t, const void *)
+native_ufs_store_write(uint64_t relativeBlock, uint32_t blocks,
+    const void *source)
 {
-	return 0;
+	return (gta4l_store_owner != nullptr) ?
+	    gta4l_store_owner->storeWrite(relativeBlock, blocks, source) : 0;
+}
+
+extern "C" int
+native_ufs_store_write_sector(uint64_t relativeBlock, uint32_t sector,
+    const void *source)
+{
+	return (gta4l_store_owner != nullptr) ?
+	    gta4l_store_owner->storeWriteSector(relativeBlock, sector,
+	    source) : 0;
 }
 
 extern "C" int
 native_ufs_store_sync(void)
 {
-	return 0;
+	return (gta4l_store_owner != nullptr) ?
+	    gta4l_store_owner->storeSync() : 0;
 }
 
 extern "C" unsigned
 native_ufs_store_gpt_check(void)
 {
-	return 0;
+	return (gta4l_store_owner != nullptr) ?
+	    gta4l_store_owner->storeGptCheck() : 0u;
 }
 
 /* The prelinked original storage class has no exported doUnmap or
  * provision-status implementation, while the provider's vtable inherits
  * those slots. Keep these local so the original class's exported names
- * still resolve to its own methods. */
+ * still resolve to its own methods. The host test supplies its own. */
+#if !defined(GTA4L_EMMC_BLOCK_HOST_TEST)
 __attribute__((visibility("hidden"))) IOReturn
 IOBlockStorageDevice::doUnmap(IOBlockStorageDeviceExtent *, UInt32,
     IOStorageUnmapOptions)
@@ -12201,8 +13931,10 @@ IOBlockStorageDevice::doGetProvisionStatus(UInt64, UInt64, UInt32 *,
 {
 	return kIOReturnUnsupported;
 }
+#endif /* !GTA4L_EMMC_BLOCK_HOST_TEST */
 #endif
 
+#if GTA4L_EMMC_BLOCK_VERIFY_BUILT
 
 static void
 gta4l_verified_reset(void)
@@ -14726,12 +16458,60 @@ Gta4lEmmcBlock::runReport()
 		report.speed_segments = 1u;
 		report.speed_capacity = capacityBlocks;
 	}
+#if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
+	{
+		uint32_t statsSeconds = 0u;
+
+		if (PE_parse_boot_argn("gta4l-emmc-stats", &statsSeconds,
+		    sizeof(statsSeconds)) && (statsSeconds != 0u) &&
+		    (__atomic_exchange_n(&g_stats_started, 1u,
+		    __ATOMIC_RELAXED) == 0u)) {
+			uint32_t interval = 30u;
+			(void)PE_parse_boot_argn("gta4l-emmc-stats-interval",
+			    &interval, sizeof(interval));
+			if (interval == 0u) {
+				interval = 30u;
+			}
+			if (interval > statsSeconds) {
+				interval = statsSeconds;
+			}
+			g_stats_deadline_s = statsSeconds;
+			g_stats_interval_s = interval;
+			{
+				uint32_t q1 = 0u;
+
+				if (PE_parse_boot_argn("gta4l-emmc-stats-q1",
+				    &q1, sizeof(q1)) && (q1 != 0u)) {
+					g_stats_q1 = 1u;
+				}
+			}
+			g_stats_count = 0u;
+			g_stats_armed = 1u;
+		}
+	}
+#endif
+#if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
+	{
+		uint32_t scratchValue = 0u;
+
+		if (PE_parse_boot_argn("gta4l-emmc-scratch", &scratchValue,
+		    sizeof(scratchValue)) && (scratchValue == 1u)) {
+			/* The scratch page is inside the 6 GiB store. Keep the
+			 * boot usable instead of returning without windows. */
+			IOLog("GTA4L-EMMC SCRATCH: retired; ignoring the boot "
+			    "argument\n");
+		}
+	}
+#endif
 	if (bulkMode) {
 		runBulk();
 		return;
 	}
 	if (windowsMode) {
 		runWindows();
+		if (g_stats_armed != 0u) {
+			gta4l_stats_run();
+		}
 		return;
 	}
 	if (speedMode) {

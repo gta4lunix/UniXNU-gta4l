@@ -30,6 +30,22 @@ SCENARIOS = [
     'read-arg',
     'read-out-of-range',
     'read-last-block',
+    'write-sector-success',
+    'write-sector-crc',
+    'write-sector-timeout',
+    'write-sector-no-tc',
+    'write-sector-r1-error',
+    'write-sector-fifo-stall',
+    'write-sector-fifo-partial',
+    'write-sector-cmd13-retry',
+    'write-sector-cmd13-stuck',
+    'write-sector-cmd13-slow-ready',
+    'write-sector-recover-crc',
+    'write-sector-never-ready',
+    'write-sector-out-of-range',
+    'write-multi-success',
+    'write-multi-no-cmd23',
+    'write-multi-crc',
     'read-without-init',
     'read-data-timeout',
     'read-data-crc',
@@ -150,6 +166,14 @@ SCENARIOS = [
     'adma-length',
     'adma-crc',
     'adma-arg',
+    'adma-write-success',
+    'adma-write-error',
+    'adma-write-no-tc',
+    'adma-write-length',
+    'adma-write-crc',
+    'adma-write-card-status',
+    'adma-write-no-cmd23',
+    'adma-write-arg',
     'multi-success',
     'multi-repeat',
     'multi-timing-s21',
@@ -281,8 +305,6 @@ FORBIDDEN_CORE = [
     'panic(',
     'printf(',
     'kprintf(',
-    'GTA4L_EMMC_CMD24',
-    'GTA4L_EMMC_CMD25',
     'CQE',
     'cqhci',
     'ICE_CORE',
@@ -327,6 +349,13 @@ def check_source() -> None:
     for token in FORBIDDEN_CORE:
         assert token not in core, f'forbidden core token: {token}'
 
+    # Multi-block writes exist only behind the opt-in store; the default block
+    # device still publishes no write path. CMD23+CMD25 must stay paired and
+    # bounded to one 4 KiB page slot.
+    assert 'gta4l_emmc_write_blocks' in core
+    assert 'GTA4L_EMMC_CMD23' in core and 'GTA4L_EMMC_CMD25' in core
+    assert 'GTA4L_EMMC_TM_MULTI' in core
+    assert 'GTA4L_EMMC_MAX_MULTI_BLOCKS' in header
     assert 'gta4l_emmc_read_data' in core
     assert 'gta4l_emmc_wait8(' in core, 'byte-width reset poll missing'
     assert re.search(
@@ -567,6 +596,23 @@ def main() -> int:
         # completion or sector-size check must be rejected by the same
         # simulator that accepts the real core.
         mutations = [
+            ('write-r1-order',
+             '\t\t\tif ((strict != 0) && (response != 0) &&\n'
+             '\t\t\t    ((response[0] & GTA4L_EMMC_R1_ERROR_MASK) != 0)) {\n'
+             '\t\t\t\thost->card_status = response[0];\n'
+             '\t\t\t\terror = gta4l_emmc_read16(host,\n'
+             '\t\t\t\t    GTA4L_EMMC_SPACE_SDHCI,\n'
+             '\t\t\t\t    GTA4L_EMMC_REG_ERROR_INT_STATUS);\n'
+             '\t\t\t\tpresent = gta4l_emmc_read32(host,\n'
+             '\t\t\t\t    GTA4L_EMMC_SPACE_SDHCI,\n'
+             '\t\t\t\t    GTA4L_EMMC_REG_PRESENT_STATE);\n'
+             '\t\t\t\tgta4l_emmc_record_failure(host, index, argument,\n'
+             '\t\t\t\t    command, error, normal, present);\n'
+             '\t\t\t\tgta4l_emmc_clear_interrupts(host);\n'
+             '\t\t\t\treturn GTA4L_EMMC_ERR_CARD_STATUS;\n'
+             '\t\t\t}\n',
+             '',
+             'Gta4lEmmc.c', (), 'write-sector-r1-error'),
             ('clock-cfg',
              'GTA4L_EMMC_RCG_400K_CFG            0x00002017u',
              'GTA4L_EMMC_RCG_400K_CFG            0x00000401u',
@@ -1172,30 +1218,41 @@ def main() -> int:
              '\t\t\tgta4l_emmc_record_failure(host, GTA4L_EMMC_CMD18,\n',
              'Gta4lEmmc.c', (), 'multi-late-error'),
             ('adma-dma-enable-dropped',
-             '\t    GTA4L_EMMC_TM_MULTI | GTA4L_EMMC_TM_DMA_EN);\n',
-             '\t    GTA4L_EMMC_TM_MULTI);\n',
+             '\t    GTA4L_EMMC_TM_MULTI | GTA4L_EMMC_TM_AUTO_CMD12 |\n'
+             '\t    GTA4L_EMMC_TM_DMA_EN);\n',
+             '\t    GTA4L_EMMC_TM_MULTI | GTA4L_EMMC_TM_AUTO_CMD12);\n',
              'Gta4lEmmc.c', (), 'adma-success'),
             ('adma-descriptor-address-dropped',
              '\tgta4l_emmc_write32(host, GTA4L_EMMC_SPACE_SDHCI,\n'
-             '\t    GTA4L_EMMC_REG_ADMA_SYS_ADDR, desc_address);\n',
+             '\t    GTA4L_EMMC_REG_ADMA_SYS_ADDR, desc_address);\n'
+             '\tgta4l_emmc_write16(host, GTA4L_EMMC_SPACE_SDHCI,\n'
+             '\t    GTA4L_EMMC_REG_TRANSFER_MODE,\n'
+             '\t    GTA4L_EMMC_TM_READ | GTA4L_EMMC_TM_BLOCK_COUNT_EN |\n'
+             '\t    GTA4L_EMMC_TM_MULTI | GTA4L_EMMC_TM_AUTO_CMD12 |\n'
+             '\t    GTA4L_EMMC_TM_DMA_EN);\n',
              '\tgta4l_emmc_write32(host, GTA4L_EMMC_SPACE_SDHCI,\n'
-             '\t    GTA4L_EMMC_REG_ADMA_SYS_ADDR, 0u);\n',
+             '\t    GTA4L_EMMC_REG_ADMA_SYS_ADDR, 0u);\n'
+             '\tgta4l_emmc_write16(host, GTA4L_EMMC_SPACE_SDHCI,\n'
+             '\t    GTA4L_EMMC_REG_TRANSFER_MODE,\n'
+             '\t    GTA4L_EMMC_TM_READ | GTA4L_EMMC_TM_BLOCK_COUNT_EN |\n'
+             '\t    GTA4L_EMMC_TM_MULTI | GTA4L_EMMC_TM_AUTO_CMD12 |\n'
+             '\t    GTA4L_EMMC_TM_DMA_EN);\n',
              'Gta4lEmmc.c', (), 'adma-success'),
             ('adma-select-not-cleared',
+             '\t\t\tresult->reset_cmd_result = (readback == 0u) ?\n'
+             '\t\t\t    GTA4L_EMMC_OK : GTA4L_EMMC_ERR_RESET;\n'
+             '\t\t}\n'
+             '\t}\n'
              '\tgta4l_emmc_write8(host, GTA4L_EMMC_SPACE_SDHCI,\n'
              '\t    GTA4L_EMMC_REG_HOST_CONTROL,\n'
              '\t    (uint8_t)(host_control & '
              '~GTA4L_EMMC_HOST_CONTROL_DMA_MASK));\n',
+             '\t\t\tresult->reset_cmd_result = (readback == 0u) ?\n'
+             '\t\t\t    GTA4L_EMMC_OK : GTA4L_EMMC_ERR_RESET;\n'
+             '\t\t}\n'
+             '\t}\n'
              '\t/* DMA select restore removed by mutation */\n',
              'Gta4lEmmc.c', (), 'adma-success'),
-            ('adma-stop-suppressed',
-             '\tstop_result = gta4l_emmc_send_stop(host);\n'
-             '\tresult->stop_attempted = '
-             '(host->multi_stop_valid != 0) ? 1u : 0u;\n',
-             '\tstop_result = GTA4L_EMMC_OK;\n'
-             '\tresult->stop_attempted = '
-             '(host->multi_stop_valid != 0) ? 1u : 0u;\n',
-             'Gta4lEmmc.c', ('-Wno-unused-function',), 'adma-success'),
             ('mb-block-size',
              '\tgta4l_emmc_write16(host, GTA4L_EMMC_SPACE_SDHCI,\n'
              '\t    GTA4L_EMMC_REG_BLOCK_SIZE, GTA4L_EMMC_BLOCK_BYTES);\n'
@@ -1599,20 +1656,16 @@ def main() -> int:
              '\t\t    GTA4L_EMMC_PRESENT_DAT_INHIBIT)) == 0) {\n',
              'Gta4lEmmc.c', (), 'recover-deadline-inhibit'),
             ('deadline-tran-wrong-code',
-             '\tfor (index = 0; index < iterations; index++) {\n'
+             '\tfor (;;) {\n'
              '\t\tif (gta4l_emmc_deadline_check(host) != '
              'GTA4L_EMMC_OK) {\n'
              '\t\t\treturn GTA4L_EMMC_ERR_DEADLINE;\n'
-             '\t\t}\n'
-             '\t\tresult = gta4l_emmc_send_command(host, '
-             'GTA4L_EMMC_CMD13,\n',
-             '\tfor (index = 0; index < iterations; index++) {\n'
+             '\t\t}\n',
+             '\tfor (;;) {\n'
              '\t\tif (gta4l_emmc_deadline_check(host) != '
              'GTA4L_EMMC_OK) {\n'
              '\t\t\treturn GTA4L_EMMC_ERR_CARD_NOT_READY;\n'
-             '\t\t}\n'
-             '\t\tresult = gta4l_emmc_send_command(host, '
-             'GTA4L_EMMC_CMD13,\n',
+             '\t\t}\n',
              'Gta4lEmmc.c', (), 'recover-deadline-tran'),
             ('deadline-skip-read',
              '\tfor (step = 0; step < iterations; step++) {\n'
@@ -1684,8 +1737,10 @@ def main() -> int:
              '\t\t\thost->cmd3_retry_engaged = 0;\n',
              'Gta4lEmmc.c', (), 'cmd3-retry-pass'),
             ('cmd3-retry-no-first-timeout',
-             '\t\tif (result == GTA4L_EMMC_ERR_CMD_TIMEOUT) {\n',
-             '\t\tif (result != GTA4L_EMMC_ERR_ARG) {\n',
+             '\t\tif (result == GTA4L_EMMC_ERR_CMD_TIMEOUT) {\n'
+             '\t\t\t/* H9: one designed duplicate CMD3 with the identical\n',
+             '\t\tif (result != GTA4L_EMMC_ERR_ARG) {\n'
+             '\t\t\t/* H9: one designed duplicate CMD3 with the identical\n',
              'Gta4lEmmc.c', (), 'cmd3-retry-clean'),
             ('cmd3-retry-changed-argument',
              '\t\t\tresult = gta4l_emmc_send_command(host,\n'
@@ -1696,8 +1751,10 @@ def main() -> int:
              '\t\t\t    (GTA4L_EMMC_DEFAULT_RCA << 16) + 1u,\n',
              'Gta4lEmmc.c', (), 'cmd3-retry-pass'),
             ('cmd3-retry-extra',
-             '\t\tif (result == GTA4L_EMMC_ERR_CMD_TIMEOUT) {\n',
-             '\t\twhile (result == GTA4L_EMMC_ERR_CMD_TIMEOUT) {\n',
+             '\t\tif (result == GTA4L_EMMC_ERR_CMD_TIMEOUT) {\n'
+             '\t\t\t/* H9: one designed duplicate CMD3 with the identical\n',
+             '\t\twhile (result == GTA4L_EMMC_ERR_CMD_TIMEOUT) {\n'
+             '\t\t\t/* H9: one designed duplicate CMD3 with the identical\n',
              'Gta4lEmmc.c', (), 'cmd3-retry-fail'),
             ('timeline-mixed-accepted',
              '\tif ((host->cmd3_timeline_enabled != 0) &&\n'
@@ -1846,7 +1903,9 @@ def main() -> int:
              'static void\n'
              'gta4l_emmc_low_clk_settle(struct gta4l_emmc_host *host)\n'
              '{\n'
-             '\tgta4l_emmc_delay(host, GTA4L_EMMC_LOW_CLK_SETTLE_US);\n'
+             '\tif (host->clock_hz <= GTA4L_EMMC_LOW_CLK_HZ) {\n'
+             '\t\tgta4l_emmc_delay(host, GTA4L_EMMC_LOW_CLK_SETTLE_US);\n'
+             '\t}\n'
              '}\n',
              'static void\n'
              'gta4l_emmc_low_clk_settle(struct gta4l_emmc_host *host)\n'

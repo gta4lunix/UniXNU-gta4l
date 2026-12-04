@@ -39,7 +39,8 @@ is a RAM seed inside the payload, so nothing persists across boots.
    `./unixnu build userdata -D ../UniXNU-gta4l` writes
    `$OUT/userdata/userdata-root.img` and `userdata-root.json`. With the
    current policies it is 9,455,947,776 bytes; the userdata partition is
-   31,268,536,320 bytes (LBA `0xe7fc00`–`0x3a3dfde`, 512-byte sectors).
+   23,484,415,488 bytes (LBA `0xe7fc00`–`0x3a3dfde`, 512-byte sectors).
+   31,268,536,320 bytes is the whole eMMC user area, not the partition.
 2. **Writing the image replaces Android's userdata.** Stop unless the owner
    has explicitly approved the separate userdata installation and the
    repository's recovery and EFS/CPEFS requirements are satisfied.

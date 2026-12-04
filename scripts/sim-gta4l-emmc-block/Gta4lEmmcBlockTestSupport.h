@@ -28,6 +28,7 @@ typedef uint64_t UInt64;
 typedef uint32_t UInt32;
 typedef uint64_t IOByteCount;
 typedef uint64_t IOPhysicalAddress;
+typedef uint64_t vm_size_t;
 
 #ifndef PAGE_SIZE
 #define PAGE_SIZE 4096u
@@ -570,6 +571,7 @@ struct gta4l_test_state {
 	int adma_canary_byte;
 	int adma_status_override;
 	int descriptor_physical_high;
+	int descriptor_physical_low;
 	uint8_t *adma_buffer;
 	uint32_t adma_buffer_bytes;
 	/* Non-coherent master model: the fake controller fetches descriptors
@@ -809,6 +811,29 @@ extern gta4l_test_windows_read_fn gta4l_test_windows_read_hook;
 typedef int (*gta4l_test_windows_start_fn)(IOService *window,
     const char *label);
 extern gta4l_test_windows_start_fn gta4l_test_windows_start_hook;
+
+/* Persistent-store owner seam. Fires once per poll while the store open is
+ * waiting for the eMMC driver to publish the store owner, so a scenario can
+ * make the owner appear in the middle of the bounded wait. */
+typedef void (*gta4l_test_store_owner_fn)(void);
+extern gta4l_test_store_owner_fn gta4l_test_store_owner_hook;
+
+/* ADMA-write seam for the store integration scenario. The stub copies the
+ * cleaned bounce buffer through this pointer and reports the configured
+ * result; the scenario checks slot data and the write latch. */
+extern int gta4l_test_adma_write_result;
+extern uint32_t gta4l_test_adma_write_calls;
+extern uint8_t *gta4l_test_adma_write_source;
+extern uint8_t gta4l_test_adma_write_data[4096];
+
+/* Record-sector CMD24 seam for the stats-freeze scenarios. The default
+ * result is UNSUPPORTED, so scenarios that never reach media keep their old
+ * behavior; a scenario can report success, inject a failure, or latch the
+ * store from the hook in the middle of a multi-block write. */
+typedef void (*gta4l_test_write_sector_fn)(void);
+extern int gta4l_test_write_sector_result;
+extern uint32_t gta4l_test_write_sector_calls;
+extern gta4l_test_write_sector_fn gta4l_test_write_sector_hook;
 
 /* Widthhold recovery seam. The before-revert phase fires while the card is
  * still at 4-bit; the after-revert phase fires once the verified 1-bit

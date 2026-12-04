@@ -49,6 +49,7 @@ DIAGNOSTIC_NAMES = {
     'emmc-probe-17': 'gta4l-emmc-probe=17',
     'emmc-block-1': 'gta4l-emmc-block=1',
     'emmc-block-3': 'gta4l-emmc-block=3',
+    'emmc-block-3-scratch': 'gta4l-emmc-scratch=1',
 }
 
 # Derived from the name map so a new stage cannot be added to one list and
@@ -137,6 +138,9 @@ ROOT_DIAGNOSTICS = {
 }
 ROOT_DATA_DIAGNOSTICS = {
     'emmc-block-3-root-data': 'emmc-block-3',
+}
+SCRATCH_DIAGNOSTICS = {
+    'emmc-block-3-scratch': 'emmc-block-3',
 }
 ALL_ROOT_DIAGNOSTICS = {**ROOT_DIAGNOSTICS, **ROOT_DATA_DIAGNOSTICS}
 ROOT_RAMDISK_TOKENS = ('rd=', 'rootdev=')
@@ -290,7 +294,9 @@ def diagnostic_contract(args, expected='any'):
                       if item.startswith(ROOT_RAMDISK_TOKENS)]
     slow_tokens = [item for item in tokens
                    if item.startswith(SLOW_PREFIX)]
-    checks = {'exactly_one_diagnostic_argument': len(found) == 1}
+    checks = {'exactly_one_diagnostic_argument':
+              (len(found) == 1) or
+              ((expected in SCRATCH_DIAGNOSTICS) and (len(found) == 2))}
     block_selected = [DIAGNOSTIC_NAMES[name] for name in BLOCK_DIAGNOSTICS
                       if DIAGNOSTIC_NAMES[name] in found]
     if block_selected:
@@ -764,6 +770,19 @@ def diagnostic_contract(args, expected='any'):
                 not vread_tokens and
                 not live_tokens and not slow_tokens)
             checks[f'{expected}_no_ramdisk_override'] = not ramdisk_tokens
+        elif expected in SCRATCH_DIAGNOSTICS:
+            checks[f'{expected}_diagnostic_selected'] = (
+                found == [DIAGNOSTIC_NAMES['emmc-block-3'],
+                          DIAGNOSTIC_NAMES['emmc-block-3-scratch']] and
+                not partobs_tokens and not partcmp_tokens and
+                not partread_tokens and not deblock_tokens and
+                not breakup_tokens and not sweep_tokens and
+                not consume_tokens and not width_tokens and
+                not widthhold_tokens and not widthpub_tokens and
+                not speed_tokens and not bulk_tokens and
+                not windows_tokens and not verify_tokens and
+                not dma_tokens and not vread_tokens and
+                not root_tokens and not live_tokens)
         else:
             checks[f'{expected}_diagnostic_selected'] = (
                 found == [DIAGNOSTIC_NAMES[expected]] and
@@ -878,7 +897,8 @@ def main():
                                  *LIVE_DIAGNOSTICS,
                                  *WINDOWS_DIAGNOSTICS,
                                  *ROOT_DIAGNOSTICS,
-                                 *ROOT_DATA_DIAGNOSTICS),
+                                 *ROOT_DATA_DIAGNOSTICS,
+                                 *SCRATCH_DIAGNOSTICS),
                         default='any',
                         help='require this board diagnostic argument')
     parser.add_argument('--json', action='store_true')

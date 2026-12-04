@@ -2261,6 +2261,88 @@ def test_temporary_link_guard(base):
     print('PASS falsely successful restoration with temporary link rejected')
 
 
+
+def test_s6g_gate(tmp):
+    module = load_builder(ROOT / 'scripts/check-gta4l-payload.py')
+    plain_files = []
+    for path, (digest, uid, gid, mode, size, state) in \
+            module.S5Z23_PREFS.items():
+        plain_files.append({'path': path, 'sha256': digest, 'uid': uid,
+                            'gid': gid, 'mode': mode, 'bytes': size,
+                            'state': state})
+    plain = {
+        'values': module.PLAIN_FRAMEBUFFER_VALUES,
+        'files': plain_files,
+        'mobile_global': {'AppleLocale': 'en_US', 'AppleLanguages': ['en'],
+                          **{key: False for key in
+                             module.PLAIN_FRAMEBUFFER_VALUES}},
+    }
+    data = {'metadata_repair': {'m': 1}, 'skip_setup': {'s': 1}}
+    seed = {
+        'variant': module.S6G_VARIANT,
+        'sha256': module.S6G_RAW_SHA256,
+        'bytes': module.S6G_LOGICAL_BYTES,
+        'volume_uuid': module.DATA_VOLUME_UUID,
+        'parent': {'raw_sha256': module.S5Z23_RAW_SHA256,
+                   'dbr_sha256': module.S5Z23_DBR_SHA256,
+                   'policy_sha256': module.S5V_POLICY_SHA256},
+        'packed_metadata': {'packed': True,
+                            'sha256': module.S6G_RAW_SHA256,
+                            'encoded_sha256': module.S6G_DBR_SHA256,
+                            'encoded_bytes': module.S6G_DBR_BYTES},
+        'growth': {'source_raw_sha256': module.S5Z23_RAW_SHA256,
+                   'target_logical_bytes': module.S6G_LOGICAL_BYTES,
+                   'apfs_container_bytes': module.S6G_LOGICAL_BYTES,
+                   'volume_uuid_preserved': True,
+                   'tree_inventory_sha256': module.S5Z23_TREE_SHA256,
+                   'tool_sha256': module.S6G_GROW_TOOL_SHA256},
+        'metadata_repair': data['metadata_repair'],
+        'skip_setup': data['skip_setup'],
+        'plain_framebuffer': plain,
+    }
+    root = {'User ID': '0', 'Group ID': '0', 'Mode': 'drwxr-xr-x'}
+    report = {
+        'variant': module.S6G_VARIANT,
+        'source_raw_sha256': module.S5Z23_RAW_SHA256,
+        'source_dbr_sha256': module.S5Z23_DBR_SHA256,
+        'source_raw_logical_bytes': module.S5Z23_LOGICAL_BYTES,
+        'output_raw_sha256': module.S6G_RAW_SHA256,
+        'output_dbr_sha256': module.S6G_DBR_SHA256,
+        'output_dbr_bytes': module.S6G_DBR_BYTES,
+        'output_raw_logical_bytes': module.S6G_LOGICAL_BYTES,
+        'output_bytes': module.S6G_LOGICAL_BYTES,
+        'apfs_container_bytes': module.S6G_LOGICAL_BYTES,
+        'volume_uuid': module.DATA_VOLUME_UUID,
+        'tree_added': [], 'tree_removed': [], 'tree_changed': [],
+        'tree_inventory_before_sha256': module.S5Z23_TREE_SHA256,
+        'tree_inventory_after_sha256': module.S5Z23_TREE_SHA256,
+        'tree_entries': module.S5Z23_TREE_ENTRIES,
+        'source_regular_files': module.S5Z23_OUTPUT_REGULAR_FILES,
+        'source_regular_bytes': module.S5Z23_OUTPUT_REGULAR_BYTES,
+        'output_regular_files': module.S5Z23_OUTPUT_REGULAR_FILES,
+        'output_regular_bytes': module.S5Z23_OUTPUT_REGULAR_BYTES,
+        'mounted_with_owners': True, 'pass': True, 'remount_verified': True,
+        'fseventsd_removed': True, 'fseventsd_absent': True,
+        'root': root, 'root_before': root, 'root_after': root,
+        'metadata_repair': data['metadata_repair'],
+        'skip_setup': data['skip_setup'],
+        'plain_framebuffer': plain,
+    }
+    module.check_s6g_chain(seed, report, 'test')
+    for key, value in (('output_dbr_bytes', 1),
+                       ('tree_entries', 1),
+                       ('output_regular_bytes', 1),
+                       ('apfs_container_bytes', module.S5Z23_LOGICAL_BYTES)):
+        broken = json.loads(json.dumps(report))
+        broken[key] = value
+        try:
+            module.check_s6g_chain(seed, broken, 'test')
+        except SystemExit:
+            continue
+        raise AssertionError(f'S6g accepted broken {key}')
+    print('PASS S6g 6 GiB grow gate')
+
+
 def main():
     tests = (test_explicit_kernel, test_default_kernel, test_missing_kernel,
              test_emmc_probe_4, test_emmc_probe_5, test_emmc_probe_6,
@@ -2285,6 +2367,7 @@ def main():
              test_emmc_block_3_root_data_launchd_policy,
              test_s5v_launchd_policy,
              test_s5n_growth_policy,
+             test_s6g_gate,
              test_emmc_block_3_live,
              test_partobs_rejects_early_panic_fixture,
              test_partcmp_rejects_early_panic_fixture,
