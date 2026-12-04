@@ -170,6 +170,10 @@ def symbol_sections(path: Path) -> dict:
 
 def write_archive(objects) -> None:
     ARCHIVE.unlink(missing_ok=True)
+    if not objects:
+        # A valid empty ar archive; ar(1) refuses a run with no members.
+        ARCHIVE.write_bytes(b'!<arch>\n')
+        return
     # Apple ar stores each member's mtime.  Zero it so a relink of unchanged
     # objects produces the same archive, and therefore the same candidate.
     environment = dict(os.environ, ZERO_AR_DATE='1')
