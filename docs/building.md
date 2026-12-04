@@ -496,9 +496,14 @@ python3 -B scripts/package-gta4l-diagnostic.py \
 The image on disk was built before the tests-only RamBlock re-pin; rebuilding
 with `33ed000` reproduces kernel `e08e9c17` exactly. It produced payload
 `a932be7d` and BOOT `c35fad96`, and passed 29/29 preflight against the exact-kernel audit
-`storage-abi-q6-final` (190/181). The same kernel with the 10x30 s timing ring
-booted as q6 and audited exactly (370,821 pages, 934,536 advances); the p8
-image itself has not been booted.
+`storage-abi-q6-final` (190/181), and was written once to BOOT only with full
+readback (p69 `cee06047`). The owner booted it; the read-only audit at 98%
+battery found 373,347 pages (+2,526), all two-copy, 0 single-copy, 0 bad CRCs
+and 0 regressed or missing, with 965,610 cumulative sequence advances
+(+31,074) and record SHA-256 `bd7c0f72`. p69, the chunked SHNGROOT, the canary
+and every protected region matched. The image has no timing ring, so there is
+no `rk` to check. The same kernel with the 10x30 s ring booted as q6 and
+audited exactly (370,821 pages, 934,536 advances).
 
 Only the kernel hash is reproducible from the pinned revisions. The payload
 and BOOT hashes also cover per-installation inputs (chip ID, trust cache and
