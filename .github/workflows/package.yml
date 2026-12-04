@@ -11,7 +11,7 @@ name: package
 # Do not dispatch it without owner approval, and do not treat its output as a
 # flashable release.
 #
-# Pins: UniXNU 24593a9fd8f13bdce2f359d13306efbbd8f72d59 is
+# Pins: UniXNU f250dae53ce32e9f096ba30a9a399e3d874e22c5 is
 # gta4lunix/UniXNU persistence/userdata-store, which carries the fair-gate
 # RamBlock pin and the gta4l component revisions. The device checkout is the
 # ref that carries this file; workflow_dispatch also requires this file on the
@@ -49,7 +49,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: gta4lunix/UniXNU
-          ref: 24593a9fd8f13bdce2f359d13306efbbd8f72d59
+          ref: f250dae53ce32e9f096ba30a9a399e3d874e22c5
           path: UniXNU
           submodules: recursive
           persist-credentials: false

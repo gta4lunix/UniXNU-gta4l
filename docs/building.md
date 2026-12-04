@@ -457,7 +457,8 @@ BOOT is written, with a full readback, and only the owner boots the tablet.
 
 The persistent Data image qualified for hardware is built from these public
 revisions: UniXNU `e4d50ca` (branch `persistence/userdata-store`; the release
-pin is `24593a9`, which only fixes the boot-image DTB patch), RamBlock
+pin is `f250dae`, which carries the clean-build fixes in the Linux host
+scripts), RamBlock
 `33ed000` (branch `persist/v2-double-buffer`) and the VerifiedRoot kit
 `def0266`. It uses the fair gate, DDR52 with ADMA, write-through persistence,
 verify off and no timing ring. Since the release-fit change `board.toml`
@@ -562,9 +563,24 @@ with 992,366 cumulative sequence advances (+26,756) and record SHA-256
 `94a99019`; p69, the chunked SHNGROOT, the canary and every protected region
 matched. The image has no timing ring, so there is no `rk` to check.
 
-The host run used a checkout under a private path. A boot image for
-publication must be rebuilt under a neutral path such as `/src`, because
-firmware PE debug data embeds the build path.
+A clean-path rebuild from fresh public clones under `/tmp/release-neutral`
+(UniXNU `f250dae`, device `b67bb4e`, `gta4lunix/Mu-Silicium` `4a6084d`) also
+passed `verify`: kernel `cd588e7c`, payload `64c2fec3`, BOOT `a825c37c`
+(85,696,512 bytes), and `check-gta4l-boot-image.py` passed. The kernel differs
+from `e08e9c17` because XNU embeds source paths, so byte-identical kernels
+require the same checkout path. This run used the qualified `e08e9c17` kernel
+and its audit as the staged previous-kernel input; the pass-1 bootstrap
+archives for the block and Legacy display paths still need a previous kernel
+to build real members. Treat the clean-path artifact as host-qualified, not
+flashable, until that bootstrap path is complete.
+
+The clean rebuild fixed four public-checkout gaps: the ArmCpu and DarwinBoot
+commits are now published on the forks' `gta4l` branches, the toolchain builds
+unifdef 2.12 (Debian's 2.10 rejects `pfvar.h`), `[firmware] submodules` now
+initializes `Binaries`, and the archive link checks accept bootstrap reports.
+A boot image for publication must be built under a neutral path such as
+`/tmp/release-neutral` or `/src`, because firmware PE debug data embeds the
+build path.
 
 `.github/workflows/package.yml` runs the same script on a `macos-26` runner,
 as described in UniXNU [packaging](https://unixnu.com/porting/packaging), and
