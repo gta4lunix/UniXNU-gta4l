@@ -535,6 +535,11 @@ def bootstrap() -> None:
     raise SystemExit(0)
 
 
+# The first kernel pass has no audit to bind against; link the empty archive
+# so the bootstrap kernel (and its compile records) can be produced.
+if os.environ.get('XNU_BOOTSTRAP') == '1':
+    bootstrap()
+
 for item in SOURCES:
     if not item['source'].is_file():
         raise SystemExit(f"missing source: {item['source']}")
