@@ -646,6 +646,16 @@ RECOVERY was unchanged by the write. It is not booted. The release image
 records but does not print the copy counters, so the A/B copy-time numbers
 need a diagnostic image.
 
+**Phase B measurement image (written, boot pending).** Kernel `09f663a2`
+(archive `bd343d15`), payload `f42b0461`, BOOT `34c42668` (85,696,512 bytes);
+the command line is 50 tokens/897 bytes with `gta4l-deadline=900`, the
+exact-kernel audit `out/gta4l/storage-abi-display-measure` has 190 slots and
+181 bindings, and the 34/34 preflight passed. It was written BOOT-only at 92%
+battery: p69 `c493a0f4` became `3a41a832`, the image region reads `34c42668`,
+and the protected regions are unchanged; the owner-managed RECOVERY was
+unchanged by the write. It is not booted. The panic at 900 s prints
+`cp=frames/last/max/mean` in microseconds.
+
 `.github/workflows/package.yml` runs the same script on a `macos-26` runner,
 as described in UniXNU [packaging](https://unixnu.com/porting/packaging), and
 pins UniXNU `a45c3ac`. It has never been dispatched. The runner still lacks
