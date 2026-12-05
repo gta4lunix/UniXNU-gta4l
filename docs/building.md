@@ -718,10 +718,19 @@ RECOVERY in the same TWRP session, so RECOVERY changed `d5268b74` ->
 `5741d3df` by owner action; the BOOT write covered p69 blocks 0..20921 only,
 the full p69 readback matched image+tail, and the script stopped at the
 recovery check, so the post manifest/vroot checks were run separately and
-matched. Not booted. After the boot the saved `1536x2048` canvas still
-presents stretched until
-Display Zoom is selected again in Settings, which writes `900x1500`; taps
-were observed to land correctly with the full-panel scaled canvas.
+matched. The owner booted it with the saved preference after a full reboot:
+Settings shows **Zoomed** selected, which requires the saved canvas to equal
+the patched 900x1500 exactly, and the zoomed UI is now **horizontally**
+stretched (D was vertically stretched); widgets and icons measure about
+1.37x wider than tall while the screen itself keeps the panel shape. A
+static trace found that the kernel applies a canvas only through a hardware
+scaler object at +5656, which this port does not provide; the canvas remains
+a userland value, so the remaining mismatch is between the frame QuartzCore
+renders and the canvas. The E4 diagnostic image records the last accepted
+swap's rect0/rect1/surface geometry. Taps were observed to land correctly
+with the full-panel scaled canvas. The patched Standard mode is native
+1200x2000 and is the undistorted resting choice until E4 explains the scaled
+path.
 
 `.github/workflows/package.yml` runs the same script on a `macos-26` runner,
 as described in UniXNU [packaging](https://unixnu.com/porting/packaging), and

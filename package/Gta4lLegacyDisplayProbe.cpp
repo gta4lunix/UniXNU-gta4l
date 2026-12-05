@@ -25,6 +25,12 @@
 #include <stdint.h>
 extern "C" void native_keyevents_probe(void);
 extern "C" char *proc_best_name(struct proc *);
+// Bound original IOSurface getters (see scripts/build-gta4l-legacy-display.py).
+// The diagnostic reads them on the accepted request's surface, before the
+// family retires it; nothing here changes the copy or the verdict.
+extern "C" uint64_t native_legacy_surface_width(OSObject *);
+extern "C" uint64_t native_legacy_surface_height(OSObject *);
+extern "C" uint64_t native_legacy_surface_stride(OSObject *);
 extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
 extern "C" IOService *native_legacy_display_allocate(void);
@@ -269,6 +275,30 @@ void native_legacy_swap_validation_observed(bool accepted,unsigned reason,const 
     native_legacy_swap_request=(uintptr_t)request;native_legacy_swap_surface=(uintptr_t)surface;
     native_legacy_swap_validation_checkpoint(accepted,reason,request,surface);
 }
+// Last accepted swap geometry for the Phase E4 Zoom audit: scaled/native
+// counts, source full-frame rectangle (rect0), destination rectangle (rect1),
+// destination size and the surface's width/height/stride. The request fields
+// are the packed original layout decoded by native_legacy_request_geometry.
+volatile uint32_t native_legacy_zoom_scaled,native_legacy_zoom_native;
+volatile uint32_t native_legacy_zoom_rect[2][2],native_legacy_zoom_dest[2];
+volatile uint64_t native_legacy_zoom_surface[3];   // width, height, stride
+static void recordAcceptedGeometry(const void *request) {
+    const unsigned char *bytes=reinterpret_cast<const unsigned char *>(request);
+    if(!bytes)return;
+    OSObject *surface=nullptr;memcpy(&surface,bytes+2624,sizeof(surface));
+    if(!surface)return;
+    uint32_t source[4]={},destination[4]={},size[2]={};
+    memcpy(source,bytes+17,sizeof(source));memcpy(destination,bytes+81,sizeof(destination));
+    memcpy(size,bytes+816,sizeof(size));
+    native_legacy_zoom_rect[0][0]=source[2];native_legacy_zoom_rect[0][1]=source[3];
+    native_legacy_zoom_rect[1][0]=destination[2];native_legacy_zoom_rect[1][1]=destination[3];
+    native_legacy_zoom_dest[0]=size[0];native_legacy_zoom_dest[1]=size[1];
+    native_legacy_zoom_surface[0]=native_legacy_surface_width(surface);
+    native_legacy_zoom_surface[1]=native_legacy_surface_height(surface);
+    native_legacy_zoom_surface[2]=native_legacy_surface_stride(surface);
+    if(source[2]==size[0] && source[3]==size[1])native_legacy_zoom_native=native_legacy_zoom_native+1;
+    else native_legacy_zoom_scaled=native_legacy_zoom_scaled+1;
+}
 // Time of the pixel copy into the scanout buffer (counter ticks): swaps completed, last/maximum/sum, for the banner.
 volatile uint64_t native_legacy_copy_n,native_legacy_copy_last,native_legacy_copy_max,native_legacy_copy_sum,native_legacy_copy_bytes_last,native_legacy_copy_bytes_sum;
 void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes) {
@@ -280,7 +310,10 @@ __attribute__((noinline)) void native_legacy_transfer_observed(IOReturn status,c
     native_legacy_transfer_calls=native_legacy_transfer_calls+1;
     if(status==kIOReturnSuccess && bytes!=0 && native_legacy_first_retire_us==0)
         native_legacy_first_retire_us=probeNowUs();
-    if(status==kIOReturnSuccess)native_legacy_swap_stage(2);
+    if(status==kIOReturnSuccess) {
+        native_legacy_swap_stage(2);
+        if(bytes)recordAcceptedGeometry(request);
+    }
     native_legacy_transfer_status=status;native_legacy_transfer_request=(uintptr_t)request;native_legacy_transfer_bytes=bytes;
     if(status!=kIOReturnSuccess && boot_progress_stage) {
         char message[120];snprintf(message,sizeof(message),"DISPLAY COPY FAILED status=%08x prepare=%u tries=%u",
@@ -572,6 +605,13 @@ extern "C" unsigned native_legacy_diagnostics(char *out,unsigned cap) {
         native_legacy_frame_count,(unsigned long long)native_legacy_vsync_sent,native_legacy_vsync_hz,
         (unsigned long long)vsyncEvents[0],(unsigned long long)vsyncEvents[2],(unsigned long long)vsyncEvents[3],
         (unsigned long long)vsyncEvents[4],(unsigned long long)vsyncEvents[5]);
+    if(native_legacy_zoom_scaled||native_legacy_zoom_native)
+        at=diagAppendf(out,cap,at," z=%u/%u:%ux%u/%ux%u/%ux%u/%u",
+            native_legacy_zoom_scaled,native_legacy_zoom_native,
+            native_legacy_zoom_rect[0][0],native_legacy_zoom_rect[0][1],
+            native_legacy_zoom_rect[1][0],native_legacy_zoom_rect[1][1],
+            native_legacy_zoom_dest[0],native_legacy_zoom_dest[1],
+            (unsigned)(native_legacy_zoom_surface[2]/4));
     if(native_legacy_transfer_bytes||native_legacy_retirement_calls)
         at=diagAppendf(out,cap,at," x%x/%llu/%u",(unsigned)native_legacy_transfer_status,
             (unsigned long long)native_legacy_transfer_bytes,native_legacy_retirement_calls);
