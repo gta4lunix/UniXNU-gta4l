@@ -156,6 +156,14 @@ text_fixups = [
     "dyld_shared_cache_arm64.13,1b05b08,44008052,24008052",
     "BTAudioHALPlugin,38bec,ffc300d1f44f01a9,000080d2c0035fd6",
     "dyld_shared_cache_arm64.03,f91bd4,970000b4,04000014",
+    # Phase E: the inherited iPad Pro ADT (artwork-device-subtype=2732) makes
+    # MobileGestalt offer 2048x2732 (Standard) and 1536x2048 (Zoomed) canvases
+    # on a 1200x2000 panel. Both are 3:4, so the driver's full-panel copy
+    # stretches them by ~25%. These two entries replace only the 2732 table
+    # pair: Standard 1200x2000 (native) and Zoomed 900x1500 (the same 4/3
+    # zoom factor as the iPad), both 3:5.
+    "dyld_shared_cache_arm64.11,587944,560500000200000000040000,e80300000200000058020000",
+    "dyld_shared_cache_arm64.11,587954,000400000200000000030000,ee02000002000000c2010000",
 ]
 skip_setup_tool = "scripts/seed-data-skip-setup.py"
 panic_screen = true

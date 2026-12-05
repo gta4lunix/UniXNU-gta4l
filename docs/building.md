@@ -692,8 +692,29 @@ exact-kernel audit `out/gta4l/storage-abi-display-d` has 190 slots and 181
 bindings and the 34/34 preflight passed. It was written BOOT-only at 100%
 battery: p69 `fb4f8c37` became `2c210205`, the image region reads `b0f4151b`,
 and the tail/EFS/sec_efs/manifest/vroots are unchanged; the owner-managed
-RECOVERY was unchanged by the write. It is not booted. The saved Display Zoom
-preference makes the first boot the scaled-path test.
+RECOVERY was unchanged by the write. The owner booted D with the saved Display
+Zoom preference: it reaches SpringBoard, so the C geometry rejection is fixed,
+but the zoomed UI is stretched vertically. The audit traced the canvas to the
+inherited iPad Pro ADT (`artwork-device-subtype=2732`, scale 2): Apple's
+MobileGestalt `AvailableDisplayZoomSizes` provider offers 2048x2732 (Standard)
+and 1536x2048 (Zoomed), both 3:4, while the GOP panel is 1200x2000 (3:5), so
+the full-panel copy scales each axis differently. Phase E replaces the 2732
+table pair in `dyld_shared_cache_arm64.11` with 1200x2000 and 900x1500 through
+the existing signed-text fixup mechanism; it is built as E below.
+
+**Display audit E (Zoom aspect, payload-only).** Two signed-text fixups in
+`dyld_shared_cache_arm64.11` replace the subtype-2732 table pair: Standard
+`2048x2732` becomes `1200x2000` (native) and Zoomed `1536x2048` becomes
+`900x1500` (4/3, both 3:5). The fixups are at file offsets `0x587944` and
+`0x587954`; the original bytes and the post-swap geometry are checked by
+`scripts/check-gta4l-text-fixups.py` (13/13, including the built payload).
+The kernel and driver are unchanged from D (`000756c3`); the release build
+produced payload `a5d378b7` and BOOT `8d9264a8` (85,696,512 bytes). The
+34/34 preflight passed against the D kernel audit and the boot-image check
+passed; the command line stays 49 tokens/878 bytes. Not flashed or booted.
+After the write the saved `1536x2048` canvas still presents stretched until
+Display Zoom is selected again in Settings, which writes `900x1500`; taps
+were observed to land correctly with the full-panel scaled canvas.
 
 `.github/workflows/package.yml` runs the same script on a `macos-26` runner,
 as described in UniXNU [packaging](https://unixnu.com/porting/packaging), and
