@@ -598,8 +598,12 @@ bindings, and `check-gta4l-preflight.py --release` passed 34/34. The
 host-qualified run used a placeholder chip seed; the flash candidate built
 with the private device seed has the same kernel and audit, payload
 `78e93428` and BOOT `7c691998` (85,696,512 bytes), and its own 34/34
-preflight in `out/gta4l/display-a1/preflight-flash.json`. It has not been
-written to the tablet. `unixnu` checks out the UniXNU gitlink, so the
+preflight in `out/gta4l/display-a1/preflight-flash.json`. It was written
+BOOT-only at 100% battery under the owner's new test recovery
+(`3.7.1_12-gta4l`): p69 `9ceca7e7` became `2a506bfd`, the image region reads
+`7c691998`, and the tail, EFS, sec_efs, manifest and both vroots are
+unchanged. The owner's new RECOVERY image (`f759656c`) was pinned for the
+run and is unchanged; the image is not booted. `unixnu` checks out the UniXNU gitlink, so the
 catalog revision and gitlink must move together: the first attempt, which
 changed only the GopFramebuffer worktree, built the old driver.
 
