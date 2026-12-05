@@ -1,0 +1,15 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -780,6 +780,10 @@
+ 	/* Board-only, boot-argument-gated observation probe; returns when disabled. */
+ 	extern void gta4l_sdhci_snapshot_run(void);
+ 	gta4l_sdhci_snapshot_run();
+ 
++	/* Read-only PMIC key status and DSI handoff snapshot; returns when disabled. */
++	extern void gta4l_handoff_audit_run(void);
++	gta4l_handoff_audit_run();
++
+ 	/*
+ 	 * Initialize the calendar.
+ 	 */

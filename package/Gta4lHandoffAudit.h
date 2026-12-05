@@ -1,0 +1,74 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/*
+ * gta4l read-only handoff audit.
+ *
+ * This is the first acceptance rung from docs/buttons-audit.md and
+ * docs/brightness-audit.md:
+ *
+ *   - buttons: read the PM6125 PON and GPIO 5 real-time status bytes and
+ *     count press/release transitions while the owner presses the keys;
+ *   - brightness: snapshot the live DSI 0, DSI PHY, MDSS and display-clock
+ *     registers before XNU changes any display state.
+ *
+ * The probe is inert unless gta4l-handoff-audit=1. It never writes a PMIC
+ * register, a DSI register, a panel register or a clock register. The SPMI
+ * observer transport is the one exception to "no MMIO writes": a read is
+ * issued by writing the command word into the arbiter observer window, as
+ * documented in docs/pm6125-register-map.md. That write is allowlisted by
+ * address in the source and in scripts/test-gta4l-handoff-audit.py.
+ */
+#ifndef GTA4L_HANDOFF_AUDIT_H
+#define GTA4L_HANDOFF_AUDIT_H
+
+#define GTA4L_HANDOFF_AUDIT_ARG "gta4l-handoff-audit"
+
+/* SPMI PMIC arbiter and observer windows (SM6115). */
+#define GTA4L_SPMI_CORE_BASE 0x01c40000u
+#define GTA4L_SPMI_CORE_SIZE 0x3000u
+#define GTA4L_SPMI_OBS_BASE 0x03e00000u
+#define GTA4L_SPMI_OBS_SIZE 0x100000u
+
+/* MDSS, DSI 0, DSI PHY and display clock controller. */
+#define GTA4L_MDSS_BASE 0x05e00000u
+#define GTA4L_MDSS_SIZE 0x1000u
+#define GTA4L_DSI0_BASE 0x05e94000u
+#define GTA4L_DSI0_SIZE 0x400u
+#define GTA4L_DSI_PHY_BASE 0x05e94400u
+#define GTA4L_DSI_PHY_SIZE 0x400u
+#define GTA4L_DISP_CC_BASE 0x05f00000u
+#define GTA4L_DISP_CC_SIZE 0x1000u
+
+/* Arbiter registers. */
+#define GTA4L_SPMI_VERSION 0x0000u
+#define GTA4L_SPMI_FEATURES 0x0004u
+#define GTA4L_SPMI_APID_MAP_V5 0x0900u
+#define GTA4L_SPMI_APID_MAP_V7 0x2000u
+#define GTA4L_SPMI_APID_MAP_STRIDE 0x0004u
+#define GTA4L_SPMI_APID_MAX 512u
+#define GTA4L_SPMI_APID_INVALID 0xffffu
+
+/* Observer channel registers. */
+#define GTA4L_SPMI_OBS_CMD 0x00u
+#define GTA4L_SPMI_OBS_STATUS 0x08u
+#define GTA4L_SPMI_OBS_RDATA0 0x18u
+#define GTA4L_SPMI_STATUS_DONE (1u << 0)
+#define GTA4L_SPMI_STATUS_FAIL (1u << 1)
+#define GTA4L_SPMI_STATUS_DENIED (1u << 2)
+#define GTA4L_SPMI_STATUS_DROPPED (1u << 3)
+#define GTA4L_SPMI_CMD_READ 15u
+#define GTA4L_SPMI_POLL_LIMIT 10000u
+
+/* PM6125 status bytes (peripheral<<8 | register). */
+#define GTA4L_PM6125_PON_STATUS 0x0810u
+#define GTA4L_PM6125_GPIO5_STATUS 0xc410u
+
+/* Snapshot width: the first eight words of each block. */
+#define GTA4L_HANDOFF_WORDS 8u
+
+/* How long the button poll runs: 50 ms x 400 = 20 s. */
+#define GTA4L_HANDOFF_POLL_SAMPLES 400u
+#define GTA4L_HANDOFF_POLL_US 50000u
+
+void gta4l_handoff_audit_run(void);
+
+#endif /* GTA4L_HANDOFF_AUDIT_H */
