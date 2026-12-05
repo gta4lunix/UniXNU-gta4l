@@ -811,11 +811,14 @@ payload, and the text-fixup check passes 10/10. Written BOOT-only at 99%
 battery: p69 `e08c1e20` became `b14322c6`, the image region reads `41ec85fc`,
 and the after-image block, EFS, sec_efs, RECOVERY, userdata manifest and both
 vroots are unchanged; the full readback matched image+tail and staging was
-removed. RECOVERY is owner-managed and was unchanged by the write. Not
-booted: the owner starts it. Expected: the setter corrects the canvas to
-900x1500 and the zoomed UI is uniform. If the home screen still looks
-stretched, opening Settings -> Display Brightness & Size -> Display Zoom and
-selecting Zoomed triggers the setter.
+removed. RECOVERY is owner-managed and was unchanged by the write. The owner
+booted it and reports the zoomed UI is **uniform**: the horizontal stretch is
+gone. It looks **pixelated**, which is the expected 4/3 upscale of the
+900x1500 canvas to 1200x2000 through the nearest-neighbour CPU scaler, not a
+geometry fault. The geometry goal is met. The saved preference read-back and
+a touch check are still pending. If a later boot ever shows the old stretch,
+opening Settings -> Display Brightness & Size -> Display Zoom and selecting
+Zoomed triggers the patched setter.
 
 **Display audit E6a (stock-cache check through the gta4lunix TWRP APFS
 mounts, read-only).** The APFS OS/SystemOS mounts are **exclusive to our
@@ -843,7 +846,8 @@ fixups apply to exactly the caches the device runs. The mounts are for
 stock-file verification, not runtime logs: the unified logs, crash reports
 and the IOMobileGraphicsFamily preference live on Data and still need the
 E5-style reconstruction. No write, wipe or format was performed, and this
-read-only check does not show whether the E6 setter fired.
+read-only check does not show whether the E6 setter fired; the E6 boot above
+shows the canvas correction took effect.
 
 The same read-only session read the manifest directly from userdata: magic
 `SHNGROOT`, version 2, root-image size `0x2339e5000` (9,455,947,776 bytes).
