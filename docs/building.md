@@ -582,7 +582,7 @@ A boot image for publication must be built under a neutral path such as
 `/tmp/release-neutral` or `/src`, because firmware PE debug data embeds the
 build path.
 
-**Display audit A1 (host-qualified, not booted).** GopFramebuffer `144e7c3`
+**Display audit A1.** GopFramebuffer `144e7c3`
 (branch `display/audit-fixes`, pinned by UniXNU `9169a55`) carries the audit
 hygiene fixes: the `PE_current_console` success test for the panic marker, a
 fail-closed accepted-swap table (a ninth pending swap is refused with
@@ -613,6 +613,21 @@ SHNGROOT, GPT, BOOT and every protected region matching. The session length
 is unknown, so the advance count is not a rate. `unixnu` checks out the UniXNU gitlink, so the
 catalog revision and gitlink must move together: the first attempt, which
 changed only the GopFramebuffer worktree, built the old driver.
+
+**Display audit A2 (written, boot pending).** GopFramebuffer `48874db`
+defaults the first-frame pixel scans off (`gta4l-fb-scan=<n>` opts in). The
+probe publishes its accepted-client table under an `IOLock` with release
+increments and acquire loads, dedups by object and refuses to overwrite a
+live slot; the Legacy display builder checks that the 256-slot vtable copy
+covers the compiler-qualified 186-slot `IOUserClient` base and the wrapped
+slots 168/175. The release build produced kernel `a7cb01ac` (archive
+`ef5b1f36`), payload `9f2ccd3e` and BOOT `50381dfd` (85,696,512 bytes); the
+exact-kernel audit `out/gta4l/storage-abi-display-a2` has 190 slots and 181
+bindings and the 34/34 preflight passed. The image was written BOOT-only at
+100% battery: p69 `2a506bfd` became `e3f83f9c`, the image region reads
+`50381dfd`, and the tail, RECOVERY, EFS, sec_efs, manifest and both vroots
+are unchanged. It is not booted. The owner asked to skip the post-boot store
+audit for this image.
 
 `.github/workflows/package.yml` runs the same script on a `macos-26` runner,
 as described in UniXNU [packaging](https://unixnu.com/porting/packaging), and
