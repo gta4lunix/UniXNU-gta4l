@@ -7,7 +7,12 @@ diagnostic payloads take the `--kernel-arg` list given to
 `--diagnostic`. Rebuild the payload and boot image after any change; the
 kernel does not need a rebuild.
 
-## Daily image (T3a)
+## Daily image (p8)
+
+`board.toml` carries this list for the release payload. The
+`emmc-block-3-root-data` diagnostic appends the same set through its
+personality; the diagnostic builder strips the board copies first, so a build
+with another `--diagnostic` never inherits the store.
 
 | Argument | Owner | Effect |
 | --- | --- | --- |
@@ -20,8 +25,16 @@ kernel does not need a rebuild.
 | `sheng-pmgr=2` | board (`ShengPlatformPower`) | Original-PMGR bridge mode used by every boot |
 | `offline-key-events=1`, `aks=1` | AppleKeyStoreState | Offline key-store events and the software key store |
 | `-no_corpses` | XNU | Do not create crash corpses |
-| `gta4l-sample=450` | board | Time in seconds of the early diagnostic sample |
 | `gta4l-emmc-runcache=0` | eMMC block | Keep the verified-read run cache off (it measured slower) |
+| `gta4l-emmc-block=3` | eMMC block | Start the native eMMC block driver |
+| `gta4l-emmc-windows=1` | eMMC block | Publish the OS and SystemOS windows of the userdata manifest |
+| `gta4l-emmc-verify=1` | eMMC block | Verify every window block against the embedded VerifiedRoot policy |
+| `gta4l-emmc-dma=1` | eMMC block | Use 32-bit ADMA2 for bulk reads and 4 KiB page-slot writes |
+| `gta4l-emmc-root=1` | eMMC block | Mount the verified OS window as root |
+| `gta4l-emmc-ddr52=2` | eMMC block | Switch to DDR52 at 100 MHz and keep it; `1` is the bounded test with revert |
+| `gta4l-data-persist=3` | RamBlock | Resume the existing fixed 6 GiB Data store; omit it and Data stays volatile (default `0`) |
+| `gta4l-data-canary=2` | board | Read and check the 4 KiB APFS canary after the Data mount |
+| `gta4l-store-verify=0` | board | Skip the per-slot readback; `1` compares every page slot before its record commit |
 | `gta4l-touch=1` | Himax touch | Start the touch probe in a kernel thread |
 | `gta4l-touch-spimode=3` | Himax touch | SPI mode 3, as the vendor and Arch drivers use |
 | `gta4l-touch-poll=1` | Himax touch | Poll the controller from the board thread; the GPIO 80 interrupt stays masked |
@@ -30,16 +43,8 @@ kernel does not need a rebuild.
 | `sheng-touch-hid=1` | NativeHidInput | Enable the HID consumer's digitizer |
 | `dk=0` | XNU | Disable DriverKit HID matching so the native digitizer is used |
 
-The `emmc-block-3-root-data` personality adds:
-
-| Argument | Effect |
-| --- | --- |
-| `gta4l-emmc-block=3` | Start the native eMMC block driver |
-| `gta4l-emmc-windows=1` | Publish the OS and SystemOS windows of the userdata manifest |
-| `gta4l-emmc-verify=1` | Verify every window block against the embedded VerifiedRoot policy |
-| `gta4l-emmc-dma=1` | Use 32-bit ADMA2 for bulk reads |
-| `gta4l-emmc-root=1` | Mount the verified OS window as root |
-| `gta4l-data-persist=3` | Resume the existing fixed Data store. The normal-boot resume image adds this; omit it and the Data volume stays volatile (default `0`) |
+The volatile T3a image in `docs/building.md` section 6 adds `gta4l-sample=450`
+and omits the eMMC/store block above.
 
 ## Persistence modes
 
@@ -59,6 +64,7 @@ The `emmc-block-3-root-data` personality adds:
 | `gta4l-emmc-probe=N`, `gta4l-emmc-partobs`, `-partcmp`, `-partread`, `-deblock`, `-breakup`, `-sweep`, `-consume`, `-width`, `-widthhold`, `-widthpub`, `-speed`, `-bulk`, `-live`, `-vread`, `-slow`, `-mb` | Historical eMMC measurement rungs, kept for regression diagnosis; see [storage.md](storage.md) |
 | `gta4l-sdhci-snapshot`, `gta4l-sdhci-audit`, `gta4l-sdhci-host-init` | SDHCI register snapshot, handoff audit and host-init diagnostics |
 | `gta4l-emmc-runcache=1` | Four-slot verified-read run cache (slower on hardware) |
+| `gta4l-emmc-ddr52=1\|2` | DDR52 test with revert, or keep DDR52 active |
 | `gta4l-data-canary=1\|2\|3` | Diagnostic canary write, full 4 KiB check, or continuous stress loop |
 | `gta4l-emmc-stats=SECONDS` | Sample store, CMD24, controller-gate and RamBlock-lock counters every interval, then panic with a 16-line ring after SECONDS |
 | `gta4l-emmc-stats-interval=SECONDS` | Sampling interval for the above, default 30 |
@@ -66,5 +72,7 @@ The `emmc-block-3-root-data` personality adds:
 | `gta4l-store-verify=1` | Read every 4 KiB CMD23+CMD25 page slot back and compare it before its record commit; a mismatch latches all writes closed |
 | `gta4l-emmc-scratch=1` | Retired. The legacy scratch LBA lies inside the 6 GiB store; the argument is logged and ignored |
 
-`board.toml` keeps `gta4l-touch-hid=0` in the release argument list; the HID
-path is enabled only in the diagnostic image above.
+`board.toml` carries the p8 daily list, so HID and the persistent store are
+enabled in the release payload as well as in the `emmc-block-3-root-data`
+diagnostic. Pass the same key with `--kernel-arg` to override one value for a
+single payload build.

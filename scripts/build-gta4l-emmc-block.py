@@ -170,6 +170,10 @@ def symbol_sections(path: Path) -> dict:
 
 def write_archive(objects) -> None:
     ARCHIVE.unlink(missing_ok=True)
+    if not objects:
+        # A valid empty ar archive; ar(1) refuses a run with no members.
+        ARCHIVE.write_bytes(b'!<arch>\n')
+        return
     # Apple ar stores each member's mtime.  Zero it so a relink of unchanged
     # objects produces the same archive, and therefore the same candidate.
     environment = dict(os.environ, ZERO_AR_DATE='1')
@@ -534,6 +538,13 @@ def bootstrap() -> None:
           'archive')
     raise SystemExit(0)
 
+
+# The first kernel pass has no audit to bind against and no prior kernel to
+# audit; link the empty archive so the bootstrap kernel (and its compile
+# records) can be produced. XNU_BOOTSTRAP covers the bootstrap invocation,
+# the missing candidate covers the archive build the driver runs after it.
+if os.environ.get('XNU_BOOTSTRAP') == '1' or (not AUDIT.is_file() and not KERNEL.is_file()):
+    bootstrap()
 
 for item in SOURCES:
     if not item['source'].is_file():

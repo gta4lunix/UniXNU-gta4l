@@ -80,6 +80,7 @@ dsc = "Platforms/Samsung/gta4lPkg/gta4l.dsc"
 fd = "Build/gta4lPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
 preflight = ["scripts/check-gta4l.py", "scripts/prepare-gta4l-boot-dtb.py"]
 submodules = [
+    "Binaries",
     "Common/Mu",
     "Common/Mu_OEM_Sample",
     "Silicium-ACPI",
@@ -140,7 +141,7 @@ props = [{ name = "status", type = "s", value = "disabled" }]
 
 [payload]
 volume = "GTA4LESP"
-size_mib = 192
+size_mib = 80
 loader = "firmware"
 title = "gta4l first boot: source 4K XNU to console"
 dram_size = "0xC0000000"
@@ -163,6 +164,11 @@ panic_screen = true
 entry_probe_script = "scripts/patch-gta4l-entry-probe.py"
 kernel_args = [
     "serial=3",
+    # The original-PMGR bridge used by every boot; offline key-store events
+    # and the software key store complete the owner's key path.
+    "sheng-pmgr=2",
+    "offline-key-events=1",
+    "aks=1",
     # S5z28-S5z33: SM6115 EL1 virtual timer PPI 3 (INTID 19; INTID 27 was the
     # ~500 kHz storm). S5z32 proved 4-core SMP on the boot A53 cluster; S5z33
     # enables all 8 cores (4x A53 + 4x A73) with self-IPI (clears SIGPdisabled)
@@ -188,16 +194,31 @@ kernel_args = [
     # device (first frame 349 -> 372 s). The driver defaults to off; this
     # explicit argument keeps it off and a payload-only A/B can flip it to 1.
     "gta4l-emmc-runcache=0",
-    # T1c: Himax HX83102E touch. The HID output stays off until T2. The GPIO 31
-    # reset is the last identification path, so the panel is only reset if the
+    # p8 daily store: resume the fixed 6 GiB Data store, check its 4 KiB APFS
+    # canary on the way up, skip the per-slot readback (write-through), keep
+    # DDR52 and ADMA active, and publish the verified OS windows as root.
+    "gta4l-emmc-ddr52=2",
+    "gta4l-emmc-block=3",
+    "gta4l-emmc-windows=1",
+    "gta4l-emmc-verify=1",
+    "gta4l-emmc-dma=1",
+    "gta4l-emmc-root=1",
+    "gta4l-data-persist=3",
+    "gta4l-data-canary=2",
+    "gta4l-store-verify=0",
+    # T1c: Himax HX83102E touch. The HID output and the native digitizer are
+    # enabled for the daily image. The GPIO 31 reset is the last identification
+    # path, so the panel is only reset if the
     # no-reset and software-reset paths fail. Polling is explicit: the GPIO 80
     # interrupt and the GIC route stay masked while the board glue reads the
     # level and drains the controller from its own thread.
     "gta4l-touch=1",
     "gta4l-touch-spimode=3",
-    "gta4l-touch-hid=0",
+    "gta4l-touch-hid=1",
     "gta4l-touch-poll=1",
     "gta4l-touch-reset=1",
+    "sheng-touch-hid=1",
+    "dk=0",
     "debug=0x14e",
     "keepsym=1",
     "-v",
@@ -230,10 +251,12 @@ chip_id = "444"
 # The live 3 GiB map has no single 3 GiB free run. After the live reserved
 # regions and the Mu-Silicium DDR reservations, the largest contiguous free
 # run is 0x80000000..0x100000000. DarwinBoot offsets the allocation by the
-# kernel's 0x7c000 base offset, so the usable request is 2046 MiB, not the
-# full 2048 MiB. See docs/memory-map.md. The ADT's dram-size above remains
-# the full 0x40000000..0x100000000 physical span, not this owned window.
-owned_memory_size = "0x7fe00000"
+# kernel's 0x7c000 base offset. The 6 GiB persistent store needs this 1984 MiB
+# window (0x7c000000); the volatile T3a image used 2046 MiB (0x7fe00000) and
+# the first 6 GiB image stopped before XNU with it. See docs/memory-map.md.
+# The ADT's dram-size above remains the full 0x40000000..0x100000000 physical
+# span, not this owned window.
+owned_memory_size = "0x7c000000"
 root_match_volume_uuid = "04769D26-2CA0-4825-B443-E2E5F88300F2"
 packed_data_ramdisk = true
 unique_chip_id = "required"
@@ -242,9 +265,8 @@ unique_chip_id = "required"
 # The UniXNU checkout, relative to this repository: scripts/package.sh reads it.
 unixnu = "../UniXNU"
 # BOOT partition size of the captured SM-T505N layout. The diagnostic images and
-# both partition snapshots are exactly this size. A standard release with the
-# board's 192 MiB packed payload is larger and verify refuses it; see
-# docs/building.md.
+# both partition snapshots are exactly this size. The release payload is
+# 80 MiB, so boot.img fits BOOT; see docs/building.md.
 boot_partition_bytes = 100663296
 
 [package.defconfig]

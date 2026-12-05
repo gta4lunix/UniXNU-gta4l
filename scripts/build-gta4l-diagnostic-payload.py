@@ -915,6 +915,16 @@ OBSERVATION_DIAGNOSTICS = (PARTITION_DIAGNOSTICS + DEBLOCK_DIAGNOSTICS +
                            LIVE_DIAGNOSTICS + WINDOWS_DIAGNOSTICS)
 DATA_RAMDISK_DIAGNOSTICS = ('report', 'fs-timer', 'fs-timer-hold')
 NO_DATA_RAMDISK_DIAGNOSTICS = ROOT_DIAGNOSTICS
+# board.toml carries the daily p8 store arguments. A diagnostic build must not
+# inherit a personality or a persistence mode it did not ask for, so strip every
+# key that a diagnostic or the store owns before UniXNU reads the board.
+DIAGNOSTIC_ARGUMENT_KEYS = frozenset(
+    token.split('=', 1)[0]
+    for value in DIAGNOSTICS.values() for token in value.split())
+STORE_ARGUMENT_KEYS = frozenset({
+    'gta4l-data-persist', 'gta4l-data-canary', 'gta4l-store-verify',
+    'gta4l-store-cut'})
+MANAGED_ARGUMENT_KEYS = DIAGNOSTIC_ARGUMENT_KEYS | STORE_ARGUMENT_KEYS
 
 
 def sha(path):
@@ -925,33 +935,53 @@ def set_diagnostic_board(board_text, size_mib, packed=False,
                          owned_memory_size=None):
     lines = board_text.splitlines(keepends=True)
     section = None
+    in_kernel_args = False
     found_size = False
     found_packed = False
     found_owned = False
-    for index, line in enumerate(lines):
+    kept = []
+    for line in lines:
         stripped = line.strip()
+        if in_kernel_args:
+            if stripped == ']':
+                in_kernel_args = False
+                kept.append(line)
+                continue
+            match = re.match(r'"([^"]+)"\s*,?\s*$', stripped)
+            if match and match.group(1).split('=', 1)[0] in \
+                    MANAGED_ARGUMENT_KEYS:
+                continue
+            kept.append(line)
+            continue
         if stripped.startswith('[') and stripped.endswith(']'):
             section = stripped
+            kept.append(line)
             continue
         if section == '[payload]' and re.match(r'^size_mib\s*=', stripped):
-            lines[index] = f'size_mib = {size_mib}\n'
+            kept.append(f'size_mib = {size_mib}\n')
             found_size = True
+        elif (section == '[payload]' and
+              re.match(r'^kernel_args\s*=', stripped)):
+            in_kernel_args = True
+            kept.append(line)
         elif (section == '[payload.adt]' and
               re.match(r'^packed_data_ramdisk\s*=', stripped)):
-            lines[index] = ('packed_data_ramdisk = true\n' if packed else
-                            'packed_data_ramdisk = false\n')
+            kept.append('packed_data_ramdisk = true\n' if packed else
+                        'packed_data_ramdisk = false\n')
             found_packed = True
         elif (section == '[payload.adt]' and
               re.match(r'^owned_memory_size\s*=', stripped)):
             found_owned = True
-            if owned_memory_size is not None:
-                lines[index] = f'owned_memory_size = "{owned_memory_size}"\n'
+            kept.append(f'owned_memory_size = "{owned_memory_size}"\n'
+                        if owned_memory_size is not None else line)
+        else:
+            kept.append(line)
     if not found_size or not found_packed:
         raise SystemExit('board.toml lacks [payload] size_mib or '
                          '[payload.adt] packed_data_ramdisk')
     if owned_memory_size is not None and not found_owned:
         raise SystemExit('board.toml lacks [payload.adt] owned_memory_size')
-    return ''.join(lines)
+    return ''.join(kept)
 
 
 def restore_device_tree(unixnu, device, tree, workdir):
@@ -1028,8 +1058,14 @@ def main():
         owned = tomllib.loads(set_diagnostic_board(
             board, 80, owned_memory_size='0x7c000000'))
         assert owned['payload']['adt']['owned_memory_size'] == '0x7c000000'
+        stripped_args = parsed['payload']['kernel_args']
+        assert 'gta4l-emmc-block=3' not in stripped_args
+        assert 'gta4l-data-persist=3' not in stripped_args
+        assert 'gta4l-store-verify=0' not in stripped_args
+        assert 'gta4l-cpufreq=1' in stripped_args
         print('PASS: diagnostic board forces size_mib=80, raw by default, '
-              'packed and owned-memory overrides on request')
+              'packed and owned-memory overrides on request, and strips the '
+              'board store and diagnostic arguments')
         return 0
 
     required = ['trust_cache', 'unique_chip_id', 'diagnostic', 'output']

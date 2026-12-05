@@ -65,10 +65,11 @@ Run from UniXNU:
 The canonical packaging entry point is `scripts/package.sh` (verbatim from
 UniXNU `templates/package.sh`). It reads `[package]` and `[bootimg] dtb` from
 `board.toml`; the boot DTB is staged by
-`scripts/prepare-gta4l-boot-dtb.py`. The default 192 MiB payload makes the
-release boot image exceed the 100,663,296-byte BOOT partition, so release
-verify fails by design; use the diagnostic builder for on-device images. See
-`docs/building.md`.
+`scripts/prepare-gta4l-boot-dtb.py`. `board.toml` sets an 80 MiB payload and
+carries the p8 persistent-store arguments, so the release packs a boot image
+that fits the 100,663,296-byte BOOT partition. The release image is booted and
+audited; the diagnostic builder remains the path for diagnostic personalities.
+See `docs/building.md`.
 
 For the Mu-Silicium payload, include `UniXNURamDiskDxe`, DiskIoDxe and FAT
 support in the firmware DSC and FDF. Follow

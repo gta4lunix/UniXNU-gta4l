@@ -4,7 +4,7 @@
 
 The gate pins the board.toml arguments and archive line, the kernel patch that
 calls the board glue and appends the gta4l t1: line, the staged board glue
-(clocks before QUP, ID before any SRAM write, GPIO reset last, HID off), the
+(clocks before QUP, ID before any SRAM write, GPIO reset last, HID on), the
 build script's firmware hash binding and the report fields. Every pin is
 removed once as a control. No kernel, image or device is touched.
 """
@@ -25,7 +25,7 @@ BUILD = ROOT / 'scripts' / 'build-gta4l-himax-touch.py'
 NEEDLES = [
     ('board-touch', 'board', '"gta4l-touch=1"'),
     ('board-spimode', 'board', '"gta4l-touch-spimode=3"'),
-    ('board-hid-off', 'board', '"gta4l-touch-hid=0"'),
+    ('board-hid-on', 'board', '"gta4l-touch-hid=1"'),
     ('board-poll', 'board', '"gta4l-touch-poll=1"'),
     ('board-reset', 'board', '"gta4l-touch-reset=1"'),
     ('board-archive', 'board', '"build-gta4l-himax-touch.py"'),
@@ -174,8 +174,8 @@ def structural(texts):
     args = board['payload']['kernel_args'] if 'payload' in board else []
     if 'gta4l-touch=1' not in args:
         bad.append('touch-not-in-payload')
-    if 'gta4l-touch-hid=0' not in args:
-        bad.append('hid-not-off')
+    if 'gta4l-touch-hid=1' not in args:
+        bad.append('hid-not-on')
     archives = board.get('kernel', {}).get('archives', [])
     if 'build-gta4l-himax-touch.py' not in archives:
         bad.append('archive-not-in-kernel')
@@ -550,7 +550,7 @@ def main():
           'CBCR halt bits, wrapper page, clock gate before any QUP map/read, '
           'east-tile reset with a latched output, transport init after SPI '
           'setup and before identify, ID before blob/upload, main CRC before '
-          'any write, HID off, firmware hash '
+          'any write, HID on, firmware hash '
           f'binding; controls rejected: {len(NEEDLES)} needles + '
           f'{len(controls)} structural')
 

@@ -14,13 +14,13 @@ eMMC. Everything below was observed on the tablet unless marked otherwise.
 
 | Area | State |
 | --- | --- |
-| Boot chain | Mu-Silicium UEFI → UniXNU menu → DarwinBoot → XNU, from a BOOT-partition image (Android boot v0, 85,688,320 bytes) |
+| Boot chain | Mu-Silicium UEFI → UniXNU menu → DarwinBoot → XNU, from a BOOT-partition image (Android boot v1, 85,688,320 bytes) |
 | CPU | 8 cores (4× A53 + 4× A73), PSCI, GICv3, timer on PPI 3 (INTID 19), SPI-IPI base 536, `qcom,cpufreq-hw` top rows (1804/2016 MHz) |
-| Storage | Native SDHCI v5 eMMC driver, **read-only**. OS and SystemOS are read from userdata through VerifiedRoot-signed windows (~27 MB/s); Data is a RAM seed and does not persist |
+| Storage | Native SDHCI v5 eMMC driver. OS and SystemOS are read from userdata through VerifiedRoot-signed windows (~27 MB/s). The opt-in persistent Data store (fair gate, DDR52 + ADMA, write-through) is qualified at 6 GiB; p8 is the daily image |
 | Display | UEFI GOP framebuffer at `0x5c000000`, 1200×2000. No GPU, so the UI is slow; first frame ≈ 6 min after power-on |
 | Touch | Himax HX83102E over QUP SE0 SPI, zero-flash firmware upload, polled events, HID digitizer. Taps land exactly; gestures work |
 | Buttons | The home gesture bar works (`/buttons home-button-type 2`); the physical keys are not verified under iPadOS |
-| Not done | GPU, Wi-Fi, Bluetooth, audio, cellular, battery/power management, brightness, eMMC writes |
+| Not done | GPU, Wi-Fi, Bluetooth, audio, cellular, battery/power management, brightness; eMMC write performance is not qualified |
 
 Details: [docs/hardware.md](docs/hardware.md). The bring-up history is
 summarized in [docs/history.md](docs/history.md); the full logs are in a
@@ -35,7 +35,7 @@ Keep the checkouts side by side:
 
 | Directory | Repository | Branch |
 | --- | --- | --- |
-| `UniXNU/` | `gta4lunix/UniXNU` | `main` |
+| `UniXNU/` | `gta4lunix/UniXNU` | `persistence/userdata-store` |
 | `UniXNU-gta4l/` | `gta4lunix/UniXNU-gta4l` (this repository) | `main` |
 | `Mu-Silicium/` | `gta4lunix/Mu-Silicium` | `main` |
 | SoC source | `gta4lunix/UniXNU-sm6115-common` | pinned in `feeds.toml`; fetched automatically |
@@ -72,11 +72,13 @@ produces it, which inputs a fresh Linux checkout must stage, the pinned
 source revisions, the userdata and kernel bootstrap order, the image recipe
 and the host tests.
 
-`scripts/package.sh` is the verbatim UniXNU template. Its default 192 MiB
-payload makes the release boot image larger than the 100,663,296-byte BOOT
-partition, so release `verify` fails by design and the UniXNU one-command
-release requirement is not met yet; on-device images use the diagnostic
-builder described in docs/building.md.
+`scripts/package.sh` is the verbatim UniXNU template. `board.toml` sets an
+80 MiB payload and carries the p8 persistent-store arguments, so the release
+builds the same image as the p8 diagnostic recipe and fits the
+100,663,296-byte BOOT partition. The release image is booted and audited (p69
+`9ceca7e7`, 375,967 Data pages, 992,366 sequence advances). The diagnostic
+builder in docs/building.md remains the path for diagnostic personalities and
+the volatile T3a image.
 
 ## Flashing
 
