@@ -741,9 +741,13 @@ diagnostic build (archive `835db792`) uses the E payload plus a temporary
 (85,696,512 bytes), command line 50 tokens/897 bytes. The exact-kernel audit
 `out/gta4l/storage-abi-display-e4` (190 slots/181 bindings), the 34/34
 preflight and the boot-image check pass; the text-fixup check passes 13/13
-and the `z=` format is present in the kernel. Not flashed or booted; the
-deadline is diagnostic only and is removed from `board.toml` before the
-record commit.
+and the `z=` format is present in the kernel. Written BOOT-only at 99%
+battery: p69 `0ed2505a` became `e08c1e20`, the image region reads `957d10c7`,
+and the after-image block, EFS, sec_efs, RECOVERY, userdata manifest and both
+vroots are unchanged; the full p69 readback matched image+tail and staging
+was removed. Not booted; the deadline is diagnostic only and is removed from
+`board.toml` before the record commit. The owner boots it, waits for the
+deadline panic (about 15 minutes) and photographs the `dsp=` line.
 
 `.github/workflows/package.yml` runs the same script on a `macos-26` runner,
 as described in UniXNU [packaging](https://unixnu.com/porting/packaging), and
