@@ -603,7 +603,14 @@ BOOT-only at 100% battery under the owner's new test recovery
 (`3.7.1_12-gta4l`): p69 `9ceca7e7` became `2a506bfd`, the image region reads
 `7c691998`, and the tail, EFS, sec_efs, manifest and both vroots are
 unchanged. The owner's new RECOVERY image (`f759656c`) was pinned for the
-run and is unchanged; the image is not booted. `unixnu` checks out the UniXNU gitlink, so the
+run and is unchanged. The owner booted the image once and reached SpringBoard
+with no observed display defects. A read-only audit under the original TWRP
+found record SHA-256 `7b870597`, 379,303 committed pages (all two-copy, 0 bad
+CRCs, 0 regressed or missing; +3,336 pages over the 375,967-page release
+audit), 1,017,756 sequence advances against the pre-release snapshot
+(`records-device-after-patch.bin`), and the canary, store header, full padded
+SHNGROOT, GPT, BOOT and every protected region matching. The session length
+is unknown, so the advance count is not a rate. `unixnu` checks out the UniXNU gitlink, so the
 catalog revision and gitlink must move together: the first attempt, which
 changed only the GopFramebuffer worktree, built the old driver.
 
