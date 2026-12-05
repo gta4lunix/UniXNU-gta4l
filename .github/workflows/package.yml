@@ -11,10 +11,10 @@ name: package
 # Do not dispatch it without owner approval, and do not treat its output as a
 # flashable release.
 #
-# Pins: UniXNU 753ab5e7e383737d88d14d20238386dbbc35f4f3 is
+# Pins: UniXNU a45c3ac248bed1e5199682e76c3e4bf28f5ff0a6 is
 # gta4lunix/UniXNU persistence/userdata-store, which carries the fair-gate
 # RamBlock pin, the gta4l component revisions and the display-audit A1
-# GopFramebuffer pin (48874db). The device checkout is the
+# GopFramebuffer pin (2cab548). The device checkout is the
 # ref that carries this file; workflow_dispatch also requires this file on the
 # default branch. Mu-Silicium 4a6084d995c1f60f371ba621d592d864eb737b8a is
 # gta4lunix/Mu-Silicium main and is checked out without submodules: the
@@ -50,7 +50,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: gta4lunix/UniXNU
-          ref: 753ab5e7e383737d88d14d20238386dbbc35f4f3
+          ref: a45c3ac248bed1e5199682e76c3e4bf28f5ff0a6
           path: UniXNU
           submodules: recursive
           persist-credentials: false
