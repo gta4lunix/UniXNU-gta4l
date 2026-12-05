@@ -594,12 +594,14 @@ ABI builder, and the board display tests. The release build produced kernel
 `6b840340` (A1 archive `b0cf2002`), payload `422006af` and BOOT `9a9cc7db`
 (85,696,512 bytes) with the p8 command line (49 tokens, 878 bytes); the QEMU
 storage audit `out/gta4l/storage-abi-display-a1b` found 190 slots/181
-bindings, and `check-gta4l-preflight.py --release` passed 34/34. The image
-used a placeholder chip seed; the flash image must be rebuilt with the
-private device seed and re-preflighted. `unixnu` checks out the UniXNU
-gitlink, so the catalog revision and gitlink must move together: the first
-attempt, which changed only the GopFramebuffer worktree, built the old
-driver.
+bindings, and `check-gta4l-preflight.py --release` passed 34/34. The
+host-qualified run used a placeholder chip seed; the flash candidate built
+with the private device seed has the same kernel and audit, payload
+`78e93428` and BOOT `7c691998` (85,696,512 bytes), and its own 34/34
+preflight in `out/gta4l/display-a1/preflight-flash.json`. It has not been
+written to the tablet. `unixnu` checks out the UniXNU gitlink, so the
+catalog revision and gitlink must move together: the first attempt, which
+changed only the GopFramebuffer worktree, built the old driver.
 
 `.github/workflows/package.yml` runs the same script on a `macos-26` runner,
 as described in UniXNU [packaging](https://unixnu.com/porting/packaging), and
