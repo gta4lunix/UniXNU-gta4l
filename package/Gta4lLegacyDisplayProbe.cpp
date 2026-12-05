@@ -846,6 +846,9 @@ void native_legacy_display_late_probe(void) {
                         }
                         finishUnitScalePolicy(true);
                         OSSafeReleaseNULL(displayTreeParent);
+                        // The nub retains both objects; release the probe's
+                        // local references like the failure path does.
+                        OSSafeReleaseNULL(ranges);OSSafeReleaseNULL(memory);
                         native_legacy_display_checkpoint();return;
                     }
                 }
