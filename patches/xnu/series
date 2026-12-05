@@ -11,9 +11,6 @@ gta4l-sdhci-snapshot.patch
 # Board-only handoff audit and host-local init hooks; both return unless the matching boot argument is present.
 gta4l-sdhci-handoff-audit.patch
 
-# Board-only read-only PMIC key status and DSI handoff snapshot.
-gta4l-handoff-audit.patch
-
 # Board-only eMMC diagnostic hook; returns unless gta4l-emmc-probe=1 is present.
 gta4l-emmc-probe.patch
 
@@ -201,6 +198,9 @@ gta4l-s5z37-readahead.patch
 # probe is inert unless gta4l-touch=1, and HID publication stays compiled in
 # but off until gta4l-touch-hid=1.
 gta4l-himax-touch.patch
+
+# Board-only read-only PMIC key status and DSI handoff snapshot.
+gta4l-handoff-audit.patch
 # Canary: opt-in gta4l-data-canary=1 writes and fsyncs one fixed 4 KiB file
 # under /private/var/db after the owner Data mount and before launchd;
 # =2 reads it and appends cn=<state>/<errno> to the panic summary. Absent

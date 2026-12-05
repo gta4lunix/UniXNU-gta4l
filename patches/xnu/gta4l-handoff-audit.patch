@@ -1,9 +1,9 @@
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -786,6 +786,10 @@ bsd_init(void)
- 	extern void gta4l_sdhci_host_init_run(void);
- 	gta4l_sdhci_host_init_run();
+@@ -810,6 +810,10 @@
+ 	extern void gta4l_himax_start(void);
+ 	gta4l_himax_start();
  
 +	/* Read-only PMIC key status and DSI handoff snapshot; returns when disabled. */
 +	extern void gta4l_handoff_audit_run(void);
