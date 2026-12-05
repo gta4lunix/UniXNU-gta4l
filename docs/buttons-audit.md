@@ -26,6 +26,12 @@ The three EFI drivers are in the Mu-Silicium binaries tree
 (`Binaries/gta4l/QcomPkg/Drivers/`) and are packaged in the firmware volume
 (`Include/DXE.inc`) `[S]`.
 
+One numbering caveat: the live bootargs' `dtbo_idx` does not address this
+dump's `entry13`; the dump entry at that index is a Qualcomm Scuba IOT IDP
+board with no `djn_jdi` node. The dump's `entry13` is the only entry carrying
+the fitted panel and the Bengal QRD board-id, so the per-key table below
+follows the entry, not the bootloader index `[S]`.
+
 ## 2. Current port state
 
 - `board.toml` `[adt.buttons]` declares `button-names = ["hold", "voldown",

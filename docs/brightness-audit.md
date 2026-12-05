@@ -19,7 +19,7 @@ conclusion from `[S]` with its condition stated; `[H]` hardware confirmed
 | Mu-Silicium platform | `Platforms/Samsung/gta4lPkg/gta4l.dsc`, `Include/DXE.inc`, `Include/RAW.inc`, `SiliciumPkg/Drivers/SimpleFbDxe/SimpleFb.c` |
 | Stock panel XML | `Binaries/gta4l/RawFiles/Panel_*.xml` (15 gta4l panels plus Qualcomm reference panels) |
 | `DisplayDxe.efi` | SHA-256 `f0a803c58166ccfc19b585f197e1a7d52e0cb411a6d9e002d8af8146715e2780` |
-| Linux reference (behaviour only, no code copied) | `limonabisi/linux-gta4l` `cf5f763f0ef8a5b4d8bb4163833cba1160c51894` board DTS and `sm6115.dtsi`; LineageOS board overlay |
+| Linux reference (behaviour only, no code copied) | `limonabisi/linux-gta4l` `cf5f763f0ef8a5b4d8bb4163833cba1160c51894` board DTS and `sm6115.dtsi`; the LineageOS board overlay is behaviour-reference-only and its revision is not recorded |
 | UniXNU guide | `docs/porting/display.md` of the UniXNU checkout (brightness interface) |
 
 ## 2. There is no callable bootloader backlight path
@@ -99,6 +99,10 @@ The command line in the live FDT names `qcom,mdss_dsi_hx83102e_djn_jdi_video`
   to inject a command during active video mode (low-power versus high-speed
   during blanking, command FIFO versus DMA, and SMMU state if DMA); whether a
   brightness read-back over bus turnaround works `[U]`.
+- The 2026-12 display audit (A1 through E6) changed only the CPU presentation
+  path: cached write-combining copy, full-frame scaling, and the Display Zoom
+  canvas aspect. MDSS, DSI, panel power and the backlight are untouched, so
+  the handoff state above still applies `[C]`.
 
 ## 4. Panel variants
 
@@ -116,6 +120,10 @@ be assumed identical:
 - The FT8201AB bytes `FF 0F` for `0xfff` do not show the packing of a
   sub-maximum value (nibble split versus little endian); that needs the vendor
   source or a hardware write `[U]`.
+- The repeated names (`hlt_auo`, `lide_hsd`, `txd_inx`, `inx_fhd`) are
+  vendor/glass names paired with different controller ICs. Each pairing has
+  its own `Panel_<family>_<name>_video.xml`, so the repetition across families
+  is expected and is not a duplicate row.
 - HX83102 `inx_fhd` has no inversion flag in the DT yet its init bytes are
   high-byte first; the DT and init data disagree and the case is unresolved
   `[S]/[U]`.
