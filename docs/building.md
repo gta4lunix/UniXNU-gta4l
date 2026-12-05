@@ -815,12 +815,12 @@ removed. RECOVERY is owner-managed and was unchanged by the write. The owner
 booted it and reports the zoomed UI is **uniform**: the horizontal stretch is
 gone. It looks **pixelated**, which is the expected 4/3 upscale of the
 900x1500 canvas to 1200x2000 through the nearest-neighbour CPU scaler, not a
-geometry fault. The geometry goal is met. The saved preference read-back is
-still pending. A quick touch test found taps landing correctly, so the
-uniform 4/3 path has no touch regression. If a later boot ever shows the old
-stretch,
-opening Settings -> Display Brightness & Size -> Display Zoom and selecting
-Zoomed triggers the patched setter.
+geometry fault. The geometry goal is met. A quick touch test found taps
+landing correctly, so the uniform 4/3 path has no touch regression. The
+read-only post-boot read-back below (E6b) confirms the saved preference is
+now 900x1500. If a later boot ever shows the old stretch, opening Settings ->
+Display Brightness & Size -> Display Zoom and selecting Zoomed triggers the
+patched setter.
 
 **Display audit E6a (stock-cache check through the gta4lunix TWRP APFS
 mounts, read-only).** The APFS OS/SystemOS mounts are **exclusive to our
@@ -846,10 +846,10 @@ files match, the device also holds the 20 zero bytes at the cave
 (`0x2b5b840`) and the original E-table bytes at `0x587944`, so the payload
 fixups apply to exactly the caches the device runs. The mounts are for
 stock-file verification, not runtime logs: the unified logs, crash reports
-and the IOMobileGraphicsFamily preference live on Data and still need the
-E5-style reconstruction. No write, wipe or format was performed, and this
-read-only check does not show whether the E6 setter fired; the E6 boot above
-shows the canvas correction took effect.
+and the IOMobileGraphicsFamily preference live on Data; E6b below reads the
+preference through the E5-style reconstruction. No write, wipe or format was
+performed, and this read-only check does not show whether the E6 setter
+fired; the E6 boot above shows the canvas correction took effect.
 
 The same read-only session read the manifest directly from userdata: magic
 `SHNGROOT`, version 2, root-image size `0x2339e5000` (9,455,947,776 bytes).
@@ -863,6 +863,20 @@ These match `board.toml`, the window-policy constants and the probe's
 expected identities; no offset, UUID, label, role, sealing or encryption
 state changed. The layout table is in
 [storage.md](storage.md#shngroot-layout-device-verified).
+
+**Display audit E6b (saved Zoom preference after the E6 boot, read-only).**
+With the tablet in TWRP and Data unmounted, the current 6 GiB store was read
+read-only and its selected slots were overlaid on the E5 Data image on the
+attached host; only the small plist was extracted. The store header is v2,
+epoch 1, seed `b4a50481`, CRC ok. The record area holds 411,146 committed
+pages, all with valid CRCs: 5,429 more than E5, with 14,331 selected-slot
+changes. The canary matched before and after the overlay. The saved
+`mobile/Library/Preferences/com.apple.iokit.IOMobileGraphicsFamily.plist` is
+83 bytes (SHA-256 `25abb8d2...`) with `canvas_width = 900`,
+`canvas_height = 1500`, so the E6 setter replaced the old 900x2048 pair.
+No Data or preference write was made: the device was only read, and the
+reconstructed image stayed on the attached host. This confirms the uniform
+4/3 Zoom and the pixelation explanation above.
 
 `.github/workflows/package.yml` runs the same script on a `macos-26` runner,
 as described in UniXNU [packaging](https://unixnu.com/porting/packaging), and
