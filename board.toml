@@ -164,6 +164,15 @@ text_fixups = [
     # zoom factor as the iPad), both 3:5.
     "dyld_shared_cache_arm64.11,587944,560500000200000000040000,e80300000200000058020000",
     "dyld_shared_cache_arm64.11,587954,000400000200000000030000,ee02000002000000c2010000",
+    # Phase E6: the userland IOMobileFramebuffer setter (0x1b63d3c50) takes
+    # the canvas height from the display-zoom apply (the saved 900x2048) and
+    # writes it to the client state and the preference. Derive the height
+    # from the width with the panel's 3:5 aspect instead (900->1500,
+    # 1200->2000). The branch replaces fcvtzu w8,d1; the cave in the Mach-O
+    # __TEXT header padding computes w8 = w9*5/3 and returns to stp.
+    "dyld_shared_cache_arm64.17,2b5fc7c,2800791e,f1eeff17",
+    "dyld_shared_cache_arm64.17,2b5b840,00000000000000000000000000000000,aa008052287d0a1b6a0080520809ca1a",
+    "dyld_shared_cache_arm64.17,2b5b850,00000000,0c110014",
 ]
 skip_setup_tool = "scripts/seed-data-skip-setup.py"
 panic_screen = true

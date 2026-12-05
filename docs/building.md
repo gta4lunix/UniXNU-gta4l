@@ -790,6 +790,33 @@ patch, not to the saved preference alone. No Data or preference write was
 made. The next trace is that canvas-size source; the preference must not be
 edited or deleted.
 
+**Display audit E6 (canvas-aspect setter fix, payload-only).** The E5 result
+showed the userland IOMobileFramebuffer setter persists the caller's
+900x2048 pair. E6 patches the setter at `0x1b63d3c7c` in
+`dyld_shared_cache_arm64.17` (file offset `0x2b5fc7c`) to ignore the passed
+height and derive it from the width with the 3:5 panel aspect:
+`w8 = w9 * 5 / 3`, so 900 becomes 1500 and 1200 becomes 2000. The
+replacement branch uses a 20-byte cave in the image's Mach-O `__TEXT`
+header padding (`0x1b63cf840`, file offset `0x2b5b840`); the cave returns to
+the `stp`. The saved preference is not edited: the next setter call
+overwrites `900x2048` with `900x1500` in the client state and the
+preference. The text-fixup checker now expects ten entries (the two E table
+fixups, the setter branch and two cave entries); it passes with the
+extracted caches and the built payload. The kernel stays `d29d4d3d` (the E4
+probe change, no deadline). The release build produced payload `76430c33`
+and BOOT `41ec85fc` (85,696,512 bytes), command line 49 tokens/878 bytes.
+The exact-kernel audit `out/gta4l/storage-abi-display-e4` still matches
+`d29d4d3d`; the preflight is 34/34, the boot-image check passes with the new
+payload, and the text-fixup check passes 10/10. Written BOOT-only at 99%
+battery: p69 `e08c1e20` became `b14322c6`, the image region reads `41ec85fc`,
+and the after-image block, EFS, sec_efs, RECOVERY, userdata manifest and both
+vroots are unchanged; the full readback matched image+tail and staging was
+removed. RECOVERY is owner-managed and was unchanged by the write. Not
+booted: the owner starts it. Expected: the setter corrects the canvas to
+900x1500 and the zoomed UI is uniform. If the home screen still looks
+stretched, opening Settings -> Display Brightness & Size -> Display Zoom and
+selecting Zoomed triggers the setter.
+
 `.github/workflows/package.yml` runs the same script on a `macos-26` runner,
 as described in UniXNU [packaging](https://unixnu.com/porting/packaging), and
 pins UniXNU `46dfb8c`. It has never been dispatched. The runner still lacks

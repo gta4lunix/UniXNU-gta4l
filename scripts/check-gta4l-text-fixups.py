@@ -35,9 +35,14 @@ EXPECTED = [
     # and 900x1500 (Zoomed), both 3:5 like the panel.
     'dyld_shared_cache_arm64.11,587944,560500000200000000040000,e80300000200000058020000',
     'dyld_shared_cache_arm64.11,587954,000400000200000000030000,ee02000002000000c2010000',
+    # Phase E6: derive the display canvas height from the width so the
+    # userland setter cannot persist the stock 2048 height on the 3:5 panel.
+    'dyld_shared_cache_arm64.17,2b5fc7c,2800791e,f1eeff17',
+    'dyld_shared_cache_arm64.17,2b5b840,00000000000000000000000000000000,aa008052287d0a1b6a0080520809ca1a',
+    'dyld_shared_cache_arm64.17,2b5b850,00000000,0c110014',
 ]
 UAF = EXPECTED[4]
-ZOOM = EXPECTED[5:]
+ZOOM = EXPECTED[5:7]
 ENTRY = re.compile(
     r'[A-Za-z0-9_.\-]{1,63},[0-9a-fA-F]{1,16},'
     r'(?:[0-9a-fA-F]{2}){1,16},(?:[0-9a-fA-F]{2}){1,16}')
@@ -80,7 +85,7 @@ def main():
         if not ok:
             failures.append(name)
 
-    check('fixup-list-is-seven', len(found) == len(EXPECTED),
+    check('fixup-list-is-ten', len(found) == len(EXPECTED),
           f'found {len(found)}')
     check('uaf-bypass-present', UAF in found)
     check('display-zoom-tables-present', all(value in found for value in ZOOM))
