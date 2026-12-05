@@ -711,8 +711,15 @@ the existing signed-text fixup mechanism; it is built as E below.
 The kernel and driver are unchanged from D (`000756c3`); the release build
 produced payload `a5d378b7` and BOOT `8d9264a8` (85,696,512 bytes). The
 34/34 preflight passed against the D kernel audit and the boot-image check
-passed; the command line stays 49 tokens/878 bytes. Not flashed or booted.
-After the write the saved `1536x2048` canvas still presents stretched until
+passed; the command line stays 49 tokens/878 bytes. Written BOOT-only at 99% battery: p69 `2c210205` became `0ed2505a`, the
+image region reads `8d9264a8`, and the after-image block, EFS, sec_efs,
+userdata manifest and both vroots are unchanged. The owner was flashing
+RECOVERY in the same TWRP session, so RECOVERY changed `d5268b74` ->
+`5741d3df` by owner action; the BOOT write covered p69 blocks 0..20921 only,
+the full p69 readback matched image+tail, and the script stopped at the
+recovery check, so the post manifest/vroot checks were run separately and
+matched. Not booted. After the boot the saved `1536x2048` canvas still
+presents stretched until
 Display Zoom is selected again in Settings, which writes `900x1500`; taps
 were observed to land correctly with the full-panel scaled canvas.
 
