@@ -631,6 +631,21 @@ display defect; the post-boot store audit was skipped at the owner's request.
 The owner then changed RECOVERY again; RECOVERY is owner-managed and is not
 pinned across boots.
 
+**Display audit B (written, boot pending).** GopFramebuffer `2cab548` maps
+the scanout with write-combining (Normal-NC; `gta4l-fb-wc=0` escapes), keeps
+up to four Copyback-cached IOSurface maps with one PoC D-cache invalidate per
+frame (`gta4l-fb-cached=0` escapes), and adds a 64-byte non-volatile
+`ldp`/`stp` copy/fill path with scalar volatile tails (no FP/SIMD). The
+release build produced kernel `d30f8356` (archive `c3accb24`), payload
+`270e56e5` and BOOT `dabab686` (85,696,512 bytes); the exact-kernel audit
+`out/gta4l/storage-abi-display-b` has 190 slots and 181 bindings and the
+34/34 preflight passed. It was written BOOT-only at 100% battery: p69
+`e3f83f9c` became `c493a0f4`, the image region reads `dabab686`, and the
+tail, EFS, sec_efs, manifest and both vroots are unchanged; the owner-managed
+RECOVERY was unchanged by the write. It is not booted. The release image
+records but does not print the copy counters, so the A/B copy-time numbers
+need a diagnostic image.
+
 `.github/workflows/package.yml` runs the same script on a `macos-26` runner,
 as described in UniXNU [packaging](https://unixnu.com/porting/packaging), and
 pins UniXNU `a45c3ac`. It has never been dispatched. The runner still lacks
