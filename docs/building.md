@@ -719,23 +719,25 @@ RECOVERY in the same TWRP session, so RECOVERY changed `d5268b74` ->
 the full p69 readback matched image+tail, and the script stopped at the
 recovery check, so the post manifest/vroot checks were run separately and
 matched. The owner booted it with the saved preference after a full reboot:
-Settings shows **Zoomed** selected, which requires the saved canvas to equal
-the patched 900x1500 exactly, and the zoomed UI is now **horizontally**
+Settings shows **Zoomed** selected and the zoomed UI is **horizontally**
 stretched (D was vertically stretched); widgets and icons measure about
-1.37x wider than tall while the screen itself keeps the panel shape. A
-static trace found that the kernel applies a canvas only through a hardware
-scaler object at +5656, which this port does not provide; the canvas remains
-a userland value, so the remaining mismatch is between the frame QuartzCore
-renders and the canvas. The E4 diagnostic image records the last accepted
-swap's rect0/rect1/surface geometry. Taps were observed to land correctly
-with the full-panel scaled canvas. The patched Standard mode is native
-1200x2000 and is the undistorted resting choice until E4 explains the scaled
-path.
+1.37x wider than tall while the screen itself keeps the panel shape. The
+tick is the client-reported selection, not independent proof of the saved
+canvas; E4 measured the accepted frame as 900x2048 (below), so the visible
+canvas was not the patched 900x1500. A static trace found that the kernel
+applies a canvas only through a hardware scaler object at +5656, which this
+port does not provide; the canvas remains a userland value, so the
+remaining mismatch is between the frame QuartzCore renders and the canvas.
+The E4 diagnostic image records the last accepted swap's
+rect0/rect1/surface geometry. Taps were observed to land correctly with the
+full-panel scaled canvas. The patched Standard mode is native 1200x2000 and
+is the undistorted resting choice until the scaled path is fixed.
 
 **Display audit E4 (Zoom geometry diagnostic).** The probe records the last
 accepted swap's scaled/native counts, `rect0`, `rect1`, the destination
-from request 816/820 and the surface width/height/stride, and the panic line
-carries `z=<scaled>/<native>:<rect0>/<rect1>/<dest>/<surf>/<stride4>`. The
+from request 816/820 and the surface width/height/stride. The shipped panic
+field is `z=<scaled>/<native>:<rect0>/<rect1>/<dest>/<stride4>`; the surface
+width and height are captured but the format prints only the stride. The
 diagnostic build (archive `835db792`) uses the E payload plus a temporary
 `gta4l-deadline=900`: kernel `d29d4d3d`, payload `31c107db`, BOOT `957d10c7`
 (85,696,512 bytes), command line 50 tokens/897 bytes. The exact-kernel audit
@@ -745,9 +747,24 @@ and the `z=` format is present in the kernel. Written BOOT-only at 99%
 battery: p69 `0ed2505a` became `e08c1e20`, the image region reads `957d10c7`,
 and the after-image block, EFS, sec_efs, RECOVERY, userdata manifest and both
 vroots are unchanged; the full p69 readback matched image+tail and staging
-was removed. Not booted; the deadline is diagnostic only and is removed from
-`board.toml` before the record commit. The owner boots it, waits for the
-deadline panic (about 15 minutes) and photographs the `dsp=` line.
+was removed. The deadline is diagnostic only and is removed from `board.toml`
+before the record commit.
+
+The owner booted it. At `up=929` the deadline panic printed
+`z=16/0:900x2048/1200x2000/1200x2000/960`: 16 scaled and 0 native
+observations, source `rect0` 900x2048, destination `rect1` and the request
+words 1200x2000, surface stride 3840 B (960 px). The surface width/height
+were captured but not printed. The mixed source predicts
+`(1200/900)/(2000/2048) = 1.365x` horizontal stretch, matching E's photo,
+and rules out the earlier hypothesis that the frame was the patched
+900x1500 canvas. The 900 width is the patched Zoomed width; the 2048 height
+is the stock (pre-patch) Zoomed height 1536x2048 and is not a value in the
+patched table, so the height came from a source E did not update. The photo
+does not identify that source: the saved preference, a boot-time
+composition, and a reused 2048-row surface are all still possible. The
+kernel canvas fields (+6280/+6284, flag +6294) and the actual surface
+extent are unmeasured. The deadline policy is now 480 s for geometry
+diagnostics; 900 s is reserved for frame/time-series measurements.
 
 `.github/workflows/package.yml` runs the same script on a `macos-26` runner,
 as described in UniXNU [packaging](https://unixnu.com/porting/packaging), and
