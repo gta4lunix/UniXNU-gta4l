@@ -456,8 +456,8 @@ BOOT is written, with a full readback, and only the owner boots the tablet.
 ### 6a. Finalized persistent-store image (p8)
 
 The persistent Data image qualified for hardware is built from these public
-revisions: UniXNU `a45c3ac` (branch `persistence/userdata-store`; it carries the
-clean-build fixes and the display-audit B GopFramebuffer pin `2cab548`),
+revisions: UniXNU `619c50d` (branch `persistence/userdata-store`; it carries the
+clean-build fixes and the display-audit C GopFramebuffer pin `37d6b8d`),
 RamBlock
 `33ed000` (branch `persist/v2-double-buffer`) and the VerifiedRoot kit
 `def0266`. It uses the fair gate, DDR52 with ADMA, write-through persistence,
@@ -662,7 +662,7 @@ panel/vblank-synchronized presentation, not just a GPU driver.
 
 `.github/workflows/package.yml` runs the same script on a `macos-26` runner,
 as described in UniXNU [packaging](https://unixnu.com/porting/packaging), and
-pins UniXNU `a45c3ac`. It has never been dispatched. The runner still lacks
+pins UniXNU `619c50d`. It has never been dispatched. The runner still lacks
 the private inputs (Data seed, trust cache, storage-ABI audit, staged board
 inputs), so expect it to stop at `build`; it has no upload step and publishes
 no artifacts. A Linux release run is now qualified on this host; the runner
