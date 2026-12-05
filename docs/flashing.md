@@ -10,7 +10,9 @@ image of the bring-up; keep them.
    Every device write needs the owner's explicit approval for the target
    partition and image hash. Existing installations get BOOT-only updates.
    For this handoff, check protected partitions with read-only hashes; do
-   not create backup files. A new installation is separate work.
+   not create backup files. A new installation is separate work. RECOVERY is
+   owner-managed during recovery experiments: a BOOT write verifies it is
+   unchanged by that write, not against a stored hash.
 2. **Preflight first.** Only an image whose `check-gta4l-preflash.py` report
    passes every gate and names the image's BOOT and kernel SHA-256 may be
    written (see [building.md](building.md#payload-image-and-preflight)).

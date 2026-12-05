@@ -626,8 +626,10 @@ exact-kernel audit `out/gta4l/storage-abi-display-a2` has 190 slots and 181
 bindings and the 34/34 preflight passed. The image was written BOOT-only at
 100% battery: p69 `2a506bfd` became `e3f83f9c`, the image region reads
 `50381dfd`, and the tail, RECOVERY, EFS, sec_efs, manifest and both vroots
-are unchanged. It is not booted. The owner asked to skip the post-boot store
-audit for this image.
+are unchanged. The owner booted it and reported the test finished with no
+display defect; the post-boot store audit was skipped at the owner's request.
+The owner then changed RECOVERY again; RECOVERY is owner-managed and is not
+pinned across boots.
 
 `.github/workflows/package.yml` runs the same script on a `macos-26` runner,
 as described in UniXNU [packaging](https://unixnu.com/porting/packaging), and
