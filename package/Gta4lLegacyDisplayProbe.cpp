@@ -423,11 +423,17 @@ struct ClientStat {
     uint32_t seq_count;struct {uint32_t a,b,c,status,done,presented;} seq[24];
     uintptr_t original_external,original_register;
 };
+// The compiler-qualified native IOUserClient base has 186 slots and the two
+// wrapped entries are 168 (externalMethod) and 175
+// (registerNotificationPort). 256 is a conservative copy bound that covers
+// every qualified slot; the copy reads within __DATA_CONST.
 static ClientStat seenClients[kSeenClients];static unsigned seenClientCount;
+static IOLock *clientLock;
 typedef IOReturn (*ExternalFn)(IOUserClient *,uint32_t,IOExternalMethodArguments *,IOExternalMethodDispatch *,OSObject *,void *);
 typedef IOReturn (*RegisterFn)(IOUserClient *,mach_port_t,UInt32,UInt32);
 static ClientStat *statFor(IOUserClient *client) {
-    for(unsigned i=0;i<seenClientCount;++i)if(seenClients[i].object==(uintptr_t)client)return &seenClients[i];
+    const unsigned count=__atomic_load_n(&seenClientCount,__ATOMIC_ACQUIRE);
+    for(unsigned i=0;i<count;++i)if(seenClients[i].object==(uintptr_t)client)return &seenClients[i];
     return nullptr;
 }
 static IOReturn wrappedExternal(IOUserClient *client,uint32_t selector,IOExternalMethodArguments *args,IOExternalMethodDispatch *dispatch,OSObject *target,void *ref) {
@@ -476,20 +482,37 @@ static IOReturn wrappedRegister(IOUserClient *client,mach_port_t port,UInt32 typ
     return status;
 }
 static void interpose(IOUserClient *client,int pid,uint32_t type,const char *name) {
-    if(seenClientCount>=kSeenClients)return;
-    ClientStat &stat=seenClients[seenClientCount];
-    memset(&stat,0,sizeof stat);
+    if(!clientLock || !client)return;
     uintptr_t *vtable=*reinterpret_cast<uintptr_t **>(client);
+    if(!vtable || !vtable[168] || !vtable[175])return;
     uintptr_t *copy=static_cast<uintptr_t *>(IOMalloc(kVtableSlots*sizeof(uintptr_t)));
     if(!copy)return;
+    const uintptr_t originalExternal=vtable[168],originalRegister=vtable[175];
     memcpy(copy,vtable,kVtableSlots*sizeof(uintptr_t));
+    copy[168]=(uintptr_t)&wrappedExternal;copy[175]=(uintptr_t)&wrappedRegister;
+    IOLockLock(clientLock);
+    // The published entries are append-only: a slot is fully initialised
+    // before the release increment of seenClientCount exposes it, and no
+    // slot is ever reused for another object. Readers acquire the count.
+    unsigned count=seenClientCount;
+    for(unsigned i=0;i<count;++i)if(seenClients[i].object==(uintptr_t)client) {
+        IOLockUnlock(clientLock);IOFree(copy,kVtableSlots*sizeof(uintptr_t));return;
+    }
+    if(count>=kSeenClients) {
+        IOLockUnlock(clientLock);IOFree(copy,kVtableSlots*sizeof(uintptr_t));return;
+    }
+    ClientStat &stat=seenClients[count];
+    memset(&stat,0,sizeof stat);
     stat.object=(uintptr_t)client;stat.pid=pid;stat.type=type;
     if(name)strlcpy(stat.name,name,sizeof(stat.name));
     stat.first_fail_selector=UINT32_MAX;stat.first_fail_status=0;
     stat.last_fail_selector=UINT32_MAX;stat.last_fail_status=0;
-    stat.original_external=copy[168];stat.original_register=copy[175];
-    copy[168]=(uintptr_t)&wrappedExternal;copy[175]=(uintptr_t)&wrappedRegister;
-    ++seenClientCount;
+    stat.original_external=originalExternal;stat.original_register=originalRegister;
+    __atomic_store_n(&seenClientCount,count+1,__ATOMIC_RELEASE);
+    IOLockUnlock(clientLock);
+    // Publish the stat entry before the vptr so the first wrapped call finds
+    // its record; the client is not handed back to userland until this
+    // returns.
     *reinterpret_cast<uintptr_t **>(client)=copy;
 }
 // The display object's state words the original wait selector tests (offsets 5832..5864, as dwords), for the log.
@@ -527,7 +550,8 @@ static bool clientBetter(const ClientStat *a,const ClientStat *b) {
 }
 static void selectorTotals(uint32_t selector,uint32_t &calls,uint32_t &errors,uint32_t &inflight) {
     calls=0;errors=0;inflight=0;
-    for(unsigned i=0;i<seenClientCount;++i) {
+    const unsigned count=__atomic_load_n(&seenClientCount,__ATOMIC_ACQUIRE);
+    for(unsigned i=0;i<count;++i) {
         const ClientStat *client=&seenClients[i];
         calls+=client->selector_calls[selector];errors+=client->selector_fails[selector];
         uint32_t entered=client->selector_entered[selector],returned=client->selector_returned[selector];
@@ -537,6 +561,7 @@ static void selectorTotals(uint32_t selector,uint32_t &calls,uint32_t &errors,ui
 extern "C" unsigned native_legacy_diagnostics(char *out,unsigned cap) {
     if(!out || !cap)return 0;
     out[0]=0;unsigned at=0;
+    const unsigned clients=__atomic_load_n(&seenClientCount,__ATOMIC_ACQUIRE);
     at=diagAppendf(out,cap,at,"%u/%d/%u/%u/%u/%u/%u %ux%u s%d/%u sw=%u/%u/%u p%u/%u w%u/%u/%u f%u v%llu/%u/%llu/%llu/%llu/%llu/%llu",
         native_legacy_stage,native_legacy_meta_status,native_legacy_init_result,native_legacy_start_result,
         native_legacy_probe_match,native_legacy_dt_attached,native_legacy_released,
@@ -550,15 +575,15 @@ extern "C" unsigned native_legacy_diagnostics(char *out,unsigned cap) {
     if(native_legacy_transfer_bytes||native_legacy_retirement_calls)
         at=diagAppendf(out,cap,at," x%x/%llu/%u",(unsigned)native_legacy_transfer_status,
             (unsigned long long)native_legacy_transfer_bytes,native_legacy_retirement_calls);
-    at=diagAppendf(out,cap,at," c=%u/%u n=%u",diagCount(openAttempts),diagCount(openFailures),seenClientCount);
-    if(seenClientCount) {
+    at=diagAppendf(out,cap,at," c=%u/%u n=%u",diagCount(openAttempts),diagCount(openFailures),clients);
+    if(clients) {
         unsigned order[kSeenClients];
-        for(unsigned i=0;i<seenClientCount;++i)order[i]=i;
-        for(unsigned i=1;i<seenClientCount;++i){unsigned key=order[i],j=i;
+        for(unsigned i=0;i<clients;++i)order[i]=i;
+        for(unsigned i=1;i<clients;++i){unsigned key=order[i],j=i;
             while(j&&clientBetter(&seenClients[key],&seenClients[order[j-1]])){order[j]=order[j-1];--j;}
             order[j]=key;}
         unsigned shown=0;
-        for(unsigned i=0;i<seenClientCount && shown<4;++i) {
+        for(unsigned i=0;i<clients && shown<4;++i) {
             const ClientStat *client=&seenClients[order[i]];
             if(!client->calls&&!client->fails)continue;
             at=diagAppendf(out,cap,at," C%d:%.8s:%u:%u/%u",client->pid,client->name[0]?client->name:"?",
@@ -569,7 +594,7 @@ extern "C" unsigned native_legacy_diagnostics(char *out,unsigned cap) {
                 at=diagAppendf(out,cap,at," L%u/%03x",client->last_fail_selector,diagStatus(client->last_fail_status));
             ++shown;
         }
-        if(seenClientCount>shown)at=diagAppendf(out,cap,at," +%u",seenClientCount-shown);
+        if(clients>shown)at=diagAppendf(out,cap,at," +%u",clients-shown);
     } else {
         at=diagAppendf(out,cap,at," no-client");
     }
@@ -625,7 +650,7 @@ extern "C" unsigned native_legacy_diagnostics(char *out,unsigned cap) {
     unsigned printedOther=failureCount+successCount;
     if(otherActive>printedOther)at=diagAppendf(out,cap,at,"+%u",otherActive-printedOther);
     uint32_t selectorOverflow=0;
-    for(unsigned i=0;i<seenClientCount;++i)selectorOverflow+=seenClients[i].selector_overflow;
+    for(unsigned i=0;i<clients;++i)selectorOverflow+=seenClients[i].selector_overflow;
     if(selectorOverflow)at=diagAppendf(out,cap,at," ov=%u",diagCount(selectorOverflow));
     if(lastOpenFailureValid)at=diagAppendf(out,cap,at," fo=%d:%.8s:%u:%03x",lastOpenFailure.pid,
         lastOpenFailure.name[0]?lastOpenFailure.name:"?",lastOpenFailure.type,diagStatus((uint32_t)lastOpenFailure.status));
@@ -634,7 +659,8 @@ extern "C" unsigned native_legacy_diagnostics(char *out,unsigned cap) {
 }
 extern "C" unsigned native_legacy_clients_dump(char *out,unsigned cap) {
     unsigned at=0;out[0]=0;
-    for(unsigned c=0;c<seenClientCount && at+120<cap;++c) {
+    const unsigned count=__atomic_load_n(&seenClientCount,__ATOMIC_ACQUIRE);
+    for(unsigned c=0;c<count && at+120<cap;++c) {
         const ClientStat &s=seenClients[c];
         at+=snprintf(out+at,cap-at,"C%u pid=%d calls=%u fails=%u regs=%u",c,s.pid,s.calls,s.fails,s.regs);
         for(unsigned r=0;r<s.regs && r<kRegEvents && at+60<cap;++r)
@@ -775,6 +801,9 @@ void native_legacy_display_late_probe(void);
 // archive. The late probe starts only the original display lifecycle below.
 void native_legacy_display_late_probe(void) {
     IOService *display=pendingLegacyDisplay;if(!display)return;pendingLegacyDisplay=nullptr;
+    // Serialise accepted-swap table publication. If the allocation fails,
+    // interpose() leaves clients unwrapped; the display itself is unaffected.
+    if(!clientLock)clientLock=IOLockAlloc();
     native_legacy_surface_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
     OSDictionary *matching=IOService::nameMatching("IOCoreSurfaceRoot");
     // S5z24: the 1 GiB seed makes NativeRamBlock hash every logical page

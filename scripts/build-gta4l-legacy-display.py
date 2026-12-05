@@ -28,6 +28,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -577,6 +578,16 @@ ARCHIVE.unlink(missing_ok=True)
 environment = dict(os.environ, ZERO_AR_DATE='1')
 run([tool('ar'), 'rcs', str(ARCHIVE), *[str(obj) for obj in objects]],
     env=environment)
+
+# Offline user-client ABI: the compiler-qualified native IOUserClient base has
+# 186 slots; the probe wraps externalMethod (168) and
+# registerNotificationPort (175), so its vtable copy must cover both and the
+# qualified base. The 256-slot copy is a conservative bound inside __DATA_CONST.
+probe_text = (ROOT / TREE_PROBE).read_text()
+slots = re.search(r'kVtableSlots\s*=\s*(\d+)', probe_text)
+require(slots is not None, 'probe does not declare kVtableSlots')
+require(int(slots.group(1)) >= 186, 'probe vtable copy does not cover the qualified 186 slots')
+require(int(slots.group(1)) > 175, 'probe vtable copy does not cover the wrapped slots')
 
 sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',
            ROOT / 'drivers/GopFramebuffer/NativeLegacyRequest.h',
