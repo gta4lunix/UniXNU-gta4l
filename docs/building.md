@@ -759,12 +759,36 @@ were captured but not printed. The mixed source predicts
 and rules out the earlier hypothesis that the frame was the patched
 900x1500 canvas. The 900 width is the patched Zoomed width; the 2048 height
 is the stock (pre-patch) Zoomed height 1536x2048 and is not a value in the
-patched table, so the height came from a source E did not update. The photo
-does not identify that source: the saved preference, a boot-time
-composition, and a reused 2048-row surface are all still possible. The
+patched table, so the height came from a source E did not update. The
+read-only E5 audit (below) shows that the saved preference is itself
+900x2048; the E4 frame is the saved canvas, not a reused surface. The
 kernel canvas fields (+6280/+6284, flag +6294) and the actual surface
-extent are unmeasured. The deadline policy is now 480 s for geometry
+extent remain unmeasured. The deadline policy is now 480 s for geometry
 diagnostics; 900 s is reserved for frame/time-series measurements.
+
+**Display audit E5 (saved canvas and MobileGestalt cache, read-only).** With
+the tablet in TWRP and Data unmounted, the 6 GiB Data store was reconstructed
+read-only on the host attached to the device. The epoch-1 header matched
+`e2a11fdd`; the 48 MB record area held 405,717 committed pages, all with two
+valid record copies and 0 bad CRCs, and the selected 4 KiB slots were overlaid
+on the known 6G seed. The reconstructed APFS image was read with the apfs-fuse
+library. The saved
+`mobile/Library/Preferences/com.apple.iokit.IOMobileGraphicsFamily.plist` is
+an 83-byte binary plist stored in a data stream: `canvas_width = 900`,
+`canvas_height = 2048`. The file was created and last written at the same
+APFS time (the device clock read 2026-11-25 16:17:29Z, about nine minutes
+before the MobileGestalt cache). The IOMobileFramebuffer user-client setter
+writes those two keys with `CFPreferencesSetAppValue` against
+`com.apple.iokit.IOMobileGraphicsFamily` and then sends selector 53, so the
+caller passed exactly 900x2048. The MobileGestalt cache holds only the
+artwork traits (`ArtworkDeviceSubType = 2732`, `ArtworkDeviceScaleFactor = 2`,
+iPad Pro 12.9-inch 2nd generation); it does not cache the zoom sizes. The
+`libMobileGestalt` `copyAvailableDisplayZoomSizes` path also calls
+`IOMobileFramebufferGetCanvasSizes`; the stock 2048 height is therefore
+still attributed to the kernel/device-tree canvas-size source that E did not
+patch, not to the saved preference alone. No Data or preference write was
+made. The next trace is that canvas-size source; the preference must not be
+edited or deleted.
 
 `.github/workflows/package.yml` runs the same script on a `macos-26` runner,
 as described in UniXNU [packaging](https://unixnu.com/porting/packaging), and
