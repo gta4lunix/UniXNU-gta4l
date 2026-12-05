@@ -660,6 +660,21 @@ faster, in the expected range. The live GOP scanout is still not synchronized
 to the panel, so the same tearing as before remains; removing it needs
 panel/vblank-synchronized presentation, not just a GPU driver.
 
+**Display audit C (written, boot pending).** GopFramebuffer `37d6b8d`
+accepts a full-frame canvas different from the display and scales it
+nearest-neighbour (1536x2048 -> 1200x2000; repeated source rows reuse the
+previous output row); 1:1 frames keep the B fast path, and the GPU offer and
+differential copy stay 1:1. The refresh gate now publishes 15..240 Hz and
+fixed 60 Hz with `sheng-vsync-fixed=1`. The release build produced kernel
+`e6a4933f` (archive `56db182a`), payload `a363ae5a` and BOOT `d4ba8259`
+(85,696,512 bytes); the exact-kernel audit
+`out/gta4l/storage-abi-display-c` has 190 slots and 181 bindings and the
+34/34 preflight passed. It was written BOOT-only at 97% battery: p69
+`3a41a832` became `fb4f8c37`, the image region reads `d4ba8259`, and the
+tail, EFS, sec_efs, manifest and both vroots are unchanged; the owner-managed
+RECOVERY was unchanged by the write. It is not booted; the Display Zoom test
+is pending.
+
 `.github/workflows/package.yml` runs the same script on a `macos-26` runner,
 as described in UniXNU [packaging](https://unixnu.com/porting/packaging), and
 pins UniXNU `619c50d`. It has never been dispatched. The runner still lacks
