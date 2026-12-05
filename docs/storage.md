@@ -1256,6 +1256,35 @@ meets the one-command release requirement.
 Discard, partition switching and write-back remain out of scope. The one-time
 TWRP recovery install was separately approved.
 
+## TWRP APFS access
+
+The APFS OS and SystemOS mounts are **exclusive to our gta4lunix TWRP
+image**; stock or upstream TWRP does not expose the UniXNU containers. Android
+`/data` support remains in the same image; do not overwrite UniXNU userdata
+without a backup.
+
+When userdata starts with `SHNGROOT`, the image offers two read-only mounts:
+
+| Volume | Offset | Volume id |
+| --- | --- | --- |
+| APFS OS | `0x104400` | 0 |
+| APFS SystemOS | `0x16a600000` | 0 |
+
+Mount them from the GUI (Mount → APFS OS / APFS SystemOS) or directly:
+
+```sh
+apfs-fuse -o ro -s 0x16a600000 -v 0 \
+  /dev/block/bootdevice/by-name/userdata /mnt/systemos
+umount /mnt/systemos
+```
+
+Both are read-only: do not write, wipe or format. The SHNGDATA store is not
+exposed, so Data logs, preferences and the saved canvas still need the seed
+plus page-overlay reconstruction. `ro.twrp.version` should read
+`3.7.1_12-gta4lunix`; if it still reads `3.7.1_12-gta4l`, only the ID-only
+rebuild has not been flashed and the APFS support is already in the running
+image. The mounts are for stock-file verification, not runtime logs.
+
 ## Tests
 
 - `scripts/test-gta4l-emmc-block.py`: block policy, adapter and request

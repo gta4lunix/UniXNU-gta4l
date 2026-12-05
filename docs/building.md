@@ -817,6 +817,33 @@ booted: the owner starts it. Expected: the setter corrects the canvas to
 stretched, opening Settings -> Display Brightness & Size -> Display Zoom and
 selecting Zoomed triggers the setter.
 
+**Display audit E6a (stock-cache check through the gta4lunix TWRP APFS
+mounts, read-only).** The APFS OS/SystemOS mounts are **exclusive to our
+gta4lunix TWRP image**; stock or upstream TWRP does not expose the UniXNU
+containers. Android `/data` support remains in the same image. With userdata
+starting with `SHNGROOT`, the OS volume is at `-s 0x104400 -v 0` and SystemOS
+at `-s 0x16a600000 -v 0`, both read-only; the SHNGDATA store is not exposed.
+`ro.twrp.version` should read `3.7.1_12-gta4lunix`; if it still reads
+`3.7.1_12-gta4l`, only the ID-only rebuild has not been flashed and the APFS
+support is already in the running image. See
+[storage.md](storage.md#twrp-apfs-access) for the mount forms.
+
+SystemOS was mounted read-only at `0x16a600000`. Its
+`dyld_shared_cache_arm64.17` (115,261,440 bytes, SHA-256 `327888d1dffcb0041c836b533f295ceb8c87b70f4698d009636d11b88ef7c7d3`)
+and `.11` (111,951,872 bytes, SHA-256 `52a53135221ec94a15404877d57de51031e08451fc7daf0bc94bc19fe22a7ce6`)
+match the host 21H461 extraction byte for byte. The 16 bytes at `0x2b5fc7c`
+are `28 00 79 1e e8 27 00 29 48 93 1a 90 08 a9 47 f9` in `.17`: the first
+word is the original setter `fcvtzu w8,d1` and the second is the
+`stp w8,w9,[sp]` the E6 cave returns to. The same offset in `.11` reads
+`20 00 20 d4 ...`; it is not the setter, which is in `.17`. Because the whole
+files match, the device also holds the 20 zero bytes at the cave
+(`0x2b5b840`) and the original E-table bytes at `0x587944`, so the payload
+fixups apply to exactly the caches the device runs. The mounts are for
+stock-file verification, not runtime logs: the unified logs, crash reports
+and the IOMobileGraphicsFamily preference live on Data and still need the
+E5-style reconstruction. No write, wipe or format was performed, and this
+read-only check does not show whether the E6 setter fired.
+
 `.github/workflows/package.yml` runs the same script on a `macos-26` runner,
 as described in UniXNU [packaging](https://unixnu.com/porting/packaging), and
 pins UniXNU `46dfb8c`. It has never been dispatched. The runner still lacks
