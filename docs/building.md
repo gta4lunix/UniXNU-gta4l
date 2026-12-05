@@ -732,6 +732,19 @@ with the full-panel scaled canvas. The patched Standard mode is native
 1200x2000 and is the undistorted resting choice until E4 explains the scaled
 path.
 
+**Display audit E4 (Zoom geometry diagnostic).** The probe records the last
+accepted swap's scaled/native counts, `rect0`, `rect1`, the destination
+from request 816/820 and the surface width/height/stride, and the panic line
+carries `z=<scaled>/<native>:<rect0>/<rect1>/<dest>/<surf>/<stride4>`. The
+diagnostic build (archive `835db792`) uses the E payload plus a temporary
+`gta4l-deadline=900`: kernel `d29d4d3d`, payload `31c107db`, BOOT `957d10c7`
+(85,696,512 bytes), command line 50 tokens/897 bytes. The exact-kernel audit
+`out/gta4l/storage-abi-display-e4` (190 slots/181 bindings), the 34/34
+preflight and the boot-image check pass; the text-fixup check passes 13/13
+and the `z=` format is present in the kernel. Not flashed or booted; the
+deadline is diagnostic only and is removed from `board.toml` before the
+record commit.
+
 `.github/workflows/package.yml` runs the same script on a `macos-26` runner,
 as described in UniXNU [packaging](https://unixnu.com/porting/packaging), and
 pins UniXNU `46dfb8c`. It has never been dispatched. The runner still lacks
