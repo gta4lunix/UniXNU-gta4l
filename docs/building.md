@@ -653,8 +653,12 @@ exact-kernel audit `out/gta4l/storage-abi-display-measure` has 190 slots and
 181 bindings, and the 34/34 preflight passed. It was written BOOT-only at 92%
 battery: p69 `c493a0f4` became `3a41a832`, the image region reads `34c42668`,
 and the protected regions are unchanged; the owner-managed RECOVERY was
-unchanged by the write. It is not booted. The panic at 900 s prints
-`cp=frames/last/max/mean` in microseconds.
+unchanged by the write. The owner booted it; at `up=926` the panic printed
+`cp=670/4325/12798/4619`: 670 frames, last 4.325 ms, max 12.798 ms, mean
+4.619 ms. Against the ~143-285 ms per-swap baseline this is about 31-62x
+faster, in the expected range. The live GOP scanout is still not synchronized
+to the panel, so the same tearing as before remains; removing it needs
+panel/vblank-synchronized presentation, not just a GPU driver.
 
 `.github/workflows/package.yml` runs the same script on a `macos-26` runner,
 as described in UniXNU [packaging](https://unixnu.com/porting/packaging), and
