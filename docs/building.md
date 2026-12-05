@@ -686,7 +686,14 @@ destination-only. Any bounded full-frame source (1..16384 per axis) is
 accepted and scaled to 1200x2000; native frames keep the B fast path. Tests
 cover packed 1200x2000, 1536x2048, 800x600, 2160x1620 and 2048x1536
 requests, the rejection cases and a full-size 1536x2048 -> 1200x2000 scaler
-with sampled markers. Archive `6a5dcada`; the image is not built yet.
+with sampled markers. The release build produced kernel `000756c3` (archive
+`6a5dcada`), payload `fd61346e` and BOOT `b0f4151b` (85,696,512 bytes); the
+exact-kernel audit `out/gta4l/storage-abi-display-d` has 190 slots and 181
+bindings and the 34/34 preflight passed. It was written BOOT-only at 100%
+battery: p69 `fb4f8c37` became `2c210205`, the image region reads `b0f4151b`,
+and the tail/EFS/sec_efs/manifest/vroots are unchanged; the owner-managed
+RECOVERY was unchanged by the write. It is not booted. The saved Display Zoom
+preference makes the first boot the scaled-path test.
 
 `.github/workflows/package.yml` runs the same script on a `macos-26` runner,
 as described in UniXNU [packaging](https://unixnu.com/porting/packaging), and
