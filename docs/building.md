@@ -815,8 +815,10 @@ removed. RECOVERY is owner-managed and was unchanged by the write. The owner
 booted it and reports the zoomed UI is **uniform**: the horizontal stretch is
 gone. It looks **pixelated**, which is the expected 4/3 upscale of the
 900x1500 canvas to 1200x2000 through the nearest-neighbour CPU scaler, not a
-geometry fault. The geometry goal is met. The saved preference read-back and
-a touch check are still pending. If a later boot ever shows the old stretch,
+geometry fault. The geometry goal is met. The saved preference read-back is
+still pending. A quick touch test found taps landing correctly, so the
+uniform 4/3 path has no touch regression. If a later boot ever shows the old
+stretch,
 opening Settings -> Display Brightness & Size -> Display Zoom and selecting
 Zoomed triggers the patched setter.
 
