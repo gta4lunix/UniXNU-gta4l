@@ -456,9 +456,9 @@ BOOT is written, with a full readback, and only the owner boots the tablet.
 ### 6a. Finalized persistent-store image (p8)
 
 The persistent Data image qualified for hardware is built from these public
-revisions: UniXNU `e4d50ca` (branch `persistence/userdata-store`; the release
-pin is `f250dae`, which carries the clean-build fixes in the Linux host
-scripts), RamBlock
+revisions: UniXNU `9169a55` (branch `persistence/userdata-store`; it carries the
+clean-build fixes and the display-audit A1 GopFramebuffer pin `144e7c3`),
+RamBlock
 `33ed000` (branch `persist/v2-double-buffer`) and the VerifiedRoot kit
 `def0266`. It uses the fair gate, DDR52 with ADMA, write-through persistence,
 verify off and no timing ring. Since the release-fit change `board.toml`
@@ -582,9 +582,28 @@ A boot image for publication must be built under a neutral path such as
 `/tmp/release-neutral` or `/src`, because firmware PE debug data embeds the
 build path.
 
+**Display audit A1 (host-qualified, not booted).** GopFramebuffer `144e7c3`
+(branch `display/audit-fixes`, pinned by UniXNU `9169a55`) carries the audit
+hygiene fixes: the `PE_current_console` success test for the panic marker, a
+fail-closed accepted-swap table (a ninth pending swap is refused with
+validation reason 6), shadow-buffer release, one scanout prepare per CPU
+frame, and once-parsed per-frame boot arguments; the probe releases its
+phase-4 `ranges`/`memory` references. Host gates passed:
+`Test/request-state.c` under clang, gcc and ASan/UBSan, the legacy-display
+ABI builder, and the board display tests. The release build produced kernel
+`6b840340` (A1 archive `b0cf2002`), payload `422006af` and BOOT `9a9cc7db`
+(85,696,512 bytes) with the p8 command line (49 tokens, 878 bytes); the QEMU
+storage audit `out/gta4l/storage-abi-display-a1b` found 190 slots/181
+bindings, and `check-gta4l-preflight.py --release` passed 34/34. The image
+used a placeholder chip seed; the flash image must be rebuilt with the
+private device seed and re-preflighted. `unixnu` checks out the UniXNU
+gitlink, so the catalog revision and gitlink must move together: the first
+attempt, which changed only the GopFramebuffer worktree, built the old
+driver.
+
 `.github/workflows/package.yml` runs the same script on a `macos-26` runner,
 as described in UniXNU [packaging](https://unixnu.com/porting/packaging), and
-pins UniXNU `24593a9`. It has never been dispatched. The runner still lacks
+pins UniXNU `9169a55`. It has never been dispatched. The runner still lacks
 the private inputs (Data seed, trust cache, storage-ABI audit, staged board
 inputs), so expect it to stop at `build`; it has no upload step and publishes
 no artifacts. A Linux release run is now qualified on this host; the runner
