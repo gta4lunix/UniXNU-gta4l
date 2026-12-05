@@ -576,6 +576,15 @@ extern "C" unsigned native_legacy_diagnostics(char *out,unsigned cap) {
         at=diagAppendf(out,cap,at," x%x/%llu/%u",(unsigned)native_legacy_transfer_status,
             (unsigned long long)native_legacy_transfer_bytes,native_legacy_retirement_calls);
     at=diagAppendf(out,cap,at," c=%u/%u n=%u",diagCount(openAttempts),diagCount(openFailures),clients);
+    // CPU copy timing in microseconds: frames, last, maximum, mean. The raw
+    // counter is cntpct_el0; cntfrq_el0 converts it at panic time.
+    if(native_legacy_copy_n) {
+        uint64_t freq=0;__asm__ volatile("mrs %0, cntfrq_el0":"=r"(freq));
+        const uint64_t n=native_legacy_copy_n,last=native_legacy_copy_last,max=native_legacy_copy_max,sum=native_legacy_copy_sum;
+        const uint64_t lastUs=freq?last*1000000/freq:0,maxUs=freq?max*1000000/freq:0,meanUs=(freq&&n)?(sum/n)*1000000/freq:0;
+        at=diagAppendf(out,cap,at," cp=%llu/%llu/%llu/%llu",(unsigned long long)n,
+            (unsigned long long)lastUs,(unsigned long long)maxUs,(unsigned long long)meanUs);
+    }
     if(clients) {
         unsigned order[kSeenClients];
         for(unsigned i=0;i<clients;++i)order[i]=i;
