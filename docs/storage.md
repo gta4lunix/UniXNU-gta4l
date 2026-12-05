@@ -1285,6 +1285,29 @@ plus page-overlay reconstruction. `ro.twrp.version` should read
 rebuild has not been flashed and the APFS support is already in the running
 image. The mounts are for stock-file verification, not runtime logs.
 
+### SHNGROOT layout (device-verified)
+
+A read-only manifest read in the same TWRP session (2026-12-06) found magic
+`SHNGROOT`, version 2, root-image size `0x2339e5000` (9,455,947,776 bytes).
+Entries start at `0x18` and are `0x80` bytes each:
+
+| Record | Offset |
+| --- | --- |
+| OS window | `0x100000` |
+| SystemOS window | `0x16a600000` |
+| OS.vroot / SystemOS.vroot | follow the two windows |
+
+| Volume | UUID | Role | Label | FileVault | Sealed |
+| --- | --- | --- | --- | --- | --- |
+| OS | `04769D26-2CA0-4825-B443-E2E5F88300F2` | System | `DawnUpdate21H461.J120J121J207J208OS` | No | No |
+| SystemOS | `8846FE78-2910-4297-AF97-D59BB6F8FC16` | No specific role | `DawnUpdate21H461.J120J121J207J208SystemCryptex` | No | Yes |
+
+The UUIDs match `board.toml` `root_match_volume_uuid`, the window-policy
+constants and the read-only probe's expected identities. No offset, UUID,
+label, role, sealing or encryption state has changed. OS and SystemOS both
+mounted read-only, listed `private-dir/` and `root/`, and unmounted cleanly.
+No write, wipe or format was performed.
+
 ## Tests
 
 - `scripts/test-gta4l-emmc-block.py`: block policy, adapter and request

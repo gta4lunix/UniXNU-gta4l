@@ -821,14 +821,15 @@ selecting Zoomed triggers the setter.
 mounts, read-only).** The APFS OS/SystemOS mounts are **exclusive to our
 gta4lunix TWRP image**; stock or upstream TWRP does not expose the UniXNU
 containers. Android `/data` support remains in the same image. With userdata
-starting with `SHNGROOT`, the OS volume is at `-s 0x104400 -v 0` and SystemOS
-at `-s 0x16a600000 -v 0`, both read-only; the SHNGDATA store is not exposed.
-`ro.twrp.version` should read `3.7.1_12-gta4lunix`; if it still reads
-`3.7.1_12-gta4l`, only the ID-only rebuild has not been flashed and the APFS
-support is already in the running image. See
+starting with `SHNGROOT`, the OS volume mounts at `-s 0x104400 -v 0` and
+SystemOS at `-s 0x16a600000 -v 0`, both read-only; the SHNGDATA store is not
+exposed. Both mounted cleanly read-only, listed `private-dir/` and `root/`,
+and unmounted cleanly. `ro.twrp.version` should read `3.7.1_12-gta4lunix`; if
+it still reads `3.7.1_12-gta4l`, only the ID-only rebuild has not been flashed
+and the APFS support is already in the running image. See
 [storage.md](storage.md#twrp-apfs-access) for the mount forms.
 
-SystemOS was mounted read-only at `0x16a600000`. Its
+SystemOS's
 `dyld_shared_cache_arm64.17` (115,261,440 bytes, SHA-256 `327888d1dffcb0041c836b533f295ceb8c87b70f4698d009636d11b88ef7c7d3`)
 and `.11` (111,951,872 bytes, SHA-256 `52a53135221ec94a15404877d57de51031e08451fc7daf0bc94bc19fe22a7ce6`)
 match the host 21H461 extraction byte for byte. The 16 bytes at `0x2b5fc7c`
@@ -843,6 +844,19 @@ stock-file verification, not runtime logs: the unified logs, crash reports
 and the IOMobileGraphicsFamily preference live on Data and still need the
 E5-style reconstruction. No write, wipe or format was performed, and this
 read-only check does not show whether the E6 setter fired.
+
+The same read-only session read the manifest directly from userdata: magic
+`SHNGROOT`, version 2, root-image size `0x2339e5000` (9,455,947,776 bytes).
+Entries start at `0x18` and are `0x80` bytes; the OS window is at `0x100000`,
+SystemOS at `0x16a600000`, and the two vroot records follow. OS is UUID
+`04769D26-2CA0-4825-B443-E2E5F88300F2`, role System, label
+`DawnUpdate21H461.J120J121J207J208OS`, no FileVault and unsealed. SystemOS is
+UUID `8846FE78-2910-4297-AF97-D59BB6F8FC16`, no specific role, label
+`DawnUpdate21H461.J120J121J207J208SystemCryptex`, no FileVault and sealed.
+These match `board.toml`, the window-policy constants and the probe's
+expected identities; no offset, UUID, label, role, sealing or encryption
+state changed. The layout table is in
+[storage.md](storage.md#shngroot-layout-device-verified).
 
 `.github/workflows/package.yml` runs the same script on a `macos-26` runner,
 as described in UniXNU [packaging](https://unixnu.com/porting/packaging), and
