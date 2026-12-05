@@ -456,8 +456,8 @@ BOOT is written, with a full readback, and only the owner boots the tablet.
 ### 6a. Finalized persistent-store image (p8)
 
 The persistent Data image qualified for hardware is built from these public
-revisions: UniXNU `619c50d` (branch `persistence/userdata-store`; it carries the
-clean-build fixes and the display-audit C GopFramebuffer pin `37d6b8d`),
+revisions: UniXNU `46dfb8c` (branch `persistence/userdata-store`; it carries the
+clean-build fixes and the display-audit D GopFramebuffer pin `5d28aff`),
 RamBlock
 `33ed000` (branch `persist/v2-double-buffer`) and the VerifiedRoot kit
 `def0266`. It uses the fair gate, DDR52 with ADMA, write-through persistence,
@@ -672,12 +672,25 @@ fixed 60 Hz with `sheng-vsync-fixed=1`. The release build produced kernel
 34/34 preflight passed. It was written BOOT-only at 97% battery: p69
 `3a41a832` became `fb4f8c37`, the image region reads `d4ba8259`, and the
 tail, EFS, sec_efs, manifest and both vroots are unchanged; the owner-managed
-RECOVERY was unchanged by the write. It is not booted; the Display Zoom test
-is pending.
+RECOVERY was unchanged by the write. The owner enabled Display Zoom and
+rebooted; C did not reach SpringBoard (no SpringBoard after more than five
+minutes). The audit traced it to request fields 816/820: the original family
+writes its display dimensions there (+5808/+5812), so they are destination
+fields, and C compared the 1536x2048 source rectangle against 1200x2000 and
+rejected the frame. D corrects the geometry decoder.
+
+**Display audit D (geometry correction).** GopFramebuffer `5d28aff` decodes
+the source full-frame rectangle from request +17 and the destination from
++81 in one helper used by validation and presentation; 816/820 stay
+destination-only. Any bounded full-frame source (1..16384 per axis) is
+accepted and scaled to 1200x2000; native frames keep the B fast path. Tests
+cover packed 1200x2000, 1536x2048, 800x600, 2160x1620 and 2048x1536
+requests, the rejection cases and a full-size 1536x2048 -> 1200x2000 scaler
+with sampled markers. Archive `6a5dcada`; the image is not built yet.
 
 `.github/workflows/package.yml` runs the same script on a `macos-26` runner,
 as described in UniXNU [packaging](https://unixnu.com/porting/packaging), and
-pins UniXNU `619c50d`. It has never been dispatched. The runner still lacks
+pins UniXNU `46dfb8c`. It has never been dispatched. The runner still lacks
 the private inputs (Data seed, trust cache, storage-ABI audit, staged board
 inputs), so expect it to stop at `build`; it has no upload step and publishes
 no artifacts. A Linux release run is now qualified on this host; the runner
