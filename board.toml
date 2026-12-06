@@ -34,6 +34,7 @@ archives = [
   "build-platform-power.py",
   "build-gta4l-sdhci-snapshot.py",
   "build-gta4l-handoff-audit.py",
+  "build-gta4l-backlight.py",
   "build-gta4l-emmc-probe.py",
   "build-gta4l-emmc-block.py",
   # T1: opt-in Himax HX83102E touch archive (protocol, board glue, GENI SPI

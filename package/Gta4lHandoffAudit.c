@@ -359,6 +359,15 @@ gta4l_handoff_audit_run(void)
 		return;
 	}
 	{
+		int backlight = 0;
+		if (PE_parse_boot_argn(GTA4L_BACKLIGHT_ARG, &backlight,
+		    sizeof(backlight)) && backlight == 1) {
+			gta4l_handoff_audit_ran = 1;
+			gta4l_backlight_start();
+			return;
+		}
+	}
+	{
 		int bright = 0;
 		if (PE_parse_boot_argn(GTA4L_DSI_BRIGHTNESS_ARG, &bright,
 		    sizeof(bright)) && bright == 1) {
