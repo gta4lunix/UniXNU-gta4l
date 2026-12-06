@@ -302,6 +302,11 @@ boot_partition_bytes = 100663296
 # home-button identity and the Lock Screen waits for a Home press that cannot
 # happen ("Press Home to Open"). `hold` is power, `voldown`/`volup` are the
 # volume rocker; no `menu` entry is declared.
+# The SM6115 has no system-suspend path; keep the CPUs out of a sleep the
+# kernel cannot resume from.
+[adt.defaults.u32]
+sleep-disabled = 1
+
 [adt.buttons]
 
 [adt.buttons.string]
