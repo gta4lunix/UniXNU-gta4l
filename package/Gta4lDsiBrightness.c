@@ -19,6 +19,7 @@ void gta4l_dsi_brightness_run(void);
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern void IODelay(unsigned int microseconds);
 extern void FlushPoC_DcacheRegion(vm_offset_t, size_t);
+extern void IOSleep(unsigned int milliseconds);
 
 static inline uint32_t
 gta4l_dsi_read32(uintptr_t base, uint32_t offset)
@@ -127,6 +128,9 @@ gta4l_dsi_brightness_run(void)
 	    saved_intr | GTA4L_DSI_CMD_MASK_DONE);
 
 	done_test = gta4l_dsi_trigger(dsi, packet, GTA4L_DSI_BRIGHT_TEST);
+	if (done_test) {
+		IOSleep(3000);
+	}
 	done_boot = gta4l_dsi_trigger(dsi, packet, GTA4L_DSI_BRIGHT_BOOT);
 
 	intr = gta4l_dsi_read32(dsi, GTA4L_DSI_INTR_CTRL);
