@@ -113,6 +113,7 @@ Enabling `MAX_CPU_CLUSTERS = 2` (`__ARM_AMP__` / `CONFIG_SCHED_EDGE`) without fi
   - `Gta4lHimaxTouch.c` polls touch at `GTA4L_TOUCH_POLL_MS = 8u` (`125 Hz`) when `gta4l-touch-poll=1` is active, and performs a full idle SPI packet read every `~96 ms` (`10.4 Hz`).
   - `Gta4lHandoffAudit.c:204–266` polls buttons at `GTA4L_BUTTONS_POLL_MS = 20u` (`50 Hz`) when `gta4l-buttons-hid=1` is set. The 10u/100 Hz value was the pre-Rung-2 baseline.
   - Combined steady-state idle wakeup rate on CPU/timer subsystem is **`175 Hz`** after Rung 2 (125 + 50; the idle SPI read is inside the 125 Hz loop, not an extra rate); the pre-Rung-2 baseline was 225 Hz.
+  - `[H]` Rung 2 button image `4475a193` (kernel `5157c4e9`, payload `01d8fc16`) booted: `up=508 ready=126`, `c=26391/14239/11560/46253/42257/43915/44368`, and the panel did two lock/wake cycles (`pp=2/3/1/1/4/1`). The slider (`req=5`), touch and chords worked; TSENS read 34.5/34.2/34.8 C. No regression, but no UI-speed change is claimed.
   - Additionally, `Gta4lHandoffAudit.c:261–266` creates the buttons poll kernel thread with `kernel_thread_start(...)` without calling `thread_deallocate(thread)` afterwards, leaking a `thread_t` reference.
 
 - **4c — Dead backlight timer and one one-shot `OSNumber` leak (`[S]` `package/Gta4lBacklight.cpp:101–120, 166`):**
