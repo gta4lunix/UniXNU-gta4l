@@ -109,6 +109,32 @@ The command line in the live FDT names `qcom,mdss_dsi_hx83102e_djn_jdi_video`
   canvas aspect. MDSS, DSI, panel power and the backlight are untouched, so
   the handoff state above still applies `[C]`.
 
+### First hardware dump (2026-12-06)
+
+The clean `gta4l-dsi-dump=1` image `10e7aadc` (kernel `320b9236`) captured
+DSI0, DSI1, the DSI PHY, MDSS and the display-clock controller at XNU entry.
+All five mappings succeeded.
+
+```text
+DSI0 0x00: 20040001 000001f7 0000000b 00001010
+DSI0 0x10: 00009130 31211101 3e2e1e0e 00001900
+DSI1 0x00: 00000000 00000000 00000000 00000000
+DSI1 0x10: 00000000 00000000 00000000 00000000
+PHY  0x00: 000000ff 00000000 00000000 00000000
+MDSS 0x00: 60330000 00000000 00000000 00000000
+CC   0x00: 00000007 00000028 00000000 00000001
+```
+
+DSI0 drives the panel; DSI1 is unused. The first DSI0 word is the DSI6G
+hardware version `0x20040001`, so the 6G layout applies and every other
+register is shifted by 4 bytes `[C]`. At that shift, `0x004` is `CTRL =
+0x000001f7`: enable, video mode, command mode, all four lanes and the clock
+are on. `0x010` is `VID_CFG0 = 0x00009130`: RGB888, non-burst sync event,
+BLLP power stop. The PHY reads `0xff`; MDSS reports `0x60330000` and the
+display clock controller is live `[C]`. Command mode being enabled is what
+makes the reversible DCS `0x51` write feasible; the command DMA registers and
+their live state are the next read `[U]`.
+
 ## 4. Panel variants
 
 All 15 gta4l panels use `bl_ctrl_dcs` and DSI scanout; none uses PWM, WLED or an
