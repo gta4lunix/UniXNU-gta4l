@@ -5,11 +5,11 @@ binaries and the mainline behavioural reference `[S]`. A read-only diagnostic
 probe now exists on `display/audit-fixes` (`gta4l-handoff-audit=1`, §6); it is
 built and written BOOT-only as `071812d7` (kernel `0965ab7d`, payload
 `bdbc2367`) and booted once on 2026-12-06. The read-only SPMI status path and
-the three key bits are now `[H]`. The HID report-2 path is `[H]`; the
-combined image `2527f174` has buttons and the owner reports they work.
-Volume Up/Down still have no HUD without an audio/volume service, so their
-end-to-end effect is not separately observable. Wake/long-press and touch
-coexistence remain `[U]`.
+the three key bits are now `[H]`. The HID report-2 path is `[H]` for all
+three keys on the combined image `2527f174`: Power locks/wakes, Power+Volume
+Up produces a screenshot, and Power+Volume Down opens the shutdown prompt.
+The volume-only HUD is unavailable because the port has no audio service.
+Long-press power and touch coexistence remain `[U]`.
 
 Markers: `[S]` read in a pinned source, DT or disassembly; `[C]` conclusion
 from `[S]` with its condition stated; `[H]` confirmed on hardware (the SPMI
@@ -171,12 +171,13 @@ is built and written BOOT-only; the boot is pending.
    **Power passed (2026-12-06):** the HID test image `dc6ad41c` (kernel
    `d6d3b6c4`, payload `c0cfe508`, `gta4l-buttons-hid=1`) booted; a Power
    press blanked/locked the system, so the SPMI poll -> `NativeHidInput`
-   report-2 sink path works. Volume Up/Down produce no visible HUD because
-   the port has no audio/volume service; their bits are not independently
-   observed. The black screen instead of a powered-off panel was the then
-   missing panel power/backlight, not the button path. The combined H6 image
-   `2527f174` restored the HID bridge; buttons and panel sleep/wake work in
-   that image. Touch and gesture unlock were not separately reported.
+   report-2 sink path works. The combined H6 image `2527f174` restored the
+   HID bridge; buttons and panel sleep/wake work in that image. Volume Up
+   was then verified through the screenshot chord (Power+Volume Up), which
+   produced a screenshot, so its report-2 bit is delivered and consumed.
+   Volume Down was verified through Power+Volume Down, which opened the
+   shutdown prompt. The volume-only HUD is unavailable without audio. The
+   black screen instead of a powered-off panel was the then missing panel
+   power/backlight, not the button path. Touch and gesture unlock were not
+   separately reported.
 3. Treat wake and long-press power as separate later tests.
-
-No hardware result exists for any step above.

@@ -52,7 +52,7 @@ frame: about 348 s after power-on.
 
 - Touch works: see [touch.md](touch.md).
 - The home gesture bar is shown (`/buttons home-button-type 2`).
-- Physical keys (power, volume) are not verified under iPadOS.
+- Power, Volume Up and Volume Down work under iPadOS through the HID bridge; the volume HUD is unavailable without audio.
 
 ## Power
 
