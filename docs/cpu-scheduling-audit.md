@@ -108,6 +108,7 @@ Enabling `MAX_CPU_CLUSTERS = 2` (`__ARM_AMP__` / `CONFIG_SCHED_EDGE`) without fi
   - `yield` does not sleep, so the issuing thread stays runnable across each transfer window. Each 10 µs step is a real spin; a multi-millisecond write can spin for hundreds of steps.
   - `[C]` The earlier "`~96–333 s` cumulative across `~300,000` calls" figure was an estimate, not a measurement, and is withdrawn until a timing run exists.
   - **Recommended fix:** Add an interrupt-driven SDHCI completion wait (`msleep` / `IOLockSleep` woken from the SDHCI IRQ handler) or back off with `IOSleep` for multi-millisecond transfers, instead of a pure counter spin.
+  - `[C]` This is not a local change: the CMD3/CMD7 timeline and the 2,134-line core host suite pin the 10 us poll step and iteration counts. A back-off must update those timing tests and re-qualify storage on hardware; it belongs in a separate storage branch, not the current CPU branch.
 
 - **4b — `225 Hz` continuous idle polling & `thread_t` reference leak (`[S]` `package/Gta4lHimaxTouch.c:98, 986–1005`, `package/Gta4lHandoffAudit.c:204–266`, `package/Gta4lHandoffAudit.h:100`):**
   - `Gta4lHimaxTouch.c` polls touch at `GTA4L_TOUCH_POLL_MS = 8u` (`125 Hz`) when `gta4l-touch-poll=1` is active, and performs a full idle SPI packet read every `~96 ms` (`10.4 Hz`).
