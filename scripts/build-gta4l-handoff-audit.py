@@ -22,6 +22,12 @@ PROBES = [
         'object': OUT / 'Gta4lHandoffAudit.o',
         'symbols': ['gta4l_handoff_audit_run'],
     },
+    {
+        'source': ROOT / 'kits/gta4l/Gta4lDsiBrightness.c',
+        'header': ROOT / 'kits/gta4l/Gta4lHandoffAudit.h',
+        'object': OUT / 'Gta4lDsiBrightness.o',
+        'symbols': ['gta4l_dsi_brightness_run'],
+    },
 ]
 record_path = (ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
                / 'bsd/DEVELOPMENT/bsd_init.o.json')

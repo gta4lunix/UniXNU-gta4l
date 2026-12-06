@@ -22,6 +22,7 @@
 
 #define GTA4L_HANDOFF_AUDIT_ARG "gta4l-handoff-audit"
 #define GTA4L_DSI_DUMP_ARG "gta4l-dsi-dump"
+#define GTA4L_DSI_BRIGHTNESS_ARG "gta4l-dsi-brightness"
 #define GTA4L_BUTTONS_HID_ARG "gta4l-buttons-hid"
 
 /* SPMI PMIC arbiter and observer windows (SM6115). */
@@ -72,6 +73,26 @@
 /* How long the diagnostic button poll runs: 50 ms x 400 = 20 s. */
 #define GTA4L_HANDOFF_POLL_SAMPLES 400u
 #define GTA4L_HANDOFF_POLL_US 50000u
+
+/* DSI6G command path (raw offsets, +4 6G shift already applied). */
+#define GTA4L_DSI_CTRL 0x004u
+#define GTA4L_DSI_STATUS0 0x008u
+#define GTA4L_DSI_CMD_DMA_CTRL 0x03cu
+#define GTA4L_DSI_CMD_CFG0 0x040u
+#define GTA4L_DSI_CMD_CFG1 0x044u
+#define GTA4L_DSI_DMA_BASE 0x048u
+#define GTA4L_DSI_DMA_LEN 0x04cu
+#define GTA4L_DSI_TRIG_CTRL 0x084u
+#define GTA4L_DSI_TRIG_DMA 0x090u
+#define GTA4L_DSI_ERR_INT_MASK0 0x10cu
+#define GTA4L_DSI_INTR_CTRL 0x110u
+#define GTA4L_DSI_CLK_CTRL 0x11cu
+#define GTA4L_DSI_PACKET_PHYS 0x5cf00000u
+#define GTA4L_DSI_PACKET_SIZE 0x1000u
+#define GTA4L_DSI_CMD_DONE 0x00000001u
+#define GTA4L_DSI_CMD_MASK_DONE 0x00000002u
+#define GTA4L_DSI_BRIGHT_BOOT 0x07ffu
+#define GTA4L_DSI_BRIGHT_TEST 0x03ffu
 
 /* Debounced HID poll: 10 ms sample, two equal samples to accept a change. */
 #define GTA4L_BUTTONS_POLL_MS 10u

@@ -359,6 +359,15 @@ gta4l_handoff_audit_run(void)
 		return;
 	}
 	{
+		int bright = 0;
+		if (PE_parse_boot_argn(GTA4L_DSI_BRIGHTNESS_ARG, &bright,
+		    sizeof(bright)) && bright == 1) {
+			extern void gta4l_dsi_brightness_run(void);
+			gta4l_handoff_audit_ran = 1;
+			gta4l_dsi_brightness_run();
+		}
+	}
+	{
 		int dump = 0;
 		if (PE_parse_boot_argn(GTA4L_DSI_DUMP_ARG, &dump,
 		    sizeof(dump)) && dump == 1) {
