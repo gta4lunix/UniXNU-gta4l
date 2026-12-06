@@ -5,10 +5,12 @@ XML files and the stock `DisplayDxe` binary `[S]`. A read-only diagnostic
 probe now exists on `display/audit-fixes` (`gta4l-handoff-audit=1`, §6); it is
 built and written BOOT-only as `071812d7` (kernel `0965ab7d`, payload
 `bdbc2367`) and booted once on 2026-12-06. The read-only DSI/PHY/MDSS/clock
-snapshot is now `[H]`; the backlight has still never been driven or measured.
-`[U]`. The HID test's Power press blanked the screen instead of powering the
-panel down, which is the same missing panel-power/backlight path, not an input
-fault.
+snapshot and the reversible DCS `0x51` write are now `[H]`. The 3-second
+`0x03ff` hold visibly dimmed the panel and the `0x07ff` restore returned it;
+the command DMA reported `done=1/1` and no reset or rail write was made. The
+OS-facing `AppleARMBacklight` service is the remaining step `[U]`. The HID
+test's Power press blanked the screen instead of powering the panel down,
+which is the same missing panel-power/backlight path, not an input fault.
 
 Markers: `[S]` read in a pinned source, DT, XML or disassembly; `[C]`
 conclusion from `[S]` with its condition stated; `[H]` hardware confirmed
@@ -174,7 +176,7 @@ is separate from the hardware path and must be tested after it. Software pixel
 dimming in the framebuffer is not backlight control and must not be used to
 claim success.
 
-## 6. First acceptance test (step 1 run 2026-12-06)
+## 6. First acceptance test (steps 1-2 run 2026-12-06)
 
 **Step 1 passed.** The probe captured the first eight words of DSI 0, DSI PHY,
 MDSS and the display-clock controller at XNU entry, before the 20 s PMIC poll.
@@ -192,6 +194,11 @@ probe is built and written BOOT-only; the boot is pending.
    well above `0x2d` (for example `0x07ff` to `0x03ff` and back), confirm a
    visible change of backlight output with scanout intact, and restore the
    starting level. Confirm it is the backlight and not pixel values.
+   **Step 2 passed (2026-12-06):** the DSI6G command-DMA test wrote
+   `39 51 03 FF`, held it for 3 s, then wrote `39 51 07 FF`. The panel
+   visibly dimmed and returned; both commands reported `done=1/1`. The test
+   image is BOOT `0b694e96`, kernel `c198c473`, payload `252565b1`. No panel
+   reset or rail write was made.
 3. Only then connect the iPadOS slider, as a separate test.
 
 No hardware result exists for any step above.
