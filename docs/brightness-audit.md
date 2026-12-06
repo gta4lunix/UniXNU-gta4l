@@ -4,12 +4,13 @@ Status: host-only, read-only audit of the stock device tree, the stock panel
 XML files and the stock `DisplayDxe` binary `[S]`. A read-only diagnostic
 probe now exists on `display/audit-fixes` (`gta4l-handoff-audit=1`, §6); it is
 built and written BOOT-only as `071812d7` (kernel `0965ab7d`, payload
-`bdbc2367`) and has not been booted. **No hardware result exists**: the
-backlight has never been driven or measured on the tablet `[U]`.
+`bdbc2367`) and booted once on 2026-12-06. The read-only DSI/PHY/MDSS/clock
+snapshot is now `[H]`; the backlight has still never been driven or measured.
+`[U]`.
 
 Markers: `[S]` read in a pinned source, DT, XML or disassembly; `[C]`
 conclusion from `[S]` with its condition stated; `[H]` hardware confirmed
-(none yet); `[U]` unresolved.
+(the entry-state register snapshot); `[U]` unresolved.
 
 ## 1. Inputs
 
@@ -145,7 +146,13 @@ is separate from the hardware path and must be tested after it. Software pixel
 dimming in the framebuffer is not backlight control and must not be used to
 claim success.
 
-## 6. First acceptance test (not run)
+## 6. First acceptance test (step 1 run 2026-12-06)
+
+**Step 1 passed.** The probe captured the first eight words of DSI 0, DSI PHY,
+MDSS and the display-clock controller at XNU entry, before the 20 s PMIC poll.
+The values are in the boot panic photo; the console wrapped the long lines, so
+the next step is to decode them against the DSI register header rather than
+read the grouping from the photo. No display register was written.
 
 The first step is implemented by the read-only `gta4l-handoff-audit=1` probe:
 before any PMIC poll it snapshots the first eight words of DSI 0, DSI PHY,

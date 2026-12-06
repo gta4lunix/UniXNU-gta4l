@@ -4,12 +4,13 @@ Status: host-only, read-only audit of the stock device tree, the stock UEFI
 binaries and the mainline behavioural reference `[S]`. A read-only diagnostic
 probe now exists on `display/audit-fixes` (`gta4l-handoff-audit=1`, §6); it is
 built and written BOOT-only as `071812d7` (kernel `0965ab7d`, payload
-`bdbc2367`) and has not been booted. **Nothing here is hardware confirmed**:
-there is no `[H]` result for any key `[U]`.
+`bdbc2367`) and booted once on 2026-12-06. The read-only SPMI status path and
+the three key bits are now `[H]`; the HID report-2 path, wake/long-press and
+touch coexistence remain `[U]`.
 
 Markers: `[S]` read in a pinned source, DT or disassembly; `[C]` conclusion
-from `[S]` with its condition stated; `[H]` confirmed on hardware (none yet);
-`[U]` unresolved.
+from `[S]` with its condition stated; `[H]` confirmed on hardware (the SPMI
+status read and one press/release per key); `[U]` unresolved.
 
 ## 1. Inputs
 
@@ -142,7 +143,14 @@ The only `linux,code` entries are the three above `[S]`.
   DTBO entry 13 is the only entry carrying `djn_jdi`, so no per-panel
   difference is expected, but no other unit was read `[C]`.
 
-## 6. First acceptance test (not run)
+## 6. First acceptance test (step 1 run 2026-12-06)
+
+**Step 1 passed.** The owner pressed Power, Volume Down and Volume Up in that
+order. The probe reported SPMI v5 (`0x50010000`), 256 APIDs and `err=0`;
+Power, Volume Down and Volume Up each produced exactly one press and one
+release (`pwr=1/1`, `vdn=1/1`, `vup=1/1`). The final status bytes were
+PON `0x00` and GPIO5 `0x01`, i.e. all released. Bounce was not separately
+recorded; the counts are raw edges.
 
 The first step is implemented by the read-only `gta4l-handoff-audit=1` probe:
 it builds the arbiter APID map, polls `0x0810` and `0xc410` for 20 s, counts
