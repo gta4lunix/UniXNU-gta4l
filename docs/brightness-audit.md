@@ -6,7 +6,9 @@ probe now exists on `display/audit-fixes` (`gta4l-handoff-audit=1`, §6); it is
 built and written BOOT-only as `071812d7` (kernel `0965ab7d`, payload
 `bdbc2367`) and booted once on 2026-12-06. The read-only DSI/PHY/MDSS/clock
 snapshot is now `[H]`; the backlight has still never been driven or measured.
-`[U]`.
+`[U]`. The HID test's Power press blanked the screen instead of powering the
+panel down, which is the same missing panel-power/backlight path, not an input
+fault.
 
 Markers: `[S]` read in a pinned source, DT, XML or disassembly; `[C]`
 conclusion from `[S]` with its condition stated; `[H]` hardware confirmed
