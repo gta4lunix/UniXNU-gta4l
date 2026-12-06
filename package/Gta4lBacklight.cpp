@@ -16,9 +16,11 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSDictionary.h>
 #include <pexpert/pexpert.h>
+#include <libkern/libkern.h>
 
 extern "C" int gta4l_dsi_set_brightness(uint32_t dbv);
 extern "C" volatile uint32_t gta4l_dsi_bright_state[8];
+extern "C" volatile uint32_t gta4l_backlight_state[8];
 
 namespace {
 constexpr uint32_t kMinLevel = 0x2d;
@@ -93,6 +95,11 @@ private:
 			return;
 		}
 		self->lastDone = (uint32_t)gta4l_dsi_set_brightness(self->target);
+		gta4l_backlight_state[3] = self->lastDone;
+		gta4l_backlight_state[4] = gta4l_backlight_state[4] + 1;
+		gta4l_backlight_state[5] = gta4l_dsi_bright_state[0];
+		gta4l_backlight_state[6] = gta4l_dsi_bright_state[1];
+		gta4l_backlight_state[7] = gta4l_dsi_bright_state[2];
 		self->publish(self->target);
 		self->setProperty("gta4l-backlight-requests",
 		    OSNumber::withNumber((unsigned long long)self->requests, 32));
@@ -105,6 +112,22 @@ private:
 
 OSDefineMetaClassAndStructors(Gta4lBacklight, IOService)
 const OSMetaClass *Gta4lBacklight::gAppleClass = nullptr;
+extern "C" volatile uint32_t gta4l_backlight_state[8] = {0};
+
+extern "C" int
+gta4l_backlight_report(char *out, size_t size)
+{
+	if (!out || !size) {
+		return 0;
+	}
+	return snprintf(out, size,
+	    "\ngta4l bl: st=%u req=%u lvl=%03x done=%u set=%u "
+	    "dsi=%u/%08x/%08x",
+	    gta4l_backlight_state[0], gta4l_backlight_state[1],
+	    gta4l_backlight_state[2], gta4l_backlight_state[3],
+	    gta4l_backlight_state[4], gta4l_backlight_state[5],
+	    gta4l_backlight_state[6], gta4l_backlight_state[7]);
+}
 
 bool
 Gta4lBacklight::startBacklight()
@@ -116,7 +139,9 @@ Gta4lBacklight::startBacklight()
 		return false;
 	}
 	publish(kBootLevel);
+	gta4l_backlight_state[0] = 1;
 	const bool impersonated = impersonate();
+	gta4l_backlight_state[0] = impersonated ? 2 : 1;
 	setProperty("gta4l-backlight-stage",
 	    OSNumber::withNumber(impersonated ? 2ULL : 1ULL, 32));
 	if (impersonated) {
@@ -124,6 +149,7 @@ Gta4lBacklight::startBacklight()
 		setProperty("backlight-control", kOSBooleanTrue);
 	}
 	registerService();
+	gta4l_backlight_state[0] = 3;
 	return true;
 }
 
@@ -148,6 +174,8 @@ Gta4lBacklight::setProperties(OSObject *properties)
 	}
 	target = value;
 	requests++;
+	gta4l_backlight_state[1] = requests;
+	gta4l_backlight_state[2] = target;
 	if (timer) {
 		timer->setTimeoutUS(1);
 	}

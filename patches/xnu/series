@@ -199,6 +199,9 @@ gta4l-s5z37-readahead.patch
 # but off until gta4l-touch-hid=1.
 gta4l-himax-touch.patch
 
+# Board backlight service report in the deadline panic summary.
+gta4l-backlight-report.patch
+
 # Board-only read-only PMIC key status and DSI handoff snapshot.
 gta4l-handoff-audit.patch
 # Canary: opt-in gta4l-data-canary=1 writes and fsyncs one fixed 4 KiB file
