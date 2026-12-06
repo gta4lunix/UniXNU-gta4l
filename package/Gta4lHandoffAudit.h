@@ -25,6 +25,7 @@
 #define GTA4L_DSI_BRIGHTNESS_ARG "gta4l-dsi-brightness"
 #define GTA4L_BACKLIGHT_ARG "gta4l-backlight"
 #define GTA4L_BUTTONS_HID_ARG "gta4l-buttons-hid"
+#define GTA4L_PANEL_POWER_ARG "gta4l-panel-power"
 
 /* SPMI PMIC arbiter and observer windows (SM6115). */
 #define GTA4L_SPMI_CORE_BASE 0x01c40000u
@@ -126,6 +127,20 @@ int gta4l_buttons_start(gta4l_buttons_callback callback);
 int gta4l_dsi_set_brightness(uint32_t dbv);
 int gta4l_dsi_send_short(uint8_t command);
 extern volatile uint32_t gta4l_dsi_bright_state[8];
+
+/*
+ * Panel sleep/wake is shared by the backlight service (brightness 0 and a
+ * nonzero restore) and the IOMobileFramebuffer selector-12 RequestPowerChange
+ * hook. The helpers are idempotent; a repeated request does not resend DCS.
+ * [0] sleep requests, [1] wake requests, [2] last request (0 sleep, 1 wake),
+ * [3] last sleep result, [4] last wake result, [5] completed transitions,
+ * [6] last brightness restore result.
+ */
+int gta4l_dsi_panel_sleep(void);
+int gta4l_dsi_panel_wake(void);
+int gta4l_dsi_panel_is_asleep(void);
+extern volatile uint32_t gta4l_panel_power_state[7];
+
 void gta4l_backlight_start(void);
 
 void gta4l_handoff_audit_run(void);

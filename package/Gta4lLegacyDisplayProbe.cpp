@@ -49,6 +49,11 @@ static IOService *activeLegacyDisplay;
 static IOMemoryMap *diagnosticAnchorMapping;
 extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,unsigned) __attribute__((weak_import));
 extern "C" void gta4l_s5z26_probe_line(char *,size_t) __attribute__((weak_import));
+// Panel power for the framebuffer's selector-12 RequestPowerChange call. The
+// backlight service shares the same idempotent sleep/wake state.
+extern "C" int gta4l_dsi_panel_sleep(void);
+extern "C" int gta4l_dsi_panel_wake(void);
+static bool panelPowerHook;
 static IORegistryEntry *unitScaleChosen;
 static bool unitScaleAdded,unitRotationAdded;
 static void finishUnitScalePolicy(bool keep) {
@@ -481,6 +486,14 @@ static IOReturn wrappedExternal(IOUserClient *client,uint32_t selector,IOExterna
         native_legacy_block_out_size=args->structureOutputSize;
     }
     IOReturn status=stat?reinterpret_cast<ExternalFn>(stat->original_external)(client,selector,args,dispatch,target,ref):kIOReturnNotAttached;
+    // Selector 12 is RequestPowerChange (uint32_t value: 0 off, nonzero on).
+    // The framebuffer has no panel switch of its own, so the DCS sleep/wake is
+    // issued here after the original call. It is idempotent and shares the
+    // backlight service's state.
+    if(panelPowerHook && selector==12 && args && args->scalarInput && args->scalarInputCount>=1) {
+        if((uint32_t)args->scalarInput[0]==0)gta4l_dsi_panel_sleep();
+        else gta4l_dsi_panel_wake();
+    }
     if(stat) {
         if(selector<kSelectors)stat->selector_returned[selector]=stat->selector_returned[selector]+1;
         if(selector==6 && args && args->scalarInput && args->scalarInputCount>=3) {
@@ -815,6 +828,9 @@ __attribute__((noreturn,noinline)) void native_legacy_backend_guard(unsigned slo
 }
 void native_legacy_display_probe(void);
 void native_legacy_display_probe(void) {
+    unsigned panelPower=0;
+    PE_parse_boot_argn("gta4l-panel-power",&panelPower,sizeof(panelPower));
+    panelPowerHook=panelPower==1;
     // The key-store gate is independent of the display stage and has its own
     // one-shot guard.  It is inert unless its complete ephemeral-only boot
     // contract is present.

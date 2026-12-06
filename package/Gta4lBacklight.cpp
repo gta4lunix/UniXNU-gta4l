@@ -19,7 +19,10 @@
 #include <libkern/libkern.h>
 
 extern "C" int gta4l_dsi_set_brightness(uint32_t dbv);
-extern "C" int gta4l_dsi_send_short(uint8_t command);
+extern "C" int gta4l_dsi_panel_sleep(void);
+extern "C" int gta4l_dsi_panel_wake(void);
+extern "C" int gta4l_dsi_panel_is_asleep(void);
+extern "C" volatile uint32_t gta4l_panel_power_state[7];
 extern "C" volatile uint32_t gta4l_backlight_sleep[4];
 extern "C" volatile uint32_t gta4l_dsi_bright_state[8];
 extern "C" volatile uint32_t gta4l_backlight_state[8];
@@ -28,8 +31,6 @@ namespace {
 constexpr uint32_t kMinLevel = 0x2d;
 constexpr uint32_t kMaxLevel = 0xfff;
 constexpr uint32_t kBootLevel = 0x7ff;
-constexpr uint8_t kPanelOff = 0x28, kSleepIn = 0x10;
-constexpr uint8_t kSleepOut = 0x11, kDisplayOn = 0x29;
 }
 
 class Gta4lBacklight : public IOService {
@@ -44,7 +45,6 @@ private:
 	uint32_t target = kBootLevel;
 	uint32_t requests = 0;
 	uint32_t lastDone = 0;
-	bool asleep = false;
 	static const OSMetaClass *gAppleClass;
 
 	static const OSMetaClass *appleMetaClass(const OSMetaClassBase *)
@@ -133,13 +133,17 @@ gta4l_backlight_report(char *out, size_t size)
 	}
 	return snprintf(out, size,
 	    "\ngta4l bl: st=%u req=%u lvl=%03x done=%u set=%u "
-	    "dsi=%u/%08x/%08x slp=%u/%u/%u/%u",
+	    "dsi=%u/%08x/%08x slp=%u/%u/%u/%u "
+	    "pp=%u/%u/%u/%u/%u/%u",
 	    gta4l_backlight_state[0], gta4l_backlight_state[1],
 	    gta4l_backlight_state[2], gta4l_backlight_state[3],
 	    gta4l_backlight_state[4], gta4l_backlight_state[5],
 	    gta4l_backlight_state[6], gta4l_backlight_state[7],
 	    gta4l_backlight_sleep[0], gta4l_backlight_sleep[1],
-	    gta4l_backlight_sleep[2], gta4l_backlight_sleep[3]);
+	    gta4l_backlight_sleep[2], gta4l_backlight_sleep[3],
+	    gta4l_panel_power_state[0], gta4l_panel_power_state[1],
+	    gta4l_panel_power_state[3], gta4l_panel_power_state[4],
+	    gta4l_panel_power_state[5], gta4l_panel_power_state[6]);
 }
 
 bool
@@ -187,28 +191,23 @@ Gta4lBacklight::setProperties(OSObject *properties)
 
 	if (raw == 0) {
 		gta4l_backlight_sleep[0] = gta4l_backlight_sleep[0] + 1;
-		if (!asleep) {
-			int off = gta4l_dsi_send_short(kPanelOff);
-			IOSleep(20);
-			int sleep = gta4l_dsi_send_short(kSleepIn);
-			IOSleep(70);
-			asleep = true;
-			gta4l_backlight_sleep[2] = (uint32_t)(off && sleep);
-		}
+		gta4l_backlight_sleep[2] =
+		    (uint32_t)gta4l_dsi_panel_sleep();
 		gta4l_backlight_state[2] = 0;
 		gta4l_backlight_state[3] = gta4l_backlight_sleep[2];
 		publish(0);
 		return kIOReturnSuccess;
 	}
 
-	if (asleep) {
+	/*
+	 * The panel may have been put to sleep by the framebuffer's selector-12
+	 * RequestPowerChange hook rather than by brightness 0. The shared state
+	 * makes this wake idempotent.
+	 */
+	if (gta4l_dsi_panel_is_asleep()) {
 		gta4l_backlight_sleep[1] = gta4l_backlight_sleep[1] + 1;
-		int out = gta4l_dsi_send_short(kSleepOut);
-		IOSleep(120);
-		int on = gta4l_dsi_send_short(kDisplayOn);
-		IOSleep(20);
-		asleep = false;
-		gta4l_backlight_sleep[3] = (uint32_t)(out && on);
+		gta4l_backlight_sleep[3] =
+		    (uint32_t)gta4l_dsi_panel_wake();
 	}
 
 	uint32_t value = raw;

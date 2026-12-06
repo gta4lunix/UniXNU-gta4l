@@ -23,9 +23,12 @@ extern void IOSleep(unsigned int milliseconds);
 extern void FlushPoC_DcacheRegion(vm_offset_t, size_t);
 
 volatile uint32_t gta4l_dsi_bright_state[8];
+volatile uint32_t gta4l_panel_power_state[7];
 static uintptr_t gta4l_dsi_base;
 static uintptr_t gta4l_dsi_packet;
 static int gta4l_dsi_open_done;
+static int gta4l_panel_asleep;
+static uint32_t gta4l_panel_last_brightness = GTA4L_DSI_BRIGHT_BOOT;
 
 static inline uint32_t
 gta4l_dsi_read32(uintptr_t base, uint32_t offset)
@@ -59,6 +62,13 @@ gta4l_dsi_bright_word1(uint32_t dbv)
 	    (((dbv >> 8) & 0xffu) << 8) | 0x51u;
 }
 
+/*
+ * shortcut: no lock serializes the DCS sender with the sleep/wake sequence.
+ * The backlight service and the selector-12 hook are expected to arrive in
+ * order; if a wake races a brightness request, one command can overwrite the
+ * shared packet buffer. Add an IOLock around gta4l_dsi_send, and hold it
+ * across the whole sleep/wake sequence, if that is ever observed.
+ */
 static int
 gta4l_dsi_send(uint32_t word0, uint32_t word1, uint32_t len)
 {
@@ -154,7 +164,13 @@ gta4l_dsi_send(uint32_t word0, uint32_t word1, uint32_t len)
 int
 gta4l_dsi_set_brightness(uint32_t dbv)
 {
-	return gta4l_dsi_send(0xc0390003u, gta4l_dsi_bright_word1(dbv), 8u);
+	int done = gta4l_dsi_send(0xc0390003u,
+	    gta4l_dsi_bright_word1(dbv), 8u);
+
+	if (done && dbv) {
+		gta4l_panel_last_brightness = dbv;
+	}
+	return done;
 }
 
 int
@@ -163,6 +179,66 @@ gta4l_dsi_send_short(uint8_t command)
 	uint32_t word0 = (uint32_t)command | (0x05u << 16) | (0x80u << 24);
 
 	return gta4l_dsi_send(word0, 0xffffffffu, 4u);
+}
+
+int
+gta4l_dsi_panel_is_asleep(void)
+{
+	return gta4l_panel_asleep;
+}
+
+int
+gta4l_dsi_panel_sleep(void)
+{
+	int off;
+	int sleep;
+
+	gta4l_panel_power_state[0] = gta4l_panel_power_state[0] + 1;
+	gta4l_panel_power_state[2] = 0;
+	if (gta4l_panel_asleep) {
+		gta4l_panel_power_state[3] = 1;
+		return 1;
+	}
+	off = gta4l_dsi_send_short(GTA4L_DSI_PANEL_OFF);
+	IOSleep(GTA4L_DSI_OFF_WAIT_MS);
+	sleep = gta4l_dsi_send_short(GTA4L_DSI_SLEEP_IN);
+	IOSleep(GTA4L_DSI_SLEEP_WAIT_MS);
+	if (off && sleep) {
+		gta4l_panel_asleep = 1;
+		gta4l_panel_power_state[5] = gta4l_panel_power_state[5] + 1;
+	}
+	gta4l_panel_power_state[3] = (uint32_t)(off && sleep);
+	return off && sleep;
+}
+
+int
+gta4l_dsi_panel_wake(void)
+{
+	int out;
+	int on;
+	int restore = 1;
+
+	gta4l_panel_power_state[1] = gta4l_panel_power_state[1] + 1;
+	gta4l_panel_power_state[2] = 1;
+	if (!gta4l_panel_asleep) {
+		gta4l_panel_power_state[4] = 1;
+		return 1;
+	}
+	out = gta4l_dsi_send_short(GTA4L_DSI_SLEEP_OUT);
+	IOSleep(GTA4L_DSI_WAKE_WAIT_MS);
+	on = gta4l_dsi_send_short(GTA4L_DSI_DISPLAY_ON);
+	IOSleep(GTA4L_DSI_ON_WAIT_MS);
+	if (out && on) {
+		gta4l_panel_asleep = 0;
+		gta4l_panel_power_state[5] = gta4l_panel_power_state[5] + 1;
+		if (gta4l_panel_last_brightness) {
+			restore = gta4l_dsi_set_brightness(
+			    gta4l_panel_last_brightness);
+		}
+	}
+	gta4l_panel_power_state[4] = (uint32_t)(out && on);
+	gta4l_panel_power_state[6] = (uint32_t)restore;
+	return out && on && restore;
 }
 
 void
