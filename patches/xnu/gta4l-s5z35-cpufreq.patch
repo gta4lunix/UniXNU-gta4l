@@ -173,13 +173,15 @@
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -568,5 +568,9 @@
- bsd_init(void)
- {
- 	boot_progress_stage("bsd_init enter");
-+	/* S5z35: raise both clusters before the IOKit storage bring-up and
-+	 * VerifiedRoot hashing. */
+@@ -820,7 +820,11 @@
+ 	/*
+ 	 * Initialize the calendar.
+ 	 */
+ 	bsd_init_kprintf("calling IOKitInitializeTime\n");
++	/* S5z35: raise both clusters after the eMMC probe and PMGR, before
++	 * the IOKit storage bring-up and VerifiedRoot hashing. */
 +	extern void gta4l_cpufreq_init(void);
 +	gta4l_cpufreq_init();
- 	struct uthread *ut;
- 	vnode_t init_rootvnode = NULLVP;
+ 	IOKitInitializeTime();
+ 
+ 	/* Initialize the file systems. */
