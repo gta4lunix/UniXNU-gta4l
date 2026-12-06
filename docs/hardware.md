@@ -44,8 +44,9 @@ backend and `package/Gta4lLegacyDisplayProbe.cpp` (adapted from TB128FU).
 QuartzCore's CPU renderer draws SpringBoard. The console base must be masked
 to `0x5c000000` (the bootloader reports `0x5c000001`). There is no MDSS/DSI
 driver. Brightness is DCS `0x51` through the DSI6G command path and the
-`Gta4lBacklight` service; panel sleep/wake uses `0x28`/`0x10` and
-`0x11`/`0x29`. GPU acceleration and system sleep remain absent. First
+`Gta4lBacklight` service; panel sleep/wake is driven by the framebuffer's
+selector-12 `RequestPowerChange` and uses `0x28`/`0x10` and `0x11`/`0x29`.
+GPU acceleration and system sleep remain absent. First
 frame: about 348 s after power-on.
 
 ## Input

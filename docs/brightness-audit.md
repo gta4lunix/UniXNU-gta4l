@@ -11,10 +11,12 @@ restore returned it; the command DMA reported `done=1/1`. The
 `Gta4lBacklight` service publishes `backlight-control` and
 `IODisplayParameters.brightness`, answers the `AppleARMBacklight`
 metaclass, and the Settings/Control Center slider changes the panel.
-Lock/wake also works: brightness 0 sends DCS `0x28` then `0x10` (panel off),
-and a nonzero wake sends `0x11`, `0x29`, then restores `0x51`. The HID
-test's Power press blanked the screen before the service existed; that path
-is now covered by the panel sleep/wake sequence.
+Lock/wake works through the framebuffer's selector-12 `RequestPowerChange`,
+not brightness 0: the H7 image turns the panel off on lock (`0x28` 20 ms,
+`0x10` 70 ms) and restores it on wake (`0x11` 120 ms, `0x29` 20 ms, then
+`0x51`), with `pp=2/3/1/1/4/1` over two lock/wake cycles. The HID test's
+Power press blanked the screen before the service existed; the display
+power path is now covered.
 
 Markers: `[S]` read in a pinned source, DT, XML or disassembly; `[C]`
 conclusion from `[S]` with its condition stated; `[H]` hardware confirmed
@@ -209,9 +211,15 @@ probe is built and written BOOT-only; the boot is pending.
    slider changes the panel through the proven DCS `0x51` path. The image is
    BOOT `8eb1c8f5`, kernel `140c51ff`, payload `5d519d7d`.
    **Step 4 passed (2026-12-06):** the combined image `2527f174` (kernel
-   `fb499755`, payload `fb2cefa9`) turns the panel off on lock (`0x28`,
-   20 ms, `0x10`, 70 ms) and restores it on wake (`0x11`, 120 ms, `0x29`,
-   20 ms, then `0x51`). Buttons and the slider work in the same image. The
-   image still carries a 480 s diagnostic deadline; the next image should
-   fold `gta4l-backlight=1` and `gta4l-buttons-hid=1` into the release args
-   and drop the deadline.
+   `fb499755`, payload `fb2cefa9`) proves the DCS sleep/wake sequence
+   (`0x28` 20 ms, `0x10` 70 ms; `0x11` 120 ms, `0x29` 20 ms, then `0x51`),
+   the slider and the buttons. A later report read `slp=0/0/0/0` after a
+   Power lock, so the OS lock path is not brightness 0.
+   **Step 5 passed (2026-12-06):** the selector-12 image `5aaedc6b` (kernel
+   `98b9cccb`, payload `9c1eba71`, code `4d5697d`) turned the panel off and
+   back on through `RequestPowerChange` over two cycles. The deadline line
+   read `slp=0/0/0/0 pp=2/3/1/1/4/1`: two sleep requests, three wake
+   requests (one initial idempotent on), four completed transitions, both
+   DCS results and the brightness restore succeeded. The image still carries
+   a 480 s diagnostic deadline; the next image should fold all three
+   arguments into the p8 release args and drop the deadline.
