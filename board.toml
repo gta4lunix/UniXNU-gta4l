@@ -261,6 +261,11 @@ kernel_args = [
     "offline-legacy-cpu-present=1",
     "sheng-vsync=60",
     "sheng-vsync-fixed=1",
+    # H5-H7: the daily image carries the OS backlight service, the button HID
+    # bridge and the selector-12 panel-power hook. No diagnostic deadline.
+    "gta4l-backlight=1",
+    "gta4l-buttons-hid=1",
+    "gta4l-panel-power=1",
     # S5z23: skip the DEVELOPMENT corpse map walk on the bring-up image.
     "-no_corpses",
 ]
