@@ -88,6 +88,11 @@ private:
 		OSSafeReleaseNULL(brightness);
 		OSSafeReleaseNULL(parameters);
 	}
+	static IOReturn begin(OSObject *owner, void *, void *, void *, void *)
+	{
+		(void)owner;
+		return kIOReturnSuccess;
+	}
 	static void timerFired(OSObject *owner, IOTimerEventSource *)
 	{
 		Gta4lBacklight *self = OSDynamicCast(Gta4lBacklight, owner);
@@ -136,6 +141,9 @@ Gta4lBacklight::startBacklight()
 	timer = IOTimerEventSource::timerEventSource(this,
 	    &Gta4lBacklight::timerFired);
 	if (!loop || !timer || loop->addEventSource(timer) != kIOReturnSuccess) {
+		return false;
+	}
+	if (loop->runAction(&Gta4lBacklight::begin, this) != kIOReturnSuccess) {
 		return false;
 	}
 	publish(kBootLevel);
