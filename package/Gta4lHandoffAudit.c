@@ -267,6 +267,63 @@ gta4l_buttons_start(gta4l_buttons_callback callback)
 }
 
 static void
+gta4l_dsi_dump_run(void)
+{
+	uintptr_t dsi0 = ml_io_map(GTA4L_DSI0_BASE, GTA4L_DSI0_SIZE);
+	uintptr_t dsi1 = ml_io_map(GTA4L_DSI1_BASE, GTA4L_DSI1_SIZE);
+	uintptr_t phy = ml_io_map(GTA4L_DSI_PHY_BASE, GTA4L_DSI_PHY_SIZE);
+	uintptr_t mdss = ml_io_map(GTA4L_MDSS_BASE, GTA4L_MDSS_SIZE);
+	uintptr_t cc = ml_io_map(GTA4L_DISP_CC_BASE, GTA4L_DISP_CC_SIZE);
+	uint32_t d0[8] = {0};
+	uint32_t d1[8] = {0};
+	uint32_t p[4] = {0};
+	uint32_t m[4] = {0};
+	uint32_t c[4] = {0};
+	uint32_t i;
+
+	if (dsi0 != 0) {
+		for (i = 0; i < 8u; i++) {
+			d0[i] = gta4l_read32((uintptr_t)dsi0, i * 4u);
+		}
+	}
+	if (dsi1 != 0) {
+		for (i = 0; i < 8u; i++) {
+			d1[i] = gta4l_read32((uintptr_t)dsi1, i * 4u);
+		}
+	}
+	if (phy != 0) {
+		for (i = 0; i < 4u; i++) {
+			p[i] = gta4l_read32((uintptr_t)phy, i * 4u);
+		}
+	}
+	if (mdss != 0) {
+		for (i = 0; i < 4u; i++) {
+			m[i] = gta4l_read32((uintptr_t)mdss, i * 4u);
+		}
+	}
+	if (cc != 0) {
+		for (i = 0; i < 4u; i++) {
+			c[i] = gta4l_read32((uintptr_t)cc, i * 4u);
+		}
+	}
+
+	panic("GTA4L-DSI DUMP map=%u%u%u%u%u\n"
+	    "DSI0 0x00: %08x %08x %08x %08x\n"
+	    "DSI0 0x10: %08x %08x %08x %08x\n"
+	    "DSI1 0x00: %08x %08x %08x %08x\n"
+	    "DSI1 0x10: %08x %08x %08x %08x\n"
+	    "PHY  0x00: %08x %08x %08x %08x\n"
+	    "MDSS 0x00: %08x %08x %08x %08x\n"
+	    "CC   0x00: %08x %08x %08x %08x",
+	    dsi0 != 0, dsi1 != 0, phy != 0, mdss != 0, cc != 0,
+	    d0[0], d0[1], d0[2], d0[3], d0[4], d0[5], d0[6], d0[7],
+	    d1[0], d1[1], d1[2], d1[3], d1[4], d1[5], d1[6], d1[7],
+	    p[0], p[1], p[2], p[3],
+	    m[0], m[1], m[2], m[3],
+	    c[0], c[1], c[2], c[3]);
+}
+
+static void
 gta4l_snapshot_words(uintptr_t base, uint32_t *words)
 {
 	uint32_t i;
@@ -300,6 +357,14 @@ gta4l_handoff_audit_run(void)
 
 	if (gta4l_handoff_audit_ran) {
 		return;
+	}
+	{
+		int dump = 0;
+		if (PE_parse_boot_argn(GTA4L_DSI_DUMP_ARG, &dump,
+		    sizeof(dump)) && dump == 1) {
+			gta4l_handoff_audit_ran = 1;
+			gta4l_dsi_dump_run();
+		}
 	}
 	if (!PE_parse_boot_argn(GTA4L_HANDOFF_AUDIT_ARG, &enabled,
 	    sizeof(enabled)) || enabled != 1) {

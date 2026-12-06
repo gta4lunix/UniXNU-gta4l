@@ -21,6 +21,7 @@
 #define GTA4L_HANDOFF_AUDIT_H
 
 #define GTA4L_HANDOFF_AUDIT_ARG "gta4l-handoff-audit"
+#define GTA4L_DSI_DUMP_ARG "gta4l-dsi-dump"
 #define GTA4L_BUTTONS_HID_ARG "gta4l-buttons-hid"
 
 /* SPMI PMIC arbiter and observer windows (SM6115). */
@@ -34,6 +35,8 @@
 #define GTA4L_MDSS_SIZE 0x1000u
 #define GTA4L_DSI0_BASE 0x05e94000u
 #define GTA4L_DSI0_SIZE 0x400u
+#define GTA4L_DSI1_BASE 0x05e96000u
+#define GTA4L_DSI1_SIZE 0x400u
 #define GTA4L_DSI_PHY_BASE 0x05e94400u
 #define GTA4L_DSI_PHY_SIZE 0x400u
 #define GTA4L_DISP_CC_BASE 0x05f00000u
