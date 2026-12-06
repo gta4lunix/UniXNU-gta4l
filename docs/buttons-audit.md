@@ -1,13 +1,19 @@
 # gta4l physical buttons audit
 
 Status: host-only, read-only audit of the stock device tree, the stock UEFI
-binaries and the mainline behavioural reference `[S]`. No driver code, probe,
-image or hardware access was added or run. **Nothing here is hardware
-confirmed**: there is no `[H]` result for any key `[U]`.
+binaries and the mainline behavioural reference `[S]`. A read-only diagnostic
+probe now exists on `display/audit-fixes` (`gta4l-handoff-audit=1`, §6); it is
+built and written BOOT-only as `071812d7` (kernel `0965ab7d`, payload
+`bdbc2367`) and booted once on 2026-12-06. The read-only SPMI status path and
+the three key bits are now `[H]`. The HID report-2 path is `[H]` for all
+three keys on the combined image `2527f174`: Power locks/wakes, Power+Volume
+Up produces a screenshot, and Power+Volume Down opens the shutdown prompt.
+The volume-only HUD is unavailable because the port has no audio service.
+Long-press power and touch coexistence remain `[U]`.
 
 Markers: `[S]` read in a pinned source, DT or disassembly; `[C]` conclusion
-from `[S]` with its condition stated; `[H]` confirmed on hardware (none yet);
-`[U]` unresolved.
+from `[S]` with its condition stated; `[H]` confirmed on hardware (the SPMI
+status read and one press/release per key); `[U]` unresolved.
 
 ## 1. Inputs
 
@@ -25,6 +31,12 @@ from `[S]` with its condition stated; `[H]` confirmed on hardware (none yet);
 The three EFI drivers are in the Mu-Silicium binaries tree
 (`Binaries/gta4l/QcomPkg/Drivers/`) and are packaged in the firmware volume
 (`Include/DXE.inc`) `[S]`.
+
+One numbering caveat: the live bootargs' `dtbo_idx` does not address this
+dump's `entry13`; the dump entry at that index is a Qualcomm Scuba IOT IDP
+board with no `djn_jdi` node. The dump's `entry13` is the only entry carrying
+the fitted panel and the Bengal QRD board-id, so the per-key table below
+follows the entry, not the bootloader index `[S]`.
 
 ## 2. Current port state
 
@@ -134,7 +146,20 @@ The only `linux,code` entries are the three above `[S]`.
   DTBO entry 13 is the only entry carrying `djn_jdi`, so no per-panel
   difference is expected, but no other unit was read `[C]`.
 
-## 6. First acceptance test (not run)
+## 6. First acceptance test (step 1 run 2026-12-06)
+
+**Step 1 passed.** The owner pressed Power, Volume Down and Volume Up in that
+order. The probe reported SPMI v5 (`0x50010000`), 256 APIDs and `err=0`;
+Power, Volume Down and Volume Up each produced exactly one press and one
+release (`pwr=1/1`, `vdn=1/1`, `vup=1/1`). The final status bytes were
+PON `0x00` and GPIO5 `0x01`, i.e. all released. Bounce was not separately
+recorded; the counts are raw edges.
+
+The first step is implemented by the read-only `gta4l-handoff-audit=1` probe:
+it builds the arbiter APID map, polls `0x0810` and `0xc410` for 20 s, counts
+raw press/release transitions per key, and panics with the counts and the last
+status bytes. The SPMI observer command word is the only MMIO store. The probe
+is built and written BOOT-only; the boot is pending.
 
 1. Read-only diagnostic boot, no HID: resolve the two peripherals, poll
    `0x0810` and `0xc410`, and report one transition per press and release for
@@ -143,6 +168,16 @@ The only `linux,code` entries are the three above `[S]`.
 2. Connect the sink to HID report 2 with `home-button-type = 2` unchanged.
    Require exactly one press and one release per key, no duplicates, no stuck
    key, and no change to touch or gesture unlock.
+   **Power passed (2026-12-06):** the HID test image `dc6ad41c` (kernel
+   `d6d3b6c4`, payload `c0cfe508`, `gta4l-buttons-hid=1`) booted; a Power
+   press blanked/locked the system, so the SPMI poll -> `NativeHidInput`
+   report-2 sink path works. The combined H6 image `2527f174` restored the
+   HID bridge; buttons and panel sleep/wake work in that image. Volume Up
+   was then verified through the screenshot chord (Power+Volume Up), which
+   produced a screenshot, so its report-2 bit is delivered and consumed.
+   Volume Down was verified through Power+Volume Down, which opened the
+   shutdown prompt. The volume-only HUD is unavailable without audio. The
+   black screen instead of a powered-off panel was the then missing panel
+   power/backlight, not the button path. Touch and gesture unlock were not
+   separately reported.
 3. Treat wake and long-press power as separate later tests.
-
-No hardware result exists for any step above.

@@ -1,0 +1,26 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -10832,6 +10832,7 @@
+ 	char probe[1280];
+ 	char timer[1024];
+ 	char touch[1024];
++	char backlight[256];
+ 
+ 	gta4l_deadline_context = 1;
+ 	gta4l_build_summary(line, sizeof(line));
+@@ -10844,7 +10845,13 @@
+ 
+ 		(void)gta4l_himax_report(touch, sizeof(touch));
+ 	}
+-	panic("%s\n%s\n%s\n%s%s", probe, line, faults, timer, touch);
++	backlight[0] = '\0';
++	{
++		extern int gta4l_backlight_report(char *out, size_t size);
++		(void)gta4l_backlight_report(backlight, sizeof(backlight));
++	}
++	panic("%s\n%s\n%s\n%s%s%s", probe, line, faults, timer, touch,
++	    backlight);
+ }
+ #endif
+ 

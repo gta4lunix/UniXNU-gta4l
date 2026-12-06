@@ -39,10 +39,23 @@ extern volatile uint32_t native_touch_edge_stats[4];   // NativeHidInput: [0] ed
 
 extern "C" bool native_hid_input_requested(void) {return false;}   // no automatic Home presses
 
-// The device registers here for the hardware buttons. gta4l has no button driver, but the kernel is linked statically, so
-// NativeHidInput's weak import still needs a definition (run 41437861526 stopped at the link without it). The sink is
-// accepted and never called.
-extern "C" void native_buttons_set_sink(void (*)(void *, uint32_t), void *) {}
+// NativeHidInput installs its report-2 sink when the HID device starts. Keep it and start the
+// debounced PM6125 poll only when gta4l-buttons-hid=1 is present; without that argument the sink
+// is stored and never called, so the release image is unchanged.
+extern "C" int gta4l_buttons_start(void (*)(uint32_t));
+
+static void (*g_buttons_sink)(void *, uint32_t);
+static void *g_buttons_context;
+
+static void gta4l_buttons_hid(uint32_t mask) {
+    if (g_buttons_sink) g_buttons_sink(g_buttons_context, mask);
+}
+
+extern "C" void native_buttons_set_sink(void (*sink)(void *, uint32_t), void *context) {
+    g_buttons_sink = sink;
+    g_buttons_context = context;
+    if (sink && context) (void)gta4l_buttons_start(gta4l_buttons_hid);
+}
 
 extern "C" void native_hid_input_observed(unsigned event, int result) {
     if (event < 8) {native_hid_input_events[event] = native_hid_input_events[event] + 1; native_hid_input_results[event] = result;}

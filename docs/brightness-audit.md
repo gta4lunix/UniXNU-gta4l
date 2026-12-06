@@ -1,13 +1,26 @@
 # gta4l brightness audit
 
 Status: host-only, read-only audit of the stock device tree, the stock panel
-XML files and the stock `DisplayDxe` binary `[S]`. No driver, probe or image
-was added or run. **No hardware result exists**: the backlight has never been
-driven or measured on the tablet `[U]`.
+XML files and the stock `DisplayDxe` binary `[S]`. A read-only diagnostic
+probe now exists on `display/audit-fixes` (`gta4l-handoff-audit=1`, §6); it is
+built and written BOOT-only as `071812d7` (kernel `0965ab7d`, payload
+`bdbc2367`) and booted once on 2026-12-06. The read-only DSI/PHY/MDSS/clock
+snapshot, the reversible DCS `0x51` write and the OS facing slider are now
+`[H]`. The 3-second `0x03ff` hold visibly dimmed the panel and the `0x07ff`
+restore returned it; the command DMA reported `done=1/1`. The
+`Gta4lBacklight` service publishes `backlight-control` and
+`IODisplayParameters.brightness`, answers the `AppleARMBacklight`
+metaclass, and the Settings/Control Center slider changes the panel.
+Lock/wake works through the framebuffer's selector-12 `RequestPowerChange`,
+not brightness 0: the H7 image turns the panel off on lock (`0x28` 20 ms,
+`0x10` 70 ms) and restores it on wake (`0x11` 120 ms, `0x29` 20 ms, then
+`0x51`), with `pp=2/3/1/1/4/1` over two lock/wake cycles. The HID test's
+Power press blanked the screen before the service existed; the display
+power path is now covered.
 
 Markers: `[S]` read in a pinned source, DT, XML or disassembly; `[C]`
 conclusion from `[S]` with its condition stated; `[H]` hardware confirmed
-(none yet); `[U]` unresolved.
+(the entry-state register snapshot); `[U]` unresolved.
 
 ## 1. Inputs
 
@@ -19,7 +32,7 @@ conclusion from `[S]` with its condition stated; `[H]` hardware confirmed
 | Mu-Silicium platform | `Platforms/Samsung/gta4lPkg/gta4l.dsc`, `Include/DXE.inc`, `Include/RAW.inc`, `SiliciumPkg/Drivers/SimpleFbDxe/SimpleFb.c` |
 | Stock panel XML | `Binaries/gta4l/RawFiles/Panel_*.xml` (15 gta4l panels plus Qualcomm reference panels) |
 | `DisplayDxe.efi` | SHA-256 `f0a803c58166ccfc19b585f197e1a7d52e0cb411a6d9e002d8af8146715e2780` |
-| Linux reference (behaviour only, no code copied) | `limonabisi/linux-gta4l` `cf5f763f0ef8a5b4d8bb4163833cba1160c51894` board DTS and `sm6115.dtsi`; LineageOS board overlay |
+| Linux reference (behaviour only, no code copied) | `limonabisi/linux-gta4l` `cf5f763f0ef8a5b4d8bb4163833cba1160c51894` board DTS and `sm6115.dtsi`; the LineageOS board overlay is behaviour-reference-only and its revision is not recorded |
 | UniXNU guide | `docs/porting/display.md` of the UniXNU checkout (brightness interface) |
 
 ## 2. There is no callable bootloader backlight path
@@ -99,6 +112,36 @@ The command line in the live FDT names `qcom,mdss_dsi_hx83102e_djn_jdi_video`
   to inject a command during active video mode (low-power versus high-speed
   during blanking, command FIFO versus DMA, and SMMU state if DMA); whether a
   brightness read-back over bus turnaround works `[U]`.
+- The 2026-12 display audit (A1 through E6) changed only the CPU presentation
+  path: cached write-combining copy, full-frame scaling, and the Display Zoom
+  canvas aspect. MDSS, DSI, panel power and the backlight are untouched, so
+  the handoff state above still applies `[C]`.
+
+### First hardware dump (2026-12-06)
+
+The clean `gta4l-dsi-dump=1` image `10e7aadc` (kernel `320b9236`) captured
+DSI0, DSI1, the DSI PHY, MDSS and the display-clock controller at XNU entry.
+All five mappings succeeded.
+
+```text
+DSI0 0x00: 20040001 000001f7 0000000b 00001010
+DSI0 0x10: 00009130 31211101 3e2e1e0e 00001900
+DSI1 0x00: 00000000 00000000 00000000 00000000
+DSI1 0x10: 00000000 00000000 00000000 00000000
+PHY  0x00: 000000ff 00000000 00000000 00000000
+MDSS 0x00: 60330000 00000000 00000000 00000000
+CC   0x00: 00000007 00000028 00000000 00000001
+```
+
+DSI0 drives the panel; DSI1 is unused. The first DSI0 word is the DSI6G
+hardware version `0x20040001`, so the 6G layout applies and every other
+register is shifted by 4 bytes `[C]`. At that shift, `0x004` is `CTRL =
+0x000001f7`: enable, video mode, command mode, all four lanes and the clock
+are on. `0x010` is `VID_CFG0 = 0x00009130`: RGB888, non-burst sync event,
+BLLP power stop. The PHY reads `0xff`; MDSS reports `0x60330000` and the
+display clock controller is live `[C]`. Command mode being enabled is what
+makes the reversible DCS `0x51` write feasible; the command DMA registers and
+their live state are the next read `[U]`.
 
 ## 4. Panel variants
 
@@ -116,6 +159,10 @@ be assumed identical:
 - The FT8201AB bytes `FF 0F` for `0xfff` do not show the packing of a
   sub-maximum value (nibble split versus little endian); that needs the vendor
   source or a hardware write `[U]`.
+- The repeated names (`hlt_auo`, `lide_hsd`, `txd_inx`, `inx_fhd`) are
+  vendor/glass names paired with different controller ICs. Each pairing has
+  its own `Panel_<family>_<name>_video.xml`, so the repetition across families
+  is expected and is not a duplicate row.
 - HX83102 `inx_fhd` has no inversion flag in the DT yet its init bytes are
   high-byte first; the DT and init data disagree and the case is unresolved
   `[S]/[U]`.
@@ -135,13 +182,51 @@ is separate from the hardware path and must be tested after it. Software pixel
 dimming in the framebuffer is not backlight control and must not be used to
 claim success.
 
-## 6. First acceptance test (not run)
+## 6. First acceptance test (steps 1-2 run 2026-12-06)
+
+**Step 1 passed.** The probe captured the first eight words of DSI 0, DSI PHY,
+MDSS and the display-clock controller at XNU entry, before the 20 s PMIC poll.
+The values are in the boot panic photo; the console wrapped the long lines, so
+the next step is to decode them against the DSI register header rather than
+read the grouping from the photo. No display register was written.
+
+The first step is implemented by the read-only `gta4l-handoff-audit=1` probe:
+before any PMIC poll it snapshots the first eight words of DSI 0, DSI PHY,
+MDSS and the display-clock controller. It never writes a display register. The
+probe is built and written BOOT-only; the boot is pending.
 
 1. Read-only: log the DSI 0 and display-clock registers at XNU entry, no writes.
 2. Physical test on `djn_jdi`: change DCS `0x51` by a small, reversible step
    well above `0x2d` (for example `0x07ff` to `0x03ff` and back), confirm a
    visible change of backlight output with scanout intact, and restore the
    starting level. Confirm it is the backlight and not pixel values.
+   **Step 2 passed (2026-12-06):** the DSI6G command-DMA test wrote
+   `39 51 03 FF`, held it for 3 s, then wrote `39 51 07 FF`. The panel
+   visibly dimmed and returned; both commands reported `done=1/1`. The test
+   image is BOOT `0b694e96`, kernel `c198c473`, payload `252565b1`. No panel
+   reset or rail write was made.
 3. Only then connect the iPadOS slider, as a separate test.
-
-No hardware result exists for any step above.
+   **Step 3 passed (2026-12-06):** the `Gta4lBacklight` service is published
+   as `AppleARMBacklight`, and moving the Settings/Control Center brightness
+   slider changes the panel through the proven DCS `0x51` path. The image is
+   BOOT `8eb1c8f5`, kernel `140c51ff`, payload `5d519d7d`.
+   **Step 4 passed (2026-12-06):** the combined image `2527f174` (kernel
+   `fb499755`, payload `fb2cefa9`) proves the DCS sleep/wake sequence
+   (`0x28` 20 ms, `0x10` 70 ms; `0x11` 120 ms, `0x29` 20 ms, then `0x51`),
+   the slider and the buttons. A later report read `slp=0/0/0/0` after a
+   Power lock, so the OS lock path is not brightness 0.
+   **Step 5 passed (2026-12-06):** the selector-12 image `5aaedc6b` (kernel
+   `98b9cccb`, payload `9c1eba71`, code `4d5697d`) turned the panel off and
+   back on through `RequestPowerChange` over two cycles. The deadline line
+   read `slp=0/0/0/0 pp=2/3/1/1/4/1`: two sleep requests, three wake
+   requests (one initial idempotent on), four completed transitions, both
+   DCS results and the brightness restore succeeded. The image still carries
+   a 480 s diagnostic deadline.
+   **Step 6 passed (2026-12-06):** the normal release image `a5afa428`
+   (kernel `c19ff54d`, payload `c75c5b4a`, code `86dcc35`) carries
+   `gta4l-backlight=1`, `gta4l-buttons-hid=1` and `gta4l-panel-power=1`,
+   has no diagnostic deadline, and passed the final-kernel storage audit
+   (`storage-abi-final-h7`, 190 slots/181 bindings) and the 34/34 release
+   preflight. The owner booted it and reports it works fine: slider,
+   lock/wake, buttons and no deadline panic. The display audit is closed;
+   brightness fade, GPU and vsync remain separate.

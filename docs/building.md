@@ -456,9 +456,9 @@ BOOT is written, with a full readback, and only the owner boots the tablet.
 ### 6a. Finalized persistent-store image (p8)
 
 The persistent Data image qualified for hardware is built from these public
-revisions: UniXNU `e4d50ca` (branch `persistence/userdata-store`; the release
-pin is `f250dae`, which carries the clean-build fixes in the Linux host
-scripts), RamBlock
+revisions: UniXNU `46dfb8c` (branch `persistence/userdata-store`; it carries the
+clean-build fixes and the display-audit D GopFramebuffer pin `5d28aff`),
+RamBlock
 `33ed000` (branch `persist/v2-double-buffer`) and the VerifiedRoot kit
 `def0266`. It uses the fair gate, DDR52 with ADMA, write-through persistence,
 verify off and no timing ring. Since the release-fit change `board.toml`
@@ -582,9 +582,305 @@ A boot image for publication must be built under a neutral path such as
 `/tmp/release-neutral` or `/src`, because firmware PE debug data embeds the
 build path.
 
+**Display audit A1.** GopFramebuffer `144e7c3`
+(branch `display/audit-fixes`, pinned by UniXNU `9169a55`) carries the audit
+hygiene fixes: the `PE_current_console` success test for the panic marker, a
+fail-closed accepted-swap table (a ninth pending swap is refused with
+validation reason 6), shadow-buffer release, one scanout prepare per CPU
+frame, and once-parsed per-frame boot arguments; the probe releases its
+phase-4 `ranges`/`memory` references. Host gates passed:
+`Test/request-state.c` under clang, gcc and ASan/UBSan, the legacy-display
+ABI builder, and the board display tests. The release build produced kernel
+`6b840340` (A1 archive `b0cf2002`), payload `422006af` and BOOT `9a9cc7db`
+(85,696,512 bytes) with the p8 command line (49 tokens, 878 bytes); the QEMU
+storage audit `out/gta4l/storage-abi-display-a1b` found 190 slots/181
+bindings, and `check-gta4l-preflight.py --release` passed 34/34. The
+host-qualified run used a placeholder chip seed; the flash candidate built
+with the private device seed has the same kernel and audit, payload
+`78e93428` and BOOT `7c691998` (85,696,512 bytes), and its own 34/34
+preflight in `out/gta4l/display-a1/preflight-flash.json`. It was written
+BOOT-only at 100% battery under the owner's new test recovery
+(`3.7.1_12-gta4l`): p69 `9ceca7e7` became `2a506bfd`, the image region reads
+`7c691998`, and the tail, EFS, sec_efs, manifest and both vroots are
+unchanged. The owner's new RECOVERY image (`f759656c`) was pinned for the
+run and is unchanged. The owner booted the image once and reached SpringBoard
+with no observed display defects. A read-only audit under the original TWRP
+found record SHA-256 `7b870597`, 379,303 committed pages (all two-copy, 0 bad
+CRCs, 0 regressed or missing; +3,336 pages over the 375,967-page release
+audit), 1,017,756 sequence advances against the pre-release snapshot
+(`records-device-after-patch.bin`), and the canary, store header, full padded
+SHNGROOT, GPT, BOOT and every protected region matching. The session length
+is unknown, so the advance count is not a rate. `unixnu` checks out the UniXNU gitlink, so the
+catalog revision and gitlink must move together: the first attempt, which
+changed only the GopFramebuffer worktree, built the old driver.
+
+**Display audit A2 (written, boot pending).** GopFramebuffer `48874db`
+defaults the first-frame pixel scans off (`gta4l-fb-scan=<n>` opts in). The
+probe publishes its accepted-client table under an `IOLock` with release
+increments and acquire loads, dedups by object and refuses to overwrite a
+live slot; the Legacy display builder checks that the 256-slot vtable copy
+covers the compiler-qualified 186-slot `IOUserClient` base and the wrapped
+slots 168/175. The release build produced kernel `a7cb01ac` (archive
+`ef5b1f36`), payload `9f2ccd3e` and BOOT `50381dfd` (85,696,512 bytes); the
+exact-kernel audit `out/gta4l/storage-abi-display-a2` has 190 slots and 181
+bindings and the 34/34 preflight passed. The image was written BOOT-only at
+100% battery: p69 `2a506bfd` became `e3f83f9c`, the image region reads
+`50381dfd`, and the tail, RECOVERY, EFS, sec_efs, manifest and both vroots
+are unchanged. The owner booted it and reported the test finished with no
+display defect; the post-boot store audit was skipped at the owner's request.
+The owner then changed RECOVERY again; RECOVERY is owner-managed and is not
+pinned across boots.
+
+**Display audit B (written, boot pending).** GopFramebuffer `2cab548` maps
+the scanout with write-combining (Normal-NC; `gta4l-fb-wc=0` escapes), keeps
+up to four Copyback-cached IOSurface maps with one PoC D-cache invalidate per
+frame (`gta4l-fb-cached=0` escapes), and adds a 64-byte non-volatile
+`ldp`/`stp` copy/fill path with scalar volatile tails (no FP/SIMD). The
+release build produced kernel `d30f8356` (archive `c3accb24`), payload
+`270e56e5` and BOOT `dabab686` (85,696,512 bytes); the exact-kernel audit
+`out/gta4l/storage-abi-display-b` has 190 slots and 181 bindings and the
+34/34 preflight passed. It was written BOOT-only at 100% battery: p69
+`e3f83f9c` became `c493a0f4`, the image region reads `dabab686`, and the
+tail, EFS, sec_efs, manifest and both vroots are unchanged; the owner-managed
+RECOVERY was unchanged by the write. It is not booted. The release image
+records but does not print the copy counters, so the A/B copy-time numbers
+need a diagnostic image.
+
+**Phase B measurement image (written, boot pending).** Kernel `09f663a2`
+(archive `bd343d15`), payload `f42b0461`, BOOT `34c42668` (85,696,512 bytes);
+the command line is 50 tokens/897 bytes with `gta4l-deadline=900`, the
+exact-kernel audit `out/gta4l/storage-abi-display-measure` has 190 slots and
+181 bindings, and the 34/34 preflight passed. It was written BOOT-only at 92%
+battery: p69 `c493a0f4` became `3a41a832`, the image region reads `34c42668`,
+and the protected regions are unchanged; the owner-managed RECOVERY was
+unchanged by the write. The owner booted it; at `up=926` the panic printed
+`cp=670/4325/12798/4619`: 670 frames, last 4.325 ms, max 12.798 ms, mean
+4.619 ms. Against the ~143-285 ms per-swap baseline this is about 31-62x
+faster, in the expected range. The live GOP scanout is still not synchronized
+to the panel, so the same tearing as before remains; removing it needs
+panel/vblank-synchronized presentation, not just a GPU driver.
+
+**Display audit C (written, boot pending).** GopFramebuffer `37d6b8d`
+accepts a full-frame canvas different from the display and scales it
+nearest-neighbour (1536x2048 -> 1200x2000; repeated source rows reuse the
+previous output row); 1:1 frames keep the B fast path, and the GPU offer and
+differential copy stay 1:1. The refresh gate now publishes 15..240 Hz and
+fixed 60 Hz with `sheng-vsync-fixed=1`. The release build produced kernel
+`e6a4933f` (archive `56db182a`), payload `a363ae5a` and BOOT `d4ba8259`
+(85,696,512 bytes); the exact-kernel audit
+`out/gta4l/storage-abi-display-c` has 190 slots and 181 bindings and the
+34/34 preflight passed. It was written BOOT-only at 97% battery: p69
+`3a41a832` became `fb4f8c37`, the image region reads `d4ba8259`, and the
+tail, EFS, sec_efs, manifest and both vroots are unchanged; the owner-managed
+RECOVERY was unchanged by the write. The owner enabled Display Zoom and
+rebooted; C did not reach SpringBoard (no SpringBoard after more than five
+minutes). The audit traced it to request fields 816/820: the original family
+writes its display dimensions there (+5808/+5812), so they are destination
+fields, and C compared the 1536x2048 source rectangle against 1200x2000 and
+rejected the frame. D corrects the geometry decoder.
+
+**Display audit D (geometry correction).** GopFramebuffer `5d28aff` decodes
+the source full-frame rectangle from request +17 and the destination from
++81 in one helper used by validation and presentation; 816/820 stay
+destination-only. Any bounded full-frame source (1..16384 per axis) is
+accepted and scaled to 1200x2000; native frames keep the B fast path. Tests
+cover packed 1200x2000, 1536x2048, 800x600, 2160x1620 and 2048x1536
+requests, the rejection cases and a full-size 1536x2048 -> 1200x2000 scaler
+with sampled markers. The release build produced kernel `000756c3` (archive
+`6a5dcada`), payload `fd61346e` and BOOT `b0f4151b` (85,696,512 bytes); the
+exact-kernel audit `out/gta4l/storage-abi-display-d` has 190 slots and 181
+bindings and the 34/34 preflight passed. It was written BOOT-only at 100%
+battery: p69 `fb4f8c37` became `2c210205`, the image region reads `b0f4151b`,
+and the tail/EFS/sec_efs/manifest/vroots are unchanged; the owner-managed
+RECOVERY was unchanged by the write. The owner booted D with the saved Display
+Zoom preference: it reaches SpringBoard, so the C geometry rejection is fixed,
+but the zoomed UI is stretched vertically. The audit traced the canvas to the
+inherited iPad Pro ADT (`artwork-device-subtype=2732`, scale 2): Apple's
+MobileGestalt `AvailableDisplayZoomSizes` provider offers 2048x2732 (Standard)
+and 1536x2048 (Zoomed), both 3:4, while the GOP panel is 1200x2000 (3:5), so
+the full-panel copy scales each axis differently. Phase E replaces the 2732
+table pair in `dyld_shared_cache_arm64.11` with 1200x2000 and 900x1500 through
+the existing signed-text fixup mechanism; it is built as E below.
+
+**Display audit E (Zoom aspect, payload-only).** Two signed-text fixups in
+`dyld_shared_cache_arm64.11` replace the subtype-2732 table pair: Standard
+`2048x2732` becomes `1200x2000` (native) and Zoomed `1536x2048` becomes
+`900x1500` (4/3, both 3:5). The fixups are at file offsets `0x587944` and
+`0x587954`; the original bytes and the post-swap geometry are checked by
+`scripts/check-gta4l-text-fixups.py` (13/13, including the built payload).
+The kernel and driver are unchanged from D (`000756c3`); the release build
+produced payload `a5d378b7` and BOOT `8d9264a8` (85,696,512 bytes). The
+34/34 preflight passed against the D kernel audit and the boot-image check
+passed; the command line stays 49 tokens/878 bytes. Written BOOT-only at 99% battery: p69 `2c210205` became `0ed2505a`, the
+image region reads `8d9264a8`, and the after-image block, EFS, sec_efs,
+userdata manifest and both vroots are unchanged. The owner was flashing
+RECOVERY in the same TWRP session, so RECOVERY changed `d5268b74` ->
+`5741d3df` by owner action; the BOOT write covered p69 blocks 0..20921 only,
+the full p69 readback matched image+tail, and the script stopped at the
+recovery check, so the post manifest/vroot checks were run separately and
+matched. The owner booted it with the saved preference after a full reboot:
+Settings shows **Zoomed** selected and the zoomed UI is **horizontally**
+stretched (D was vertically stretched); widgets and icons measure about
+1.37x wider than tall while the screen itself keeps the panel shape. The
+tick is the client-reported selection, not independent proof of the saved
+canvas; E4 measured the accepted frame as 900x2048 (below), so the visible
+canvas was not the patched 900x1500. A static trace found that the kernel
+applies a canvas only through a hardware scaler object at +5656, which this
+port does not provide; the canvas remains a userland value, so the
+remaining mismatch is between the frame QuartzCore renders and the canvas.
+The E4 diagnostic image records the last accepted swap's
+rect0/rect1/surface geometry. Taps were observed to land correctly with the
+full-panel scaled canvas. The patched Standard mode is native 1200x2000 and
+is the undistorted resting choice until the scaled path is fixed.
+
+**Display audit E4 (Zoom geometry diagnostic).** The probe records the last
+accepted swap's scaled/native counts, `rect0`, `rect1`, the destination
+from request 816/820 and the surface width/height/stride. The shipped panic
+field is `z=<scaled>/<native>:<rect0>/<rect1>/<dest>/<stride4>`; the surface
+width and height are captured but the format prints only the stride. The
+diagnostic build (archive `835db792`) uses the E payload plus a temporary
+`gta4l-deadline=900`: kernel `d29d4d3d`, payload `31c107db`, BOOT `957d10c7`
+(85,696,512 bytes), command line 50 tokens/897 bytes. The exact-kernel audit
+`out/gta4l/storage-abi-display-e4` (190 slots/181 bindings), the 34/34
+preflight and the boot-image check pass; the text-fixup check passes 13/13
+and the `z=` format is present in the kernel. Written BOOT-only at 99%
+battery: p69 `0ed2505a` became `e08c1e20`, the image region reads `957d10c7`,
+and the after-image block, EFS, sec_efs, RECOVERY, userdata manifest and both
+vroots are unchanged; the full p69 readback matched image+tail and staging
+was removed. The deadline is diagnostic only and is removed from `board.toml`
+before the record commit.
+
+The owner booted it. At `up=929` the deadline panic printed
+`z=16/0:900x2048/1200x2000/1200x2000/960`: 16 scaled and 0 native
+observations, source `rect0` 900x2048, destination `rect1` and the request
+words 1200x2000, surface stride 3840 B (960 px). The surface width/height
+were captured but not printed. The mixed source predicts
+`(1200/900)/(2000/2048) = 1.365x` horizontal stretch, matching E's photo,
+and rules out the earlier hypothesis that the frame was the patched
+900x1500 canvas. The 900 width is the patched Zoomed width; the 2048 height
+is the stock (pre-patch) Zoomed height 1536x2048 and is not a value in the
+patched table, so the height came from a source E did not update. The
+read-only E5 audit (below) shows that the saved preference is itself
+900x2048; the E4 frame is the saved canvas, not a reused surface. The
+kernel canvas fields (+6280/+6284, flag +6294) and the actual surface
+extent remain unmeasured. The deadline policy is now 480 s for geometry
+diagnostics; 900 s is reserved for frame/time-series measurements.
+
+**Display audit E5 (saved canvas and MobileGestalt cache, read-only).** With
+the tablet in TWRP and Data unmounted, the 6 GiB Data store was reconstructed
+read-only on the host attached to the device. The epoch-1 header matched
+`e2a11fdd`; the 48 MB record area held 405,717 committed pages, all with two
+valid record copies and 0 bad CRCs, and the selected 4 KiB slots were overlaid
+on the known 6G seed. The reconstructed APFS image was read with the apfs-fuse
+library. The saved
+`mobile/Library/Preferences/com.apple.iokit.IOMobileGraphicsFamily.plist` is
+an 83-byte binary plist stored in a data stream: `canvas_width = 900`,
+`canvas_height = 2048`. The file was created and last written at the same
+APFS time (the device clock read 2026-11-25 16:17:29Z, about nine minutes
+before the MobileGestalt cache). The IOMobileFramebuffer user-client setter
+writes those two keys with `CFPreferencesSetAppValue` against
+`com.apple.iokit.IOMobileGraphicsFamily` and then sends selector 53, so the
+caller passed exactly 900x2048. The MobileGestalt cache holds only the
+artwork traits (`ArtworkDeviceSubType = 2732`, `ArtworkDeviceScaleFactor = 2`,
+iPad Pro 12.9-inch 2nd generation); it does not cache the zoom sizes. The
+`libMobileGestalt` `copyAvailableDisplayZoomSizes` path also calls
+`IOMobileFramebufferGetCanvasSizes`; the stock 2048 height is therefore
+still attributed to the kernel/device-tree canvas-size source that E did not
+patch, not to the saved preference alone. No Data or preference write was
+made. The next trace is that canvas-size source; the preference must not be
+edited or deleted.
+
+**Display audit E6 (canvas-aspect setter fix, payload-only).** The E5 result
+showed the userland IOMobileFramebuffer setter persists the caller's
+900x2048 pair. E6 patches the setter at `0x1b63d3c7c` in
+`dyld_shared_cache_arm64.17` (file offset `0x2b5fc7c`) to ignore the passed
+height and derive it from the width with the 3:5 panel aspect:
+`w8 = w9 * 5 / 3`, so 900 becomes 1500 and 1200 becomes 2000. The
+replacement branch uses a 20-byte cave in the image's Mach-O `__TEXT`
+header padding (`0x1b63cf840`, file offset `0x2b5b840`); the cave returns to
+the `stp`. The saved preference is not edited: the next setter call
+overwrites `900x2048` with `900x1500` in the client state and the
+preference. The text-fixup checker now expects ten entries (the two E table
+fixups, the setter branch and two cave entries); it passes with the
+extracted caches and the built payload. The kernel stays `d29d4d3d` (the E4
+probe change, no deadline). The release build produced payload `76430c33`
+and BOOT `41ec85fc` (85,696,512 bytes), command line 49 tokens/878 bytes.
+The exact-kernel audit `out/gta4l/storage-abi-display-e4` still matches
+`d29d4d3d`; the preflight is 34/34, the boot-image check passes with the new
+payload, and the text-fixup check passes 10/10. Written BOOT-only at 99%
+battery: p69 `e08c1e20` became `b14322c6`, the image region reads `41ec85fc`,
+and the after-image block, EFS, sec_efs, RECOVERY, userdata manifest and both
+vroots are unchanged; the full readback matched image+tail and staging was
+removed. RECOVERY is owner-managed and was unchanged by the write. The owner
+booted it and reports the zoomed UI is **uniform**: the horizontal stretch is
+gone. It looks **pixelated**, which is the expected 4/3 upscale of the
+900x1500 canvas to 1200x2000 through the nearest-neighbour CPU scaler, not a
+geometry fault. The geometry goal is met. A quick touch test found taps
+landing correctly, so the uniform 4/3 path has no touch regression. The
+read-only post-boot read-back below (E6b) confirms the saved preference is
+now 900x1500. If a later boot ever shows the old stretch, opening Settings ->
+Display Brightness & Size -> Display Zoom and selecting Zoomed triggers the
+patched setter.
+
+**Display audit E6a (stock-cache check through the gta4lunix TWRP APFS
+mounts, read-only).** The APFS OS/SystemOS mounts are **exclusive to our
+gta4lunix TWRP image**; stock or upstream TWRP does not expose the UniXNU
+containers. Android `/data` support remains in the same image. With userdata
+starting with `SHNGROOT`, the OS volume mounts at `-s 0x104400 -v 0` and
+SystemOS at `-s 0x16a600000 -v 0`, both read-only; the SHNGDATA store is not
+exposed. Both mounted cleanly read-only, listed `private-dir/` and `root/`,
+and unmounted cleanly. `ro.twrp.version` should read `3.7.1_12-gta4lunix`; if
+it still reads `3.7.1_12-gta4l`, only the ID-only rebuild has not been flashed
+and the APFS support is already in the running image. See
+[storage.md](storage.md#twrp-apfs-access) for the mount forms.
+
+SystemOS's
+`dyld_shared_cache_arm64.17` (115,261,440 bytes, SHA-256 `327888d1dffcb0041c836b533f295ceb8c87b70f4698d009636d11b88ef7c7d3`)
+and `.11` (111,951,872 bytes, SHA-256 `52a53135221ec94a15404877d57de51031e08451fc7daf0bc94bc19fe22a7ce6`)
+match the host 21H461 extraction byte for byte. The 16 bytes at `0x2b5fc7c`
+are `28 00 79 1e e8 27 00 29 48 93 1a 90 08 a9 47 f9` in `.17`: the first
+word is the original setter `fcvtzu w8,d1` and the second is the
+`stp w8,w9,[sp]` the E6 cave returns to. The same offset in `.11` reads
+`20 00 20 d4 ...`; it is not the setter, which is in `.17`. Because the whole
+files match, the device also holds the 20 zero bytes at the cave
+(`0x2b5b840`) and the original E-table bytes at `0x587944`, so the payload
+fixups apply to exactly the caches the device runs. The mounts are for
+stock-file verification, not runtime logs: the unified logs, crash reports
+and the IOMobileGraphicsFamily preference live on Data; E6b below reads the
+preference through the E5-style reconstruction. No write, wipe or format was
+performed, and this read-only check does not show whether the E6 setter
+fired; the E6 boot above shows the canvas correction took effect.
+
+The same read-only session read the manifest directly from userdata: magic
+`SHNGROOT`, version 2, root-image size `0x2339e5000` (9,455,947,776 bytes).
+Entries start at `0x18` and are `0x80` bytes; the OS window is at `0x100000`,
+SystemOS at `0x16a600000`, and the two vroot records follow. OS is UUID
+`04769D26-2CA0-4825-B443-E2E5F88300F2`, role System, label
+`DawnUpdate21H461.J120J121J207J208OS`, no FileVault and unsealed. SystemOS is
+UUID `8846FE78-2910-4297-AF97-D59BB6F8FC16`, no specific role, label
+`DawnUpdate21H461.J120J121J207J208SystemCryptex`, no FileVault and sealed.
+These match `board.toml`, the window-policy constants and the probe's
+expected identities; no offset, UUID, label, role, sealing or encryption
+state changed. The layout table is in
+[storage.md](storage.md#shngroot-layout-device-verified).
+
+**Display audit E6b (saved Zoom preference after the E6 boot, read-only).**
+With the tablet in TWRP and Data unmounted, the current 6 GiB store was read
+read-only and its selected slots were overlaid on the E5 Data image on the
+attached host; only the small plist was extracted. The store header is v2,
+epoch 1, seed `b4a50481`, CRC ok. The record area holds 411,146 committed
+pages, all with valid CRCs: 5,429 more than E5, with 14,331 selected-slot
+changes. The canary matched before and after the overlay. The saved
+`mobile/Library/Preferences/com.apple.iokit.IOMobileGraphicsFamily.plist` is
+83 bytes (SHA-256 `25abb8d2...`) with `canvas_width = 900`,
+`canvas_height = 1500`, so the E6 setter replaced the old 900x2048 pair.
+No Data or preference write was made: the device was only read, and the
+reconstructed image stayed on the attached host. This confirms the uniform
+4/3 Zoom and the pixelation explanation above.
+
 `.github/workflows/package.yml` runs the same script on a `macos-26` runner,
 as described in UniXNU [packaging](https://unixnu.com/porting/packaging), and
-pins UniXNU `24593a9`. It has never been dispatched. The runner still lacks
+pins UniXNU `46dfb8c`. It has never been dispatched. The runner still lacks
 the private inputs (Data seed, trust cache, storage-ABI audit, staged board
 inputs), so expect it to stop at `build`; it has no upload step and publishes
 no artifacts. A Linux release run is now qualified on this host; the runner

@@ -25,6 +25,12 @@
 #include <stdint.h>
 extern "C" void native_keyevents_probe(void);
 extern "C" char *proc_best_name(struct proc *);
+// Bound original IOSurface getters (see scripts/build-gta4l-legacy-display.py).
+// The diagnostic reads them on the accepted request's surface, before the
+// family retires it; nothing here changes the copy or the verdict.
+extern "C" uint64_t native_legacy_surface_width(OSObject *);
+extern "C" uint64_t native_legacy_surface_height(OSObject *);
+extern "C" uint64_t native_legacy_surface_stride(OSObject *);
 extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
 extern "C" IOService *native_legacy_display_allocate(void);
@@ -43,6 +49,11 @@ static IOService *activeLegacyDisplay;
 static IOMemoryMap *diagnosticAnchorMapping;
 extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,unsigned) __attribute__((weak_import));
 extern "C" void gta4l_s5z26_probe_line(char *,size_t) __attribute__((weak_import));
+// Panel power for the framebuffer's selector-12 RequestPowerChange call. The
+// backlight service shares the same idempotent sleep/wake state.
+extern "C" int gta4l_dsi_panel_sleep(void);
+extern "C" int gta4l_dsi_panel_wake(void);
+static bool panelPowerHook;
 static IORegistryEntry *unitScaleChosen;
 static bool unitScaleAdded,unitRotationAdded;
 static void finishUnitScalePolicy(bool keep) {
@@ -269,6 +280,30 @@ void native_legacy_swap_validation_observed(bool accepted,unsigned reason,const 
     native_legacy_swap_request=(uintptr_t)request;native_legacy_swap_surface=(uintptr_t)surface;
     native_legacy_swap_validation_checkpoint(accepted,reason,request,surface);
 }
+// Last accepted swap geometry for the Phase E4 Zoom audit: scaled/native
+// counts, source full-frame rectangle (rect0), destination rectangle (rect1),
+// destination size and the surface's width/height/stride. The request fields
+// are the packed original layout decoded by native_legacy_request_geometry.
+volatile uint32_t native_legacy_zoom_scaled,native_legacy_zoom_native;
+volatile uint32_t native_legacy_zoom_rect[2][2],native_legacy_zoom_dest[2];
+volatile uint64_t native_legacy_zoom_surface[3];   // width, height, stride
+static void recordAcceptedGeometry(const void *request) {
+    const unsigned char *bytes=reinterpret_cast<const unsigned char *>(request);
+    if(!bytes)return;
+    OSObject *surface=nullptr;memcpy(&surface,bytes+2624,sizeof(surface));
+    if(!surface)return;
+    uint32_t source[4]={},destination[4]={},size[2]={};
+    memcpy(source,bytes+17,sizeof(source));memcpy(destination,bytes+81,sizeof(destination));
+    memcpy(size,bytes+816,sizeof(size));
+    native_legacy_zoom_rect[0][0]=source[2];native_legacy_zoom_rect[0][1]=source[3];
+    native_legacy_zoom_rect[1][0]=destination[2];native_legacy_zoom_rect[1][1]=destination[3];
+    native_legacy_zoom_dest[0]=size[0];native_legacy_zoom_dest[1]=size[1];
+    native_legacy_zoom_surface[0]=native_legacy_surface_width(surface);
+    native_legacy_zoom_surface[1]=native_legacy_surface_height(surface);
+    native_legacy_zoom_surface[2]=native_legacy_surface_stride(surface);
+    if(source[2]==size[0] && source[3]==size[1])native_legacy_zoom_native=native_legacy_zoom_native+1;
+    else native_legacy_zoom_scaled=native_legacy_zoom_scaled+1;
+}
 // Time of the pixel copy into the scanout buffer (counter ticks): swaps completed, last/maximum/sum, for the banner.
 volatile uint64_t native_legacy_copy_n,native_legacy_copy_last,native_legacy_copy_max,native_legacy_copy_sum,native_legacy_copy_bytes_last,native_legacy_copy_bytes_sum;
 void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes) {
@@ -280,7 +315,10 @@ __attribute__((noinline)) void native_legacy_transfer_observed(IOReturn status,c
     native_legacy_transfer_calls=native_legacy_transfer_calls+1;
     if(status==kIOReturnSuccess && bytes!=0 && native_legacy_first_retire_us==0)
         native_legacy_first_retire_us=probeNowUs();
-    if(status==kIOReturnSuccess)native_legacy_swap_stage(2);
+    if(status==kIOReturnSuccess) {
+        native_legacy_swap_stage(2);
+        if(bytes)recordAcceptedGeometry(request);
+    }
     native_legacy_transfer_status=status;native_legacy_transfer_request=(uintptr_t)request;native_legacy_transfer_bytes=bytes;
     if(status!=kIOReturnSuccess && boot_progress_stage) {
         char message[120];snprintf(message,sizeof(message),"DISPLAY COPY FAILED status=%08x prepare=%u tries=%u",
@@ -423,11 +461,17 @@ struct ClientStat {
     uint32_t seq_count;struct {uint32_t a,b,c,status,done,presented;} seq[24];
     uintptr_t original_external,original_register;
 };
+// The compiler-qualified native IOUserClient base has 186 slots and the two
+// wrapped entries are 168 (externalMethod) and 175
+// (registerNotificationPort). 256 is a conservative copy bound that covers
+// every qualified slot; the copy reads within __DATA_CONST.
 static ClientStat seenClients[kSeenClients];static unsigned seenClientCount;
+static IOLock *clientLock;
 typedef IOReturn (*ExternalFn)(IOUserClient *,uint32_t,IOExternalMethodArguments *,IOExternalMethodDispatch *,OSObject *,void *);
 typedef IOReturn (*RegisterFn)(IOUserClient *,mach_port_t,UInt32,UInt32);
 static ClientStat *statFor(IOUserClient *client) {
-    for(unsigned i=0;i<seenClientCount;++i)if(seenClients[i].object==(uintptr_t)client)return &seenClients[i];
+    const unsigned count=__atomic_load_n(&seenClientCount,__ATOMIC_ACQUIRE);
+    for(unsigned i=0;i<count;++i)if(seenClients[i].object==(uintptr_t)client)return &seenClients[i];
     return nullptr;
 }
 static IOReturn wrappedExternal(IOUserClient *client,uint32_t selector,IOExternalMethodArguments *args,IOExternalMethodDispatch *dispatch,OSObject *target,void *ref) {
@@ -442,6 +486,14 @@ static IOReturn wrappedExternal(IOUserClient *client,uint32_t selector,IOExterna
         native_legacy_block_out_size=args->structureOutputSize;
     }
     IOReturn status=stat?reinterpret_cast<ExternalFn>(stat->original_external)(client,selector,args,dispatch,target,ref):kIOReturnNotAttached;
+    // Selector 12 is RequestPowerChange (uint32_t value: 0 off, nonzero on).
+    // The framebuffer has no panel switch of its own, so the DCS sleep/wake is
+    // issued here after the original call. It is idempotent and shares the
+    // backlight service's state.
+    if(panelPowerHook && selector==12 && args && args->scalarInput && args->scalarInputCount>=1) {
+        if((uint32_t)args->scalarInput[0]==0)gta4l_dsi_panel_sleep();
+        else gta4l_dsi_panel_wake();
+    }
     if(stat) {
         if(selector<kSelectors)stat->selector_returned[selector]=stat->selector_returned[selector]+1;
         if(selector==6 && args && args->scalarInput && args->scalarInputCount>=3) {
@@ -476,20 +528,37 @@ static IOReturn wrappedRegister(IOUserClient *client,mach_port_t port,UInt32 typ
     return status;
 }
 static void interpose(IOUserClient *client,int pid,uint32_t type,const char *name) {
-    if(seenClientCount>=kSeenClients)return;
-    ClientStat &stat=seenClients[seenClientCount];
-    memset(&stat,0,sizeof stat);
+    if(!clientLock || !client)return;
     uintptr_t *vtable=*reinterpret_cast<uintptr_t **>(client);
+    if(!vtable || !vtable[168] || !vtable[175])return;
     uintptr_t *copy=static_cast<uintptr_t *>(IOMalloc(kVtableSlots*sizeof(uintptr_t)));
     if(!copy)return;
+    const uintptr_t originalExternal=vtable[168],originalRegister=vtable[175];
     memcpy(copy,vtable,kVtableSlots*sizeof(uintptr_t));
+    copy[168]=(uintptr_t)&wrappedExternal;copy[175]=(uintptr_t)&wrappedRegister;
+    IOLockLock(clientLock);
+    // The published entries are append-only: a slot is fully initialised
+    // before the release increment of seenClientCount exposes it, and no
+    // slot is ever reused for another object. Readers acquire the count.
+    unsigned count=seenClientCount;
+    for(unsigned i=0;i<count;++i)if(seenClients[i].object==(uintptr_t)client) {
+        IOLockUnlock(clientLock);IOFree(copy,kVtableSlots*sizeof(uintptr_t));return;
+    }
+    if(count>=kSeenClients) {
+        IOLockUnlock(clientLock);IOFree(copy,kVtableSlots*sizeof(uintptr_t));return;
+    }
+    ClientStat &stat=seenClients[count];
+    memset(&stat,0,sizeof stat);
     stat.object=(uintptr_t)client;stat.pid=pid;stat.type=type;
     if(name)strlcpy(stat.name,name,sizeof(stat.name));
     stat.first_fail_selector=UINT32_MAX;stat.first_fail_status=0;
     stat.last_fail_selector=UINT32_MAX;stat.last_fail_status=0;
-    stat.original_external=copy[168];stat.original_register=copy[175];
-    copy[168]=(uintptr_t)&wrappedExternal;copy[175]=(uintptr_t)&wrappedRegister;
-    ++seenClientCount;
+    stat.original_external=originalExternal;stat.original_register=originalRegister;
+    __atomic_store_n(&seenClientCount,count+1,__ATOMIC_RELEASE);
+    IOLockUnlock(clientLock);
+    // Publish the stat entry before the vptr so the first wrapped call finds
+    // its record; the client is not handed back to userland until this
+    // returns.
     *reinterpret_cast<uintptr_t **>(client)=copy;
 }
 // The display object's state words the original wait selector tests (offsets 5832..5864, as dwords), for the log.
@@ -527,7 +596,8 @@ static bool clientBetter(const ClientStat *a,const ClientStat *b) {
 }
 static void selectorTotals(uint32_t selector,uint32_t &calls,uint32_t &errors,uint32_t &inflight) {
     calls=0;errors=0;inflight=0;
-    for(unsigned i=0;i<seenClientCount;++i) {
+    const unsigned count=__atomic_load_n(&seenClientCount,__ATOMIC_ACQUIRE);
+    for(unsigned i=0;i<count;++i) {
         const ClientStat *client=&seenClients[i];
         calls+=client->selector_calls[selector];errors+=client->selector_fails[selector];
         uint32_t entered=client->selector_entered[selector],returned=client->selector_returned[selector];
@@ -537,6 +607,7 @@ static void selectorTotals(uint32_t selector,uint32_t &calls,uint32_t &errors,ui
 extern "C" unsigned native_legacy_diagnostics(char *out,unsigned cap) {
     if(!out || !cap)return 0;
     out[0]=0;unsigned at=0;
+    const unsigned clients=__atomic_load_n(&seenClientCount,__ATOMIC_ACQUIRE);
     at=diagAppendf(out,cap,at,"%u/%d/%u/%u/%u/%u/%u %ux%u s%d/%u sw=%u/%u/%u p%u/%u w%u/%u/%u f%u v%llu/%u/%llu/%llu/%llu/%llu/%llu",
         native_legacy_stage,native_legacy_meta_status,native_legacy_init_result,native_legacy_start_result,
         native_legacy_probe_match,native_legacy_dt_attached,native_legacy_released,
@@ -547,18 +618,34 @@ extern "C" unsigned native_legacy_diagnostics(char *out,unsigned cap) {
         native_legacy_frame_count,(unsigned long long)native_legacy_vsync_sent,native_legacy_vsync_hz,
         (unsigned long long)vsyncEvents[0],(unsigned long long)vsyncEvents[2],(unsigned long long)vsyncEvents[3],
         (unsigned long long)vsyncEvents[4],(unsigned long long)vsyncEvents[5]);
+    if(native_legacy_zoom_scaled||native_legacy_zoom_native)
+        at=diagAppendf(out,cap,at," z=%u/%u:%ux%u/%ux%u/%ux%u/%u",
+            native_legacy_zoom_scaled,native_legacy_zoom_native,
+            native_legacy_zoom_rect[0][0],native_legacy_zoom_rect[0][1],
+            native_legacy_zoom_rect[1][0],native_legacy_zoom_rect[1][1],
+            native_legacy_zoom_dest[0],native_legacy_zoom_dest[1],
+            (unsigned)(native_legacy_zoom_surface[2]/4));
     if(native_legacy_transfer_bytes||native_legacy_retirement_calls)
         at=diagAppendf(out,cap,at," x%x/%llu/%u",(unsigned)native_legacy_transfer_status,
             (unsigned long long)native_legacy_transfer_bytes,native_legacy_retirement_calls);
-    at=diagAppendf(out,cap,at," c=%u/%u n=%u",diagCount(openAttempts),diagCount(openFailures),seenClientCount);
-    if(seenClientCount) {
+    at=diagAppendf(out,cap,at," c=%u/%u n=%u",diagCount(openAttempts),diagCount(openFailures),clients);
+    // CPU copy timing in microseconds: frames, last, maximum, mean. The raw
+    // counter is cntpct_el0; cntfrq_el0 converts it at panic time.
+    if(native_legacy_copy_n) {
+        uint64_t freq=0;__asm__ volatile("mrs %0, cntfrq_el0":"=r"(freq));
+        const uint64_t n=native_legacy_copy_n,last=native_legacy_copy_last,max=native_legacy_copy_max,sum=native_legacy_copy_sum;
+        const uint64_t lastUs=freq?last*1000000/freq:0,maxUs=freq?max*1000000/freq:0,meanUs=(freq&&n)?(sum/n)*1000000/freq:0;
+        at=diagAppendf(out,cap,at," cp=%llu/%llu/%llu/%llu",(unsigned long long)n,
+            (unsigned long long)lastUs,(unsigned long long)maxUs,(unsigned long long)meanUs);
+    }
+    if(clients) {
         unsigned order[kSeenClients];
-        for(unsigned i=0;i<seenClientCount;++i)order[i]=i;
-        for(unsigned i=1;i<seenClientCount;++i){unsigned key=order[i],j=i;
+        for(unsigned i=0;i<clients;++i)order[i]=i;
+        for(unsigned i=1;i<clients;++i){unsigned key=order[i],j=i;
             while(j&&clientBetter(&seenClients[key],&seenClients[order[j-1]])){order[j]=order[j-1];--j;}
             order[j]=key;}
         unsigned shown=0;
-        for(unsigned i=0;i<seenClientCount && shown<4;++i) {
+        for(unsigned i=0;i<clients && shown<4;++i) {
             const ClientStat *client=&seenClients[order[i]];
             if(!client->calls&&!client->fails)continue;
             at=diagAppendf(out,cap,at," C%d:%.8s:%u:%u/%u",client->pid,client->name[0]?client->name:"?",
@@ -569,7 +656,7 @@ extern "C" unsigned native_legacy_diagnostics(char *out,unsigned cap) {
                 at=diagAppendf(out,cap,at," L%u/%03x",client->last_fail_selector,diagStatus(client->last_fail_status));
             ++shown;
         }
-        if(seenClientCount>shown)at=diagAppendf(out,cap,at," +%u",seenClientCount-shown);
+        if(clients>shown)at=diagAppendf(out,cap,at," +%u",clients-shown);
     } else {
         at=diagAppendf(out,cap,at," no-client");
     }
@@ -625,7 +712,7 @@ extern "C" unsigned native_legacy_diagnostics(char *out,unsigned cap) {
     unsigned printedOther=failureCount+successCount;
     if(otherActive>printedOther)at=diagAppendf(out,cap,at,"+%u",otherActive-printedOther);
     uint32_t selectorOverflow=0;
-    for(unsigned i=0;i<seenClientCount;++i)selectorOverflow+=seenClients[i].selector_overflow;
+    for(unsigned i=0;i<clients;++i)selectorOverflow+=seenClients[i].selector_overflow;
     if(selectorOverflow)at=diagAppendf(out,cap,at," ov=%u",diagCount(selectorOverflow));
     if(lastOpenFailureValid)at=diagAppendf(out,cap,at," fo=%d:%.8s:%u:%03x",lastOpenFailure.pid,
         lastOpenFailure.name[0]?lastOpenFailure.name:"?",lastOpenFailure.type,diagStatus((uint32_t)lastOpenFailure.status));
@@ -634,7 +721,8 @@ extern "C" unsigned native_legacy_diagnostics(char *out,unsigned cap) {
 }
 extern "C" unsigned native_legacy_clients_dump(char *out,unsigned cap) {
     unsigned at=0;out[0]=0;
-    for(unsigned c=0;c<seenClientCount && at+120<cap;++c) {
+    const unsigned count=__atomic_load_n(&seenClientCount,__ATOMIC_ACQUIRE);
+    for(unsigned c=0;c<count && at+120<cap;++c) {
         const ClientStat &s=seenClients[c];
         at+=snprintf(out+at,cap-at,"C%u pid=%d calls=%u fails=%u regs=%u",c,s.pid,s.calls,s.fails,s.regs);
         for(unsigned r=0;r<s.regs && r<kRegEvents && at+60<cap;++r)
@@ -740,6 +828,9 @@ __attribute__((noreturn,noinline)) void native_legacy_backend_guard(unsigned slo
 }
 void native_legacy_display_probe(void);
 void native_legacy_display_probe(void) {
+    unsigned panelPower=0;
+    PE_parse_boot_argn("gta4l-panel-power",&panelPower,sizeof(panelPower));
+    panelPowerHook=panelPower==1;
     // The key-store gate is independent of the display stage and has its own
     // one-shot guard.  It is inert unless its complete ephemeral-only boot
     // contract is present.
@@ -775,6 +866,9 @@ void native_legacy_display_late_probe(void);
 // archive. The late probe starts only the original display lifecycle below.
 void native_legacy_display_late_probe(void) {
     IOService *display=pendingLegacyDisplay;if(!display)return;pendingLegacyDisplay=nullptr;
+    // Serialise accepted-swap table publication. If the allocation fails,
+    // interpose() leaves clients unwrapped; the display itself is unaffected.
+    if(!clientLock)clientLock=IOLockAlloc();
     native_legacy_surface_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
     OSDictionary *matching=IOService::nameMatching("IOCoreSurfaceRoot");
     // S5z24: the 1 GiB seed makes NativeRamBlock hash every logical page
@@ -846,6 +940,9 @@ void native_legacy_display_late_probe(void) {
                         }
                         finishUnitScalePolicy(true);
                         OSSafeReleaseNULL(displayTreeParent);
+                        // The nub retains both objects; release the probe's
+                        // local references like the failure path does.
+                        OSSafeReleaseNULL(ranges);OSSafeReleaseNULL(memory);
                         native_legacy_display_checkpoint();return;
                     }
                 }
