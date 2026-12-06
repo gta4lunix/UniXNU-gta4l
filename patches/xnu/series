@@ -193,6 +193,9 @@ gta4l-s5z36-timing.patch
 # when a request starts where the previous one ended; every copied span is
 # still verified against its digest.
 gta4l-s5z37-readahead.patch
+# CPU Rung 3: on the homogeneous Clutch build, make the non-Edge perfcontrol
+# setter real and prefer cpu4..7 (A73) for idle picks.
+gta4l-pcore-preference.patch
 # T1: opt-in Himax HX83102E touch probe. bsd_init calls the board glue after
 # the eMMC diagnostic; the panic line gains a bounded gta4l t1: report. The
 # probe is inert unless gta4l-touch=1, and HID publication stays compiled in

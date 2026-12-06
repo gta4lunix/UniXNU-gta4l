@@ -1,0 +1,31 @@
+diff --git a/osfmk/kern/thread_group.c b/osfmk/kern/thread_group.c
+--- a/osfmk/kern/thread_group.c
++++ b/osfmk/kern/thread_group.c
+@@ -1378,6 +1378,14 @@
+ void
+ sched_perfcontrol_edge_cpu_rotation_bitmasks_set(__unused uint32_t cluster_id, __unused uint64_t preferred_bitmask, __unused uint64_t migration_bitmask)
+ {
++	if (cluster_id >= MAX_PSETS) {
++		return;
++	}
++	processor_set_t pset = pset_array[cluster_id];
++	if (pset != NULL) {
++		pset->perfcontrol_cpu_preferred_bitmask = preferred_bitmask;
++		pset->perfcontrol_cpu_migration_bitmask = migration_bitmask;
++	}
+ }
+ 
+ void
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -10990,6 +10990,9 @@
+ 	mach_vm_offset_t scratch_addr = 0;
+ 	mach_vm_size_t map_page_size = vm_map_page_size(map);
+ 
+ 	gta4l_cpufreq_init();
+ 
++	extern void sched_perfcontrol_edge_cpu_rotation_bitmasks_set(uint32_t, uint64_t, uint64_t);
++	sched_perfcontrol_edge_cpu_rotation_bitmasks_set(0, 0xF0, 0);
++
+ 	(void) mach_vm_allocate_kernel(map, &scratch_addr, map_page_size, VM_FLAGS_ANYWHERE, VM_KERN_MEMORY_NONE);
