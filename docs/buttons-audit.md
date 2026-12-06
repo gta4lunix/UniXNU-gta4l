@@ -2,9 +2,10 @@
 
 Status: host-only, read-only audit of the stock device tree, the stock UEFI
 binaries and the mainline behavioural reference `[S]`. A read-only diagnostic
-probe now exists on `display/audit-fixes` (`gta4l-handoff-audit=1`, §6); it has
-not been built or booted. **Nothing here is hardware confirmed**: there is no
-`[H]` result for any key `[U]`.
+probe now exists on `display/audit-fixes` (`gta4l-handoff-audit=1`, §6); it is
+built and written BOOT-only as `071812d7` (kernel `0965ab7d`, payload
+`bdbc2367`) and has not been booted. **Nothing here is hardware confirmed**:
+there is no `[H]` result for any key `[U]`.
 
 Markers: `[S]` read in a pinned source, DT or disassembly; `[C]` conclusion
 from `[S]` with its condition stated; `[H]` confirmed on hardware (none yet);
@@ -147,7 +148,7 @@ The first step is implemented by the read-only `gta4l-handoff-audit=1` probe:
 it builds the arbiter APID map, polls `0x0810` and `0xc410` for 20 s, counts
 raw press/release transitions per key, and panics with the counts and the last
 status bytes. The SPMI observer command word is the only MMIO store. The probe
-is not built or booted yet.
+is built and written BOOT-only; the boot is pending.
 
 1. Read-only diagnostic boot, no HID: resolve the two peripherals, poll
    `0x0810` and `0xc410`, and report one transition per press and release for

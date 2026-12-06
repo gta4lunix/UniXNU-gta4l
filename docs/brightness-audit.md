@@ -2,9 +2,10 @@
 
 Status: host-only, read-only audit of the stock device tree, the stock panel
 XML files and the stock `DisplayDxe` binary `[S]`. A read-only diagnostic
-probe now exists on `display/audit-fixes` (`gta4l-handoff-audit=1`, §6); it has
-not been built or booted. **No hardware result exists**: the backlight has
-never been driven or measured on the tablet `[U]`.
+probe now exists on `display/audit-fixes` (`gta4l-handoff-audit=1`, §6); it is
+built and written BOOT-only as `071812d7` (kernel `0965ab7d`, payload
+`bdbc2367`) and has not been booted. **No hardware result exists**: the
+backlight has never been driven or measured on the tablet `[U]`.
 
 Markers: `[S]` read in a pinned source, DT, XML or disassembly; `[C]`
 conclusion from `[S]` with its condition stated; `[H]` hardware confirmed
@@ -149,7 +150,7 @@ claim success.
 The first step is implemented by the read-only `gta4l-handoff-audit=1` probe:
 before any PMIC poll it snapshots the first eight words of DSI 0, DSI PHY,
 MDSS and the display-clock controller. It never writes a display register. The
-probe is not built or booted yet.
+probe is built and written BOOT-only; the boot is pending.
 
 1. Read-only: log the DSI 0 and display-clock registers at XNU entry, no writes.
 2. Physical test on `djn_jdi`: change DCS `0x51` by a small, reversible step
