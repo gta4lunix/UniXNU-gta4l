@@ -5,12 +5,16 @@ XML files and the stock `DisplayDxe` binary `[S]`. A read-only diagnostic
 probe now exists on `display/audit-fixes` (`gta4l-handoff-audit=1`, §6); it is
 built and written BOOT-only as `071812d7` (kernel `0965ab7d`, payload
 `bdbc2367`) and booted once on 2026-12-06. The read-only DSI/PHY/MDSS/clock
-snapshot and the reversible DCS `0x51` write are now `[H]`. The 3-second
-`0x03ff` hold visibly dimmed the panel and the `0x07ff` restore returned it;
-the command DMA reported `done=1/1` and no reset or rail write was made. The
-OS-facing `AppleARMBacklight` service is the remaining step `[U]`. The HID
-test's Power press blanked the screen instead of powering the panel down,
-which is the same missing panel-power/backlight path, not an input fault.
+snapshot, the reversible DCS `0x51` write and the OS facing slider are now
+`[H]`. The 3-second `0x03ff` hold visibly dimmed the panel and the `0x07ff`
+restore returned it; the command DMA reported `done=1/1`. The
+`Gta4lBacklight` service publishes `backlight-control` and
+`IODisplayParameters.brightness`, answers the `AppleARMBacklight`
+metaclass, and the Settings/Control Center slider changes the panel.
+Lock/wake also works: brightness 0 sends DCS `0x28` then `0x10` (panel off),
+and a nonzero wake sends `0x11`, `0x29`, then restores `0x51`. The HID
+test's Power press blanked the screen before the service existed; that path
+is now covered by the panel sleep/wake sequence.
 
 Markers: `[S]` read in a pinned source, DT, XML or disassembly; `[C]`
 conclusion from `[S]` with its condition stated; `[H]` hardware confirmed
@@ -200,5 +204,14 @@ probe is built and written BOOT-only; the boot is pending.
    image is BOOT `0b694e96`, kernel `c198c473`, payload `252565b1`. No panel
    reset or rail write was made.
 3. Only then connect the iPadOS slider, as a separate test.
-
-No hardware result exists for any step above.
+   **Step 3 passed (2026-12-06):** the `Gta4lBacklight` service is published
+   as `AppleARMBacklight`, and moving the Settings/Control Center brightness
+   slider changes the panel through the proven DCS `0x51` path. The image is
+   BOOT `8eb1c8f5`, kernel `140c51ff`, payload `5d519d7d`.
+   **Step 4 passed (2026-12-06):** the combined image `2527f174` (kernel
+   `fb499755`, payload `fb2cefa9`) turns the panel off on lock (`0x28`,
+   20 ms, `0x10`, 70 ms) and restores it on wake (`0x11`, 120 ms, `0x29`,
+   20 ms, then `0x51`). Buttons and the slider work in the same image. The
+   image still carries a 480 s diagnostic deadline; the next image should
+   fold `gta4l-backlight=1` and `gta4l-buttons-hid=1` into the release args
+   and drop the deadline.

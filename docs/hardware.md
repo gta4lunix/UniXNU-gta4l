@@ -43,8 +43,10 @@ The GOP framebuffer is published through Apple's original
 backend and `package/Gta4lLegacyDisplayProbe.cpp` (adapted from TB128FU).
 QuartzCore's CPU renderer draws SpringBoard. The console base must be masked
 to `0x5c000000` (the bootloader reports `0x5c000001`). There is no MDSS/DSI
-driver, no backlight control and no GPU acceleration. First frame: about
-348 s after power-on.
+driver. Brightness is DCS `0x51` through the DSI6G command path and the
+`Gta4lBacklight` service; panel sleep/wake uses `0x28`/`0x10` and
+`0x11`/`0x29`. GPU acceleration and system sleep remain absent. First
+frame: about 348 s after power-on.
 
 ## Input
 
@@ -61,5 +63,5 @@ retained from the bootloader.
 
 ## Not implemented
 
-GPU, Wi-Fi, Bluetooth, audio, cellular modem, USB, battery, brightness,
+GPU, Wi-Fi, Bluetooth, audio, cellular modem, USB, battery, system
 sleep/wake and eMMC writes.
