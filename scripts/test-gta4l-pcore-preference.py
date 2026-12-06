@@ -49,9 +49,8 @@ def structural(texts):
     if '0x0F, 0' in texts['patch']:
         bad.append('inverted-mask')
     at = texts['exec'].find(CALL)
-    cpu = texts['exec'].find('gta4l_cpufreq_init();')
     alloc = texts['exec'].find('mach_vm_allocate_kernel(map, &scratch_addr')
-    if at < 0 or cpu < 0 or alloc < 0 or not (cpu < at < alloc):
+    if at < 0 or alloc < 0 or not (at < alloc):
         bad.append('call-placement')
     return bad
 

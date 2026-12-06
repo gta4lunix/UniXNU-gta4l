@@ -11,7 +11,7 @@ userland starts. This gate pins:
     current vote 0x704, per-core DCVS flag 0xBC bit 0);
   - the "XO row, not turbo, nonzero multiplier" selection;
   - the enable-bit guard that prevents a write to a disabled block;
-  - the opt-in `gta4l-cpufreq=1` argument and the one call site;
+  - the opt-in `gta4l-cpufreq=1` argument and the early call in bsd_init;
   - the `cf=`/`now=` fields on the diagnostic line.
 
 Every pinned needle is removed once as a control and must be reported.
@@ -39,7 +39,7 @@ NEEDLES = [
     ('not-turbo', 'exec', '(((row >> 16) & 7U) != 1U)'),
     ('enable-guard', 'exec', 'if ((ctl & 1U) == 0U) {'),
     ('modalias', 'exec', 'PE_parse_boot_argn("gta4l-cpufreq", &mode'),
-    ('call-site', 'exec', '\tgta4l_cpufreq_init();'),
+    ('early-call', 'bsd', '\tgta4l_cpufreq_init();'),
     ('line-fields', 'exec', '"cf=%d/%u,%d/%u now=%u"'),
     ('line-separator', 'exec', '"\\ngta4l s5z34: c=%u/%u/%u/%u/%u/%u/%u "'),
     ('board-arg', 'board', '"gta4l-cpufreq=1",'),
@@ -50,6 +50,7 @@ NEEDLES = [
 def load(device, tree):
     return {
         'exec': (tree / 'bsd/kern/kern_exec.c').read_text(),
+        'bsd': (tree / 'bsd/kern/bsd_init.c').read_text(),
         'board': (device / 'board.toml').read_text(),
         'series': SERIES.read_text(),
         'patch': PATCH.read_text(),
@@ -64,9 +65,11 @@ def structural(texts):
     write = texts['exec'].find('gta4l_epss_write(base, GTA4L_EPSS_PERF_STATE')
     if (guard < 0) or (write < 0) or (guard > write):
         bad.append('write-before-guard')
-    # The call site must exist exactly once, in load_init_program.
-    if texts['exec'].count('gta4l_cpufreq_init();') != 1:
+    # Exactly one early call, in bsd_init; the old load_init_program call is gone.
+    if texts['bsd'].count('gta4l_cpufreq_init();') != 1:
         bad.append('call-count')
+    if 'gta4l_cpufreq_init();' in texts['exec']:
+        bad.append('late-call')
     if 'gta4l-cpufreq=1' not in texts['board']:
         bad.append('board-arg')
     if '"\\ngta4l s5z34:' not in texts['patch']:
@@ -81,7 +84,7 @@ def main():
     parser.add_argument('--require', action='store_true')
     args = parser.parse_args()
     for path in (args.device / 'board.toml', args.tree / 'bsd/kern/kern_exec.c',
-                 PATCH, SERIES):
+                 args.tree / 'bsd/kern/bsd_init.c', PATCH, SERIES):
         if not path.is_file():
             if args.require:
                 raise SystemExit(f'missing input: {path}')
@@ -114,7 +117,8 @@ def main():
             raise SystemExit(f'{name}: control was not detected')
     print('PASS S5z35 cpufreq wiring: both domains, qcom_soc_data offsets, '
           'XO/non-turbo row choice, enable guard before the write, opt-in '
-          'argument, one call site, cf/now fields and the line separator; '
+          'argument, one early call before storage, cf/now fields and the line '
+          'separator; '
           f'controls rejected: {len(rejected)} needles + 3 structural')
 
 

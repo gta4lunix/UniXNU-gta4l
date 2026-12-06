@@ -90,7 +90,7 @@
 +	return (uint32_t)(((end - start) * 192ULL) / ((t1 - t0) * 10ULL));
 +}
 +
-+static void
++void
 +gta4l_cpufreq_init(void)
 +{
 +	uint32_t mode = 0;
@@ -170,12 +170,18 @@
  	}
  }
  
-@@ -10554,6 +10690,8 @@
- 	mach_vm_offset_t scratch_addr = 0;
- 	mach_vm_size_t map_page_size = vm_map_page_size(map);
- 
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -820,7 +820,11 @@
+ 	/*
+ 	 * Initialize the calendar.
+ 	 */
+ 	bsd_init_kprintf("calling IOKitInitializeTime\n");
++	/* S5z35: raise both clusters after the eMMC probe and PMGR, before
++	 * the IOKit storage bring-up and VerifiedRoot hashing. */
++	extern void gta4l_cpufreq_init(void);
 +	gta4l_cpufreq_init();
-+
- 	(void) mach_vm_allocate_kernel(map, &scratch_addr, map_page_size, VM_FLAGS_ANYWHERE, VM_KERN_MEMORY_NONE);
- 	user_addr_t init_envp = USER_ADDR_NULL;
- #if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT && \
+ 	IOKitInitializeTime();
+ 
+ 	/* Initialize the file systems. */

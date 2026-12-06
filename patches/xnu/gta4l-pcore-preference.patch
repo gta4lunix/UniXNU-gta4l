@@ -19,11 +19,9 @@ diff --git a/osfmk/kern/thread_group.c b/osfmk/kern/thread_group.c
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -10990,6 +10990,9 @@
+@@ -10990,4 +10990,7 @@
  	mach_vm_offset_t scratch_addr = 0;
  	mach_vm_size_t map_page_size = vm_map_page_size(map);
- 
- 	gta4l_cpufreq_init();
  
 +	extern void sched_perfcontrol_edge_cpu_rotation_bitmasks_set(uint32_t, uint64_t, uint64_t);
 +	sched_perfcontrol_edge_cpu_rotation_bitmasks_set(0, 0xF0, 0);

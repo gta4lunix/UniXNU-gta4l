@@ -176,24 +176,36 @@ gta4l_emmc_platform_delay_us(struct gta4l_emmc_platform *platform,
 {
 	uint64_t start;
 	uint64_t ticks;
-	uint64_t spins = 0;
-	uint64_t limit;
+	uint64_t last;
+	uint32_t unchanged = 0;
 	uint64_t hz = platform->counter_hz;
 
 	if (hz == 0u) {
 		hz = 19200000u;
 	}
 	ticks = (((uint64_t)microseconds * hz) + 999999u) / 1000000u;
-	limit = ticks + 1000000u;
 	start = gta4l_emmc_platform_counter();
-	while ((gta4l_emmc_platform_counter() - start) < ticks) {
-		if (++spins > limit) {
-			/* A stalled counter would silently skip the settle
-			 * interval. Stop the diagnostic instead. */
-			panic("GTA4L-EMMC PROBE FAILED: generic counter "
-			    "stalled (hz=%u us=%u)",
-			    (unsigned int)hz,
-			    (unsigned int)microseconds);
+	last = start;
+	for (;;) {
+		uint64_t now = gta4l_emmc_platform_counter();
+
+		if ((now - start) >= ticks) {
+			break;
+		}
+		if (now == last) {
+			/* A real 19.2 MHz counter changes every ~52 ns.
+			 * Two million unchanged reads means it has stopped;
+			 * a fixed iteration cap would false-fire on faster
+			 * cores because each read takes fewer cycles. */
+			if (++unchanged > 2000000u) {
+				panic("GTA4L-EMMC PROBE FAILED: generic "
+				    "counter stalled (hz=%u us=%u)",
+				    (unsigned int)hz,
+				    (unsigned int)microseconds);
+			}
+		} else {
+			last = now;
+			unchanged = 0;
 		}
 		__asm__ volatile("yield");
 	}
