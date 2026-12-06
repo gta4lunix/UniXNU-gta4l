@@ -221,5 +221,12 @@ probe is built and written BOOT-only; the boot is pending.
    read `slp=0/0/0/0 pp=2/3/1/1/4/1`: two sleep requests, three wake
    requests (one initial idempotent on), four completed transitions, both
    DCS results and the brightness restore succeeded. The image still carries
-   a 480 s diagnostic deadline; the next image should fold all three
-   arguments into the p8 release args and drop the deadline.
+   a 480 s diagnostic deadline.
+   **Step 6 passed (2026-12-06):** the normal release image `a5afa428`
+   (kernel `c19ff54d`, payload `c75c5b4a`, code `86dcc35`) carries
+   `gta4l-backlight=1`, `gta4l-buttons-hid=1` and `gta4l-panel-power=1`,
+   has no diagnostic deadline, and passed the final-kernel storage audit
+   (`storage-abi-final-h7`, 190 slots/181 bindings) and the 34/34 release
+   preflight. The owner booted it and reports it works fine: slider,
+   lock/wake, buttons and no deadline panic. The display audit is closed;
+   brightness fade, GPU and vsync remain separate.
