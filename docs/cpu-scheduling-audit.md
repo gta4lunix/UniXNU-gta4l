@@ -94,7 +94,8 @@ Enabling `MAX_CPU_CLUSTERS = 2` (`__ARM_AMP__` / `CONFIG_SCHED_EDGE`) without fi
 - `[S]` `patches/xnu/gta4l-s5z35-cpufreq.patch:177` hooks `gta4l_cpufreq_init()` into `bsd/kern/kern_exec.c:10993` at the start of `load_init_program()`.
 - `[H]` `porting.toml:50` records that the bootloader leaves the Cortex-A73 cluster (`cpu4..7`) at `300 MHz`, whereas `gta4l-cpufreq=1` raises clusters to `1804.8 MHz` / `2016 MHz` and reduces time-to-first-frame from `453 s` to `348 s`.
 - `[C]` The call is the first statement of `load_init_program()`, so kernel bootstrap, SMP secondary bring-up, IOKit probe, eMMC initialization, VerifiedRoot SHA-256 verification and the APFS mounts all run before the clock write. At `initCPU` the A53s are at 1305 MHz and the A73s at 300 MHz `[H]`; the A53s carry most early work (Finding 1), so the 300 MHz penalty applies to spill and to A73-bound work, not to the whole boot. The old "`6.72x`" figure assumed all early work ran on A73 and is withdrawn.
-- `[C]` Moving cluster clock initialization earlier in kernel/platform bring-up (as soon as IOMFB/RPMh/APCS MMIO is mappable, before IOKit storage + VerifiedRoot hashing) eliminates `300 MHz` A73 execution across early boot.
+- `[C]` Moving cluster clock initialization earlier in kernel/platform bring-up (as soon as IOMFB/RPMh/APCS MMIO is mappable, before IOKit storage + VerifiedRoot hashing) would eliminate `300 MHz` A73 execution across early boot, but the first attempt failed on hardware.
+- `[H]` Rung 1 attempt (2026-12-06): moving the call to the top of `bsd_init` stalled the architectural counter; the eMMC probe panicked at `Gta4lEmmcPlatform.c:196` with "generic counter stalled". Moving it after `sheng_pmgr` and the eMMC probe still stalled the counter. The move was reverted; the call stays at `load_init_program` and the low-clock window remains open.
 
 ---
 
@@ -172,7 +173,7 @@ Enabling `MAX_CPU_CLUSTERS = 2` (`__ARM_AMP__` / `CONFIG_SCHED_EDGE`) without fi
    - Gate/replace `125 Hz` (`8 ms`) Himax touch polling and `100 Hz` (`10 ms`) button polling with GPIO/IRQ wakeups (or lengthen idle/suspend backoff intervals when display/input is quiescent).
 
 3. **Rung 3 — Quick Win Big-Core Preference on Homogeneous Clutch (Finding 1 mitigation):**
-   - Call `sched_perfcontrol_edge_cpu_rotation_bitmasks_set(0, 0xF0, 0)` (`thread_group.c:1336`; the symbol is in the release kernel) so the preferred mask favors `cpu4..cpu7` without hand-editing `pset`. The direct `pset->perfcontrol_cpu_preferred_bitmask = 0xF0` write remains the fallback if the setter is gated.
+   - In the non-Edge build `sched_perfcontrol_edge_cpu_rotation_bitmasks_set()` is a **no-op stub** (`thread_group.c:1380`, `#else CONFIG_SCHED_EDGE`); the symbol is present but does nothing. Make that stub functional or write `pset->perfcontrol_cpu_preferred_bitmask = 0xF0` directly. The symbol existing in `kernel.macho` is not proof the setter works.
    - `choose_processor()` (`sched_prim.c:5110`) then picks an A73 for `1..4`-thread interactive bursts instead of `lsb_first` (`cpu0`, A53). Compare against the H7 baseline with `ready=`, the `c=` spread and UI responsiveness before changing cluster compilation flags.
 
 4. **Rung 4 — Full XNU `CONFIG_SCHED_EDGE` (`__ARM_AMP__`) Bring-Up (Finding 2A–2F):**
