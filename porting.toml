@@ -164,7 +164,7 @@ evidence = [
 id = "display"
 status = "device-verified"
 components = ["GopFramebuffer"]
-paths = ["package/Gta4lLegacyDisplay*", "package/Gta4lHandoffAudit*", "patches/xnu/gta4l-legacy-display-panic.patch", "patches/xnu/gta4l-s5z20-*", "patches/xnu/gta4l-s5z25-*", "patches/xnu/gta4l-handoff-audit.patch", "scripts/*legacy-display*", "scripts/*display*", "scripts/*handoff-audit*"]
+paths = ["package/Gta4lLegacyDisplay*", "package/Gta4lHandoffAudit*", "package/Gta4lBacklight.cpp", "package/Gta4lDsiBrightness.c", "patches/xnu/gta4l-legacy-display-panic.patch", "patches/xnu/gta4l-s5z20-*", "patches/xnu/gta4l-s5z25-*", "patches/xnu/gta4l-handoff-audit.patch", "scripts/*legacy-display*", "scripts/*display*", "scripts/*handoff-audit*"]
 inputs = ["Bootloader-lit simple framebuffer at 0x5c000000, 1200x2000, stride 4800, a8r8g8b8; no MDSS, DSI, panel or backlight driver.", "A Legacy display reference (board kernel and QEMU metaclass stop) qualifies the original IOMobileGraphicsFamily addresses."]
 configuration = ["board.toml fb-base=0x5c000000, fb-width=1200, fb-height=2000, fb-stride=4800, panel-rot=270; CONFIG_XNU_NATIVE_LEGACY_DISPLAY with libNativeLegacyDisplay.late.a."]
 procedure = ["Build the Legacy display archive against the reference, check the final kernel with scripts/check-gta4l-legacy-display.py, then boot."]
