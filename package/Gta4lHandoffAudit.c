@@ -1,24 +1,35 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * gta4l read-only handoff audit. See Gta4lHandoffAudit.h and
- * docs/buttons-audit.md, docs/brightness-audit.md.
+ * gta4l read-only handoff audit and PM6125 button poll.
+ *
+ * Two modes share one SPMI observer reader:
+ *
+ *   - gta4l-handoff-audit=1: the one-shot diagnostic from
+ *     docs/buttons-audit.md and docs/brightness-audit.md. It snapshots the
+ *     DSI/MDSS/clock registers, polls the key statuses for 20 s, and panics
+ *     with the result.
+ *   - gta4l-buttons-hid=1: a debounced poll thread that starts only after
+ *     NativeHidInput installs its report-2 sink. It calls the sink with the
+ *     HID mask on every press/release and never writes a PMIC register.
  *
  * The only MMIO store in this file is the SPMI observer command word. Every
  * PMIC access is a read transaction; every DSI, PHY, MDSS and clock access is
- * a load. The probe is called once from bsd_init, before XNU changes display
- * or PMIC state, and panics with the captured values so the RAM-only result
- * needs no persistent storage.
+ * a load. The diagnostic mode is called from bsd_init; the HID mode starts
+ * from the HID device's start path.
  */
 #include <sys/types.h>
 #include <pexpert/pexpert.h>
 #include <machine/machine_routines.h>
 #include <kern/debug.h>
+#include <kern/thread.h>
 
 #include "Gta4lHandoffAudit.h"
 
 void gta4l_handoff_audit_run(void);
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern void IODelay(unsigned int microseconds);
+extern void IOSleep(unsigned int milliseconds);
+extern void thread_terminate(thread_t thread);
 
 static int gta4l_handoff_audit_ran;
 static uint16_t gta4l_apid_map[4096];
@@ -31,6 +42,12 @@ struct gta4l_spmi {
 	uint32_t map_offset;
 	uint32_t apid_stride;
 };
+
+static struct gta4l_spmi gta4l_spmi_ctx;
+static int gta4l_spmi_ready;
+static int gta4l_buttons_launched;
+static gta4l_buttons_callback gta4l_buttons_callback_fn;
+volatile uint32_t gta4l_buttons_state[4];
 
 static inline uint32_t
 gta4l_read32(uintptr_t base, uint32_t offset)
@@ -84,7 +101,7 @@ gta4l_spmi_init(struct gta4l_spmi *spmi)
 }
 
 static int
-gta4l_spmi_read8(struct gta4l_spmi *spmi, uint16_t address)
+gta4l_spmi_read8(uint16_t address)
 {
 	uint16_t ppid = (uint16_t)((address >> 8) & 0xffu);
 	uint16_t apid = gta4l_apid_map[ppid];
@@ -93,10 +110,10 @@ gta4l_spmi_read8(struct gta4l_spmi *spmi, uint16_t address)
 	uint32_t status = 0;
 	uint32_t i;
 
-	if (apid == GTA4L_SPMI_APID_INVALID) {
+	if (!gta4l_spmi_ready || apid == GTA4L_SPMI_APID_INVALID) {
 		return -1;
 	}
-	channel = spmi->obs + spmi->apid_stride * apid;
+	channel = gta4l_spmi_ctx.obs + gta4l_spmi_ctx.apid_stride * apid;
 	command = (GTA4L_SPMI_CMD_READ << 27) |
 	    ((uint32_t)(address & 0xffu) << 4);
 	/* The only store in this file: the observer read command word. */
@@ -120,6 +137,135 @@ gta4l_spmi_read8(struct gta4l_spmi *spmi, uint16_t address)
 	return (int)(gta4l_read32(channel, GTA4L_SPMI_OBS_RDATA0) & 0xffu);
 }
 
+static int
+gta4l_spmi_open(void)
+{
+	uintptr_t core;
+	uintptr_t obs;
+
+	if (gta4l_spmi_ready) {
+		return 1;
+	}
+	core = ml_io_map(GTA4L_SPMI_CORE_BASE, GTA4L_SPMI_CORE_SIZE);
+	obs = ml_io_map(GTA4L_SPMI_OBS_BASE, GTA4L_SPMI_OBS_SIZE);
+	if (core == 0 || obs == 0) {
+		return 0;
+	}
+	gta4l_spmi_ctx.core = (uintptr_t)core;
+	gta4l_spmi_ctx.obs = (uintptr_t)obs;
+	gta4l_spmi_ctx.version = 0;
+	gta4l_spmi_ctx.count = 0;
+	gta4l_spmi_ctx.map_offset = 0;
+	gta4l_spmi_ctx.apid_stride = 0;
+	gta4l_spmi_ready = gta4l_spmi_init(&gta4l_spmi_ctx);
+	return gta4l_spmi_ready;
+}
+
+static uint32_t
+gta4l_buttons_sample(void)
+{
+	int pon = gta4l_spmi_read8(GTA4L_PM6125_PON_STATUS);
+	int gpio = gta4l_spmi_read8(GTA4L_PM6125_GPIO5_STATUS);
+	uint32_t pressed = 0;
+
+	if (pon < 0 || gpio < 0) {
+		return GTA4L_BUTTONS_ERROR;
+	}
+	if (pon & 0x01) {
+		pressed |= GTA4L_BUTTONS_POWER;
+	}
+	if (pon & 0x02) {
+		pressed |= GTA4L_BUTTONS_VOLDOWN;
+	}
+	if ((gpio & 0x01) == 0) {
+		pressed |= GTA4L_BUTTONS_VOLUP;
+	}
+	return pressed;
+}
+
+static uint32_t
+gta4l_buttons_hid_mask(uint32_t pressed)
+{
+	uint32_t mask = 0;
+
+	if (pressed & GTA4L_BUTTONS_POWER) {
+		mask |= GTA4L_BUTTONS_HID_POWER;
+	}
+	if (pressed & GTA4L_BUTTONS_VOLUP) {
+		mask |= GTA4L_BUTTONS_HID_VOLUP;
+	}
+	if (pressed & GTA4L_BUTTONS_VOLDOWN) {
+		mask |= GTA4L_BUTTONS_HID_VOLDOWN;
+	}
+	return mask;
+}
+
+static void
+gta4l_buttons_thread(void *parameter, wait_result_t result)
+{
+	uint32_t candidate = 0;
+	uint32_t stable = 0;
+	uint32_t last = 0;
+
+	(void)parameter;
+	(void)result;
+	if (!gta4l_spmi_open()) {
+		gta4l_buttons_state[1] = 1;
+		thread_terminate(current_thread());
+	}
+	gta4l_buttons_state[0] = 1;
+	for (;;) {
+		uint32_t sample = gta4l_buttons_sample();
+		if (sample == GTA4L_BUTTONS_ERROR) {
+			gta4l_buttons_state[1] = gta4l_buttons_state[1] + 1;
+			IOSleep(GTA4L_BUTTONS_POLL_MS);
+			continue;
+		}
+		if (sample == candidate) {
+			if (stable < 2u) {
+				stable++;
+			}
+		} else {
+			candidate = sample;
+			stable = 1;
+		}
+		if (stable >= 2u && candidate != last) {
+			uint32_t mask = gta4l_buttons_hid_mask(candidate);
+			last = candidate;
+			gta4l_buttons_state[2] = mask;
+			gta4l_buttons_state[3] = gta4l_buttons_state[3] + 1;
+			if (gta4l_buttons_callback_fn != 0) {
+				gta4l_buttons_callback_fn(mask);
+			}
+		}
+		IOSleep(GTA4L_BUTTONS_POLL_MS);
+	}
+}
+
+int
+gta4l_buttons_start(gta4l_buttons_callback callback)
+{
+	int enabled = 0;
+	thread_t thread;
+
+	if (!PE_parse_boot_argn(GTA4L_BUTTONS_HID_ARG, &enabled,
+	    sizeof(enabled)) || enabled != 1) {
+		return 0;
+	}
+	if (gta4l_buttons_launched) {
+		gta4l_buttons_callback_fn = callback;
+		return 1;
+	}
+	gta4l_buttons_callback_fn = callback;
+	gta4l_buttons_launched = 1;
+	if (kernel_thread_start(gta4l_buttons_thread, 0, &thread) !=
+	    KERN_SUCCESS) {
+		gta4l_buttons_state[1] = 1;
+		return 0;
+	}
+	return 1;
+}
+
 static void
 gta4l_snapshot_words(uintptr_t base, uint32_t *words)
 {
@@ -133,13 +279,10 @@ void
 gta4l_handoff_audit_run(void)
 {
 	int enabled = 0;
-	uintptr_t spmi_core_map;
-	uintptr_t spmi_obs_map;
 	uintptr_t dsi_map;
 	uintptr_t phy_map;
 	uintptr_t mdss_map;
 	uintptr_t cc_map;
-	struct gta4l_spmi spmi;
 	uint32_t dsi[GTA4L_HANDOFF_WORDS];
 	uint32_t phy[GTA4L_HANDOFF_WORDS];
 	uint32_t mdss[GTA4L_HANDOFF_WORDS];
@@ -189,29 +332,12 @@ gta4l_handoff_audit_run(void)
 		gta4l_snapshot_words((uintptr_t)cc_map, cc);
 	}
 
-	spmi.core = 0;
-	spmi.obs = 0;
-	spmi.version = 0;
-	spmi.count = 0;
-	spmi.map_offset = 0;
-	spmi.apid_stride = 0;
-
-	spmi_core_map = ml_io_map(GTA4L_SPMI_CORE_BASE,
-	    GTA4L_SPMI_CORE_SIZE);
-	spmi_obs_map = ml_io_map(GTA4L_SPMI_OBS_BASE,
-	    GTA4L_SPMI_OBS_SIZE);
-	if (spmi_core_map != 0 && spmi_obs_map != 0) {
-		spmi.core = (uintptr_t)spmi_core_map;
-		spmi.obs = (uintptr_t)spmi_obs_map;
-		spmi_ok = gta4l_spmi_init(&spmi);
-	}
-
+	spmi_ok = gta4l_spmi_open();
 	if (spmi_ok) {
 		for (sample = 0; sample < GTA4L_HANDOFF_POLL_SAMPLES; sample++) {
 			uint32_t pressed = 0;
-			pon = gta4l_spmi_read8(&spmi, GTA4L_PM6125_PON_STATUS);
-			gpio = gta4l_spmi_read8(&spmi,
-			    GTA4L_PM6125_GPIO5_STATUS);
+			pon = gta4l_spmi_read8(GTA4L_PM6125_PON_STATUS);
+			gpio = gta4l_spmi_read8(GTA4L_PM6125_GPIO5_STATUS);
 			if (pon < 0 || gpio < 0) {
 				errors++;
 			} else {
@@ -250,7 +376,8 @@ gta4l_handoff_audit_run(void)
 	    "PHY  %08x %08x %08x %08x %08x %08x %08x %08x\n"
 	    "MDSS %08x %08x %08x %08x %08x %08x %08x %08x\n"
 	    "CC   %08x %08x %08x %08x %08x %08x %08x %08x",
-	    spmi_ok, (unsigned int)spmi.version, (unsigned int)spmi.count,
+	    spmi_ok, (unsigned int)gta4l_spmi_ctx.version,
+	    (unsigned int)gta4l_spmi_ctx.count,
 	    pon < 0 ? 0xffu : (unsigned int)pon,
 	    gpio < 0 ? 0xffu : (unsigned int)gpio,
 	    (unsigned int)press[0], (unsigned int)release[0],

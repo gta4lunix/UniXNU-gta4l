@@ -21,6 +21,7 @@
 #define GTA4L_HANDOFF_AUDIT_H
 
 #define GTA4L_HANDOFF_AUDIT_ARG "gta4l-handoff-audit"
+#define GTA4L_BUTTONS_HID_ARG "gta4l-buttons-hid"
 
 /* SPMI PMIC arbiter and observer windows (SM6115). */
 #define GTA4L_SPMI_CORE_BASE 0x01c40000u
@@ -65,9 +66,28 @@
 /* Snapshot width: the first eight words of each block. */
 #define GTA4L_HANDOFF_WORDS 8u
 
-/* How long the button poll runs: 50 ms x 400 = 20 s. */
+/* How long the diagnostic button poll runs: 50 ms x 400 = 20 s. */
 #define GTA4L_HANDOFF_POLL_SAMPLES 400u
 #define GTA4L_HANDOFF_POLL_US 50000u
+
+/* Debounced HID poll: 10 ms sample, two equal samples to accept a change. */
+#define GTA4L_BUTTONS_POLL_MS 10u
+#define GTA4L_BUTTONS_POWER (1u << 0)
+#define GTA4L_BUTTONS_VOLDOWN (1u << 1)
+#define GTA4L_BUTTONS_VOLUP (1u << 2)
+#define GTA4L_BUTTONS_ERROR 0x80000000u
+/* NativeHidInput report 2: bit 1 Power, bit 2 Volume Increment,
+ * bit 3 Volume Decrement; bit 0 Menu is masked by buttonsAction. */
+#define GTA4L_BUTTONS_HID_POWER (1u << 1)
+#define GTA4L_BUTTONS_HID_VOLUP (1u << 2)
+#define GTA4L_BUTTONS_HID_VOLDOWN (1u << 3)
+
+typedef void (*gta4l_buttons_callback)(uint32_t hid_mask);
+
+/* [0] thread started, [1] read errors, [2] last HID mask, [3] reports. */
+extern volatile uint32_t gta4l_buttons_state[4];
+
+int gta4l_buttons_start(gta4l_buttons_callback callback);
 
 void gta4l_handoff_audit_run(void);
 

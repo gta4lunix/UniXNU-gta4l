@@ -62,7 +62,10 @@ def validate(header_text, source_text):
     assert 'GTA4L_SPMI_OBS_CMD' in store, store
     assert 'channel' in store, store
 
-    assert code.index('PE_parse_boot_argn') < code.index('ml_io_map(GTA4L_SPMI_CORE_BASE')
+    run = code[code.index('gta4l_handoff_audit_run(void)\n{'):]
+    assert run.index('PE_parse_boot_argn') < run.index('gta4l_spmi_open()')
+    start = code[code.index('gta4l_buttons_start('):]
+    assert start.index('PE_parse_boot_argn') < start.index('gta4l_buttons_launched')
 
     # Reject raw MMIO stores and arbitrary write helpers; the one
     # gta4l_write32 call above is the only permitted store.
