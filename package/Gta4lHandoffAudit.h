@@ -115,7 +115,16 @@ extern volatile uint32_t gta4l_buttons_state[4];
 int gta4l_buttons_start(gta4l_buttons_callback callback);
 
 /* Proven DCS 0x51 backend used by the test and the backlight service. */
+#define GTA4L_DSI_PANEL_OFF 0x28u
+#define GTA4L_DSI_SLEEP_IN 0x10u
+#define GTA4L_DSI_SLEEP_OUT 0x11u
+#define GTA4L_DSI_DISPLAY_ON 0x29u
+#define GTA4L_DSI_OFF_WAIT_MS 20u
+#define GTA4L_DSI_SLEEP_WAIT_MS 70u
+#define GTA4L_DSI_WAKE_WAIT_MS 120u
+#define GTA4L_DSI_ON_WAIT_MS 20u
 int gta4l_dsi_set_brightness(uint32_t dbv);
+int gta4l_dsi_send_short(uint8_t command);
 extern volatile uint32_t gta4l_dsi_bright_state[8];
 void gta4l_backlight_start(void);
 

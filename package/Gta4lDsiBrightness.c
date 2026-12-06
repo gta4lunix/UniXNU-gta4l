@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * gta4l DSI6G panel-brightness backend.
+ * gta4l DSI6G panel command backend.
  *
- * gta4l_dsi_set_brightness() is the proven DCS 0x51 command-DMA path: it
- * preserves and restores the DSI control/DMA/trigger/clock registers, writes
- * one 39 51 <dbv hi> <dbv lo> packet, and returns whether the command
- * completed. The test mode calls it for 0x03ff, holds 3 s, then restores
- * 0x07ff and panics with the command state. The backlight service calls it
- * for the OS slider.
+ * gta4l_dsi_set_brightness() sends the proven DCS 0x51 long write.
+ * gta4l_dsi_send_short() sends a DCS short write with no parameters, used for
+ * panel sleep/wake (0x28/0x10 and 0x11/0x29). Both preserve and restore the
+ * DSI control/DMA/trigger/clock registers and return whether the command
+ * completed. The test mode holds 0x03ff for 3 s, restores 0x07ff and panics
+ * with the command state; the backlight service uses the same backend.
  */
 #include <sys/types.h>
 #include <pexpert/pexpert.h>
@@ -53,30 +53,18 @@ gta4l_dsi_open(void)
 }
 
 static uint32_t
-gta4l_dsi_packet_word1(uint32_t dbv)
+gta4l_dsi_bright_word1(uint32_t dbv)
 {
 	return 0xff000000u | ((dbv & 0xffu) << 16) |
 	    (((dbv >> 8) & 0xffu) << 8) | 0x51u;
 }
 
-static void
-gta4l_dsi_packet_write(uintptr_t packet, uint32_t dbv)
-{
-	uint32_t *words = (uint32_t *)packet;
-
-	words[0] = 0xc0390003u; /* WC=3, DCS long write, last, long */
-	words[1] = gta4l_dsi_packet_word1(dbv);
-	words[2] = 0xffffffffu;
-	words[3] = 0xffffffffu;
-	FlushPoC_DcacheRegion((vm_offset_t)packet, GTA4L_DSI_PACKET_SIZE);
-	__asm__ volatile("dsb sy" ::: "memory");
-}
-
-int
-gta4l_dsi_set_brightness(uint32_t dbv)
+static int
+gta4l_dsi_send(uint32_t word0, uint32_t word1, uint32_t len)
 {
 	uintptr_t dsi;
 	uintptr_t packet;
+	uint32_t *words;
 	uint32_t saved_ctrl;
 	uint32_t saved_dma;
 	uint32_t saved_cfg0;
@@ -96,6 +84,13 @@ gta4l_dsi_set_brightness(uint32_t dbv)
 	}
 	dsi = gta4l_dsi_base;
 	packet = gta4l_dsi_packet;
+	words = (uint32_t *)packet;
+	words[0] = word0;
+	words[1] = word1;
+	words[2] = 0xffffffffu;
+	words[3] = 0xffffffffu;
+	FlushPoC_DcacheRegion((vm_offset_t)packet, GTA4L_DSI_PACKET_SIZE);
+	__asm__ volatile("dsb sy" ::: "memory");
 
 	saved_ctrl = gta4l_dsi_read32(dsi, GTA4L_DSI_CTRL);
 	saved_dma = gta4l_dsi_read32(dsi, GTA4L_DSI_CMD_DMA_CTRL);
@@ -118,12 +113,11 @@ gta4l_dsi_set_brightness(uint32_t dbv)
 	gta4l_dsi_write32(dsi, GTA4L_DSI_INTR_CTRL,
 	    saved_intr | GTA4L_DSI_CMD_MASK_DONE);
 
-	gta4l_dsi_packet_write(packet, dbv);
 	intr = gta4l_dsi_read32(dsi, GTA4L_DSI_INTR_CTRL);
 	gta4l_dsi_write32(dsi, GTA4L_DSI_INTR_CTRL,
 	    intr | GTA4L_DSI_CMD_DONE);
 	gta4l_dsi_write32(dsi, GTA4L_DSI_DMA_BASE, GTA4L_DSI_PACKET_PHYS);
-	gta4l_dsi_write32(dsi, GTA4L_DSI_DMA_LEN, 8u);
+	gta4l_dsi_write32(dsi, GTA4L_DSI_DMA_LEN, len);
 	gta4l_dsi_write32(dsi, GTA4L_DSI_TRIG_DMA, 1u);
 	__asm__ volatile("dsb sy" ::: "memory");
 
@@ -155,6 +149,20 @@ gta4l_dsi_set_brightness(uint32_t dbv)
 	gta4l_dsi_write32(dsi, GTA4L_DSI_CLK_CTRL, saved_clk);
 	__asm__ volatile("dsb sy" ::: "memory");
 	return done;
+}
+
+int
+gta4l_dsi_set_brightness(uint32_t dbv)
+{
+	return gta4l_dsi_send(0xc0390003u, gta4l_dsi_bright_word1(dbv), 8u);
+}
+
+int
+gta4l_dsi_send_short(uint8_t command)
+{
+	uint32_t word0 = (uint32_t)command | (0x05u << 16) | (0x80u << 24);
+
+	return gta4l_dsi_send(word0, 0xffffffffu, 4u);
 }
 
 void
