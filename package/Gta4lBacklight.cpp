@@ -184,9 +184,13 @@ Gta4lBacklight::setProperties(OSObject *properties)
 	requests++;
 	gta4l_backlight_state[1] = requests;
 	gta4l_backlight_state[2] = target;
-	if (timer) {
-		timer->setTimeoutUS(1);
-	}
+	lastDone = (uint32_t)gta4l_dsi_set_brightness(target);
+	gta4l_backlight_state[3] = lastDone;
+	gta4l_backlight_state[4] = gta4l_backlight_state[4] + 1;
+	gta4l_backlight_state[5] = gta4l_dsi_bright_state[0];
+	gta4l_backlight_state[6] = gta4l_dsi_bright_state[1];
+	gta4l_backlight_state[7] = gta4l_dsi_bright_state[2];
+	publish(target);
 	return kIOReturnSuccess;
 }
 
