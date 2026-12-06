@@ -111,8 +111,8 @@ Enabling `MAX_CPU_CLUSTERS = 2` (`__ARM_AMP__` / `CONFIG_SCHED_EDGE`) without fi
 
 - **4b — `225 Hz` continuous idle polling & `thread_t` reference leak (`[S]` `package/Gta4lHimaxTouch.c:98, 986–1005`, `package/Gta4lHandoffAudit.c:204–266`, `package/Gta4lHandoffAudit.h:100`):**
   - `Gta4lHimaxTouch.c` polls touch at `GTA4L_TOUCH_POLL_MS = 8u` (`125 Hz`) when `gta4l-touch-poll=1` is active, and performs a full idle SPI packet read every `~96 ms` (`10.4 Hz`).
-  - `Gta4lHandoffAudit.c:204–266` polls buttons at `GTA4L_BUTTONS_POLL_MS = 10u` (`100 Hz`) when `gta4l-buttons-hid=1` is set (present in the release args).
-  - Combined steady-state idle wakeup rate on CPU/timer subsystem = **`225 Hz`** continuously (125 + 100; the idle SPI read is inside the 125 Hz loop, not an extra rate), preventing sustained `wfi` quiescence.
+  - `Gta4lHandoffAudit.c:204–266` polls buttons at `GTA4L_BUTTONS_POLL_MS = 20u` (`50 Hz`) when `gta4l-buttons-hid=1` is set. The 10u/100 Hz value was the pre-Rung-2 baseline.
+  - Combined steady-state idle wakeup rate on CPU/timer subsystem is **`175 Hz`** after Rung 2 (125 + 50; the idle SPI read is inside the 125 Hz loop, not an extra rate); the pre-Rung-2 baseline was 225 Hz.
   - Additionally, `Gta4lHandoffAudit.c:261–266` creates the buttons poll kernel thread with `kernel_thread_start(...)` without calling `thread_deallocate(thread)` afterwards, leaking a `thread_t` reference.
 
 - **4c — Dead backlight timer and one one-shot `OSNumber` leak (`[S]` `package/Gta4lBacklight.cpp:101–120, 166`):**
