@@ -166,6 +166,8 @@ extern volatile int native_touch_ids[12];
 extern volatile int native_touch_xs[12];
 extern volatile int native_touch_ys[12];
 extern void gta4l_touch_notify(void);
+extern void gta4l_emmc_userdata_bounds(uint64_t *first_lba,
+    uint64_t *blocks, uint32_t *valid);
 
 static uint32_t
 nt_read32(vm_offset_t base, uint32_t offset)
@@ -959,6 +961,44 @@ gta4l_novatek_probe_line(char *out, unsigned int size)
 	memcpy(out + used, " frame=", 7);
 	used += 7u;
 	out[used++] = (char)('0' + (frame & 1u));
+	{
+		uint64_t first_lba = 0u;
+		uint64_t blocks = 0u;
+		uint32_t valid = 0u;
+		char digits[21];
+		uint32_t at = 0u;
+
+		gta4l_emmc_userdata_bounds(&first_lba, &blocks, &valid);
+		memcpy(out + used, " gpt=", 5);
+		used += 5u;
+		if (first_lba == 0u) {
+			out[used++] = '0';
+		} else {
+			while ((first_lba != 0u) && (at < sizeof(digits))) {
+				digits[at++] = (char)('0' + (first_lba % 10u));
+				first_lba /= 10u;
+			}
+			while (at > 0u) {
+				out[used++] = digits[--at];
+			}
+		}
+		out[used++] = '+';
+		at = 0u;
+		if (blocks == 0u) {
+			out[used++] = '0';
+		} else {
+			while ((blocks != 0u) && (at < sizeof(digits))) {
+				digits[at++] = (char)('0' + (blocks % 10u));
+				blocks /= 10u;
+			}
+			while (at > 0u) {
+				out[used++] = digits[--at];
+			}
+		}
+		memcpy(out + used, " v=", 3);
+		used += 3u;
+		out[used++] = (char)('0' + (valid & 1u));
+	}
 	out[used] = 0;
 	return 1;
 }

@@ -144,7 +144,10 @@ every 16 ms and publish contacts through the same HID ring as the Himax glue.
 It is built from `package/Gta4lNovatekTouch.c` and the pure decoder in
 `package/Gta4lNovatekFrame.h`; `scripts/test-gta4l-novatek-touch.py` pins the
 frame decode and the controller sequence on the host. No Novatek unit has run
-it yet, and each panel image must be collected first. A firmware blob can be
+it yet, and each panel image must be collected first. With
+`gta4l-emmc-gpt-line=1` the eMMC path stops after GPT discovery instead of
+panicking, and the diagnostic line appends `gpt=<first>+<blocks> v=<0|1>`, so
+one boot reports both the userdata bounds and the touch result. A firmware blob can be
 validated on the host before any image:
 
 ```sh

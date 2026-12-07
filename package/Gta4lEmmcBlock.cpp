@@ -1561,6 +1561,9 @@ private:
 	uint64_t userdataFirstLba = 0;
 	uint64_t userdataBlocks = 0;
 	bool userdataValid = false;
+	/* gta4l-emmc-gpt-line=1 leaves the windows path after discovery so a
+	 * later diagnostic can report the bounds without a panic here. */
+	bool gptLineExit = false;
 	/* Last failing step of discoverUserdata(), for gta4l-emmc-gpt=1. */
 	uint32_t userdataStage = 0;
 	bool chunkedMode = false;
@@ -12153,6 +12156,25 @@ Gta4lEmmcBlock::windowsHashEdge(IOMedia *media, uint64_t offset,
 	return true;
 }
 
+static volatile uint64_t g_userdata_first_lba;
+static volatile uint64_t g_userdata_blocks;
+static volatile uint32_t g_userdata_valid;
+
+extern "C" void
+gta4l_emmc_userdata_bounds(uint64_t *first_lba, uint64_t *blocks,
+    uint32_t *valid)
+{
+	if (first_lba != nullptr) {
+		*first_lba = g_userdata_first_lba;
+	}
+	if (blocks != nullptr) {
+		*blocks = g_userdata_blocks;
+	}
+	if (valid != nullptr) {
+		*valid = g_userdata_valid;
+	}
+}
+
 bool
 Gta4lEmmcBlock::discoverUserdata(void)
 {
@@ -12174,11 +12196,17 @@ Gta4lEmmcBlock::discoverUserdata(void)
 	userdataFirstLba = 0;
 	userdataBlocks = 0;
 	userdataStage = 0;
+	g_userdata_valid = 0u;
+	g_userdata_first_lba = 0u;
+	g_userdata_blocks = 0u;
 #ifdef GTA4L_EMMC_BLOCK_HOST_TEST
 	if (gta4l_test_userdata_override != 0) {
 		userdataFirstLba = gta4l_test_userdata_first_lba;
 		userdataBlocks = gta4l_test_userdata_blocks;
 		userdataValid = true;
+		g_userdata_first_lba = userdataFirstLba;
+		g_userdata_blocks = userdataBlocks;
+		g_userdata_valid = 1u;
 		return true;
 	}
 #endif
@@ -12271,6 +12299,9 @@ Gta4lEmmcBlock::discoverUserdata(void)
 	userdataBlocks = blocks;
 	userdataStage = 0;
 	userdataValid = true;
+	g_userdata_first_lba = userdataFirstLba;
+	g_userdata_blocks = userdataBlocks;
+	g_userdata_valid = 1u;
 	IOLog("GTA4L-EMMC GPT: userdata=%llu+%llu slots=%u used=%u\n",
 	    (unsigned long long)userdataFirstLba,
 	    (unsigned long long)userdataBlocks, gpt->slots, gpt->used);
@@ -12302,7 +12333,9 @@ Gta4lEmmcBlock::waitUserdataMedia(uint32_t *count, uint32_t *waitedMs,
 	uint32_t partWaited = 0;
 	uint32_t writable;
 	uint32_t gptProbeValue = 0u;
+	uint32_t gptLineValue = 0u;
 	bool gptProbe;
+	bool gptLine;
 	bool discovered;
 	uint64_t wholeSize;
 
@@ -12311,6 +12344,8 @@ Gta4lEmmcBlock::waitUserdataMedia(uint32_t *count, uint32_t *waitedMs,
 	*reason = GTA4L_EMMC_BLOCK_WINDOWS_REASON_NONE;
 	gptProbe = PE_parse_boot_argn("gta4l-emmc-gpt", &gptProbeValue,
 	    sizeof(gptProbeValue)) && (gptProbeValue == 1u);
+	gptLine = PE_parse_boot_argn("gta4l-emmc-gpt-line", &gptLineValue,
+	    sizeof(gptLineValue)) && (gptLineValue == 1u);
 	if (gate == nullptr) {
 		*reason = GTA4L_EMMC_BLOCK_WINDOWS_REASON_MEDIA;
 		return nullptr;
@@ -12379,6 +12414,13 @@ Gta4lEmmcBlock::waitUserdataMedia(uint32_t *count, uint32_t *waitedMs,
 	IOLockLock(gate);
 	discovered = discoverUserdata();
 	IOLockUnlock(gate);
+	if (gptLine) {
+		/* Discovery only: a later diagnostic reports the bounds. */
+		gptLineExit = true;
+		*reason = GTA4L_EMMC_BLOCK_WINDOWS_REASON_NONE;
+		*waitedMs = waited;
+		return nullptr;
+	}
 	if (gptProbe) {
 		/* Stop on the GPT alone: a wiped or Android userdata still has
 		 * the partition, and this personality must not need an
@@ -12468,6 +12510,7 @@ Gta4lEmmcBlock::runWindows()
 	uint32_t dmaActive = 0u;
 	bool readTimed = false;
 
+	gptLineExit = false;
 	bzero(volumeUuid, sizeof(volumeUuid));
 	bzero(systemVolumeUuid, sizeof(systemVolumeUuid));
 	bzero(&parsed, sizeof(parsed));
@@ -12568,6 +12611,9 @@ Gta4lEmmcBlock::runWindows()
 	report.windows_match_count = count;
 	report.windows_partition_wait_ms = partWaited;
 	IOLockUnlock(reportLock);
+	if (gptLineExit) {
+		goto done;
+	}
 	if ((media == nullptr) || (count != 1u)) {
 		if (reason == GTA4L_EMMC_BLOCK_WINDOWS_REASON_NONE) {
 			reason = GTA4L_EMMC_BLOCK_WINDOWS_REASON_MEDIA;
@@ -12871,6 +12917,9 @@ done:
 		    __ATOMIC_RELAXED);
 #endif
 		(void)logStart();
+		return false;
+	}
+	if (gptLineExit) {
 		return false;
 	}
 	panicWithReport();
