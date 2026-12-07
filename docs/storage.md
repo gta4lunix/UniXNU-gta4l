@@ -1300,7 +1300,11 @@ The decoder writes `log.log` (text, in sequence order) and `log.json`
 header is an error, never an empty success.
 
 The release payload does not set `gta4l-log=1`; add it with `--kernel-arg` to
-one diagnostic payload build when a boot needs a persistent log.
+one diagnostic payload build when a boot needs a persistent log. The first
+diagnostic boot (kernel `6584abf1`, BOOT `1a34e7e6`) wrote generation 1:
+212 blocks, 233,528 bytes, no holes or torn blocks, carrying `dmesg` from
+25.9 s to 513.0 s; the decoder, the manifest, both vroots and every protected
+partition matched afterwards.
 
 ## TWRP APFS access
 
