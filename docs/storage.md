@@ -1275,13 +1275,13 @@ A boot reads both header slots, picks the newest valid generation and writes
 the next one to the other slot. Data blocks carry that generation, a
 monotonic sequence number, the `msgbuf` offset of their first byte and a
 CRC32. The writer starts at the first retained text byte, flushes only new
-bytes every 2 s through the same gate-protected ADMA2 4 KiB slot path as the
-Data store, and keeps its own failure latch: a log write failure never closes
-the Data store. If `msgbuf` wraps past the retained window the writer keeps
-the newest bytes ending at `msg_bufx`, never the oldest prefix. The
-`gta4l-deadline=` thread flushes once more before it panics; a real panic
-cannot flush because media I/O in panic context is not qualified, so the
-final panic line is only on the panic screen.
+bytes every second through the same gate-protected ADMA2 4 KiB slot path as
+the Data store, and keeps its own failure latch: a log write failure never
+closes the Data store. If `msgbuf` wraps past the retained window the writer
+keeps the newest bytes ending at `msg_bufx`, never the oldest prefix. A
+`gta4l-deadline=` boot therefore keeps the log complete up to the last second
+before the panic; the panic line itself stays screen-only because media I/O
+in panic context is not qualified.
 
 A cache-enabled card or a failing GPT check refuses the window, matching the
 store's media contract. The `GTA4L-LOG:` lines in the log report the

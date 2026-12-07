@@ -3464,8 +3464,6 @@ def check_log_window_source():
     adapter = (device / 'package' / 'Gta4lEmmcBlock.cpp').read_text()
     ring = (device / 'package' / 'Gta4lLogRing.c').read_text()
     header = (device / 'package' / 'Gta4lLogRing.h').read_text()
-    patch = (device / 'patches' / 'xnu'
-             / 'gta4l-owner-root-panic.patch').read_text()
     pull = (device / 'scripts' / 'pull-gta4l-log.sh').read_text()
 
     assert '#include "Gta4lLogRing.h"' in adapter, \
@@ -3496,9 +3494,9 @@ def check_log_window_source():
         'the log module must carry its own ring and CRC'
     assert 'GTA4L_LOG_WINDOW_BLOCKS 4096u' in header, \
         'the window size is pinned'
-    assert 'native_gta4l_log_flush' in patch and \
-        'if (native_gta4l_log_flush != NULL) {' in patch, \
-        'the deadline path must flush the window before panic'
+    assert 'PE_parse_boot_argn("gta4l-deadline"' in adapter and \
+        'GTA4L_LOG_INTERVAL_MS 1000u' in adapter, \
+        'the writer must tick once a second and report the deadline'
     assert 'of=/tmp/gta4l-log.bin' in pull and \
         'of=/dev/block' not in pull, \
         'the pull script must never write a block device'

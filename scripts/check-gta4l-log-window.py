@@ -22,7 +22,7 @@ import tomllib
 DEVICE = Path(__file__).resolve().parents[1]
 NATIVE_SYMBOLS = ('_gta4l_log_plan_build', '_gta4l_log_sector',
                   '_gta4l_log_chunk_next', '_gta4l_log_header_encode',
-                  '_gta4l_log_block_decode', '_native_gta4l_log_flush')
+                  '_gta4l_log_block_decode')
 
 
 def nm_binary():
@@ -67,11 +67,11 @@ def main():
     if missing:
         blame.append('kernel misses ' + ', '.join(missing))
 
-    source = (args.tree / 'bsd/kern/kern_exec.c')
-    text = source.read_text() if source.is_file() else ''
-    if 'native_gta4l_log_flush' not in text:
-        blame.append('deadline path has no log flush')
-    report['deadline_hook'] = 'native_gta4l_log_flush' in text
+    source = (DEVICE / 'package' / 'Gta4lEmmcBlock.cpp').read_text()
+    if ('PE_parse_boot_argn("gta4l-deadline"' not in source or
+            'GTA4L_LOG_INTERVAL_MS 1000u' not in source):
+        blame.append('writer has no one-second deadline tick')
+    report['deadline_tick'] = 'GTA4L_LOG_INTERVAL_MS 1000u' in source
 
     board = tomllib.loads(args.board.read_text())
     boot_args = board.get('payload', {}).get('boot_args', [])
@@ -104,7 +104,7 @@ def main():
         for line in blame:
             print('FAIL ' + line)
         return 1
-    print('PASS log window: symbols, deadline hook, opt-in arguments '
+    print('PASS log window: symbols, deadline tick, opt-in arguments '
           'and geometry')
     return 0
 

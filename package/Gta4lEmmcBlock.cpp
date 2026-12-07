@@ -1546,6 +1546,7 @@ private:
 	bool logStarted = false;
 	bool logFailed = false;
 	volatile bool logArmed = false;
+	uint32_t logDeadline = 0;
 	thread_t logThread = nullptr;
 	struct gta4l_emmc_platform platform;
 	struct gta4l_emmc_host host;
@@ -12842,10 +12843,6 @@ Gta4lEmmcBlock::logStopNow(void)
 	(void)gta4l_log_owner;
 }
 
-extern "C" void
-native_gta4l_log_flush(void)
-{
-}
 #else
 /* The board's persistent Data store: one bounded window inside userdata,
  * owned by the RamBlock overlay and opened only by gta4l-data-persist.
@@ -13612,9 +13609,16 @@ Gta4lEmmcBlock::storeGptCheck(void)
  * the last 4096 4 KiB blocks of userdata, inside the 1024 MiB reserve, and
  * the store plan always ends at the reserve's first block. Writes reuse the
  * qualified ADMA2 4 KiB slot path behind the same controller gate, keep
- * their own failure latch, and never touch storeArmed or storeWriteFailed. */
+ * their own failure latch, and never touch storeArmed or storeWriteFailed.
+ * The flush thread ticks once a second; a gta4l-deadline boot is therefore
+ * complete up to the last second before the panic, and the panic line
+ * itself stays screen-only because panic-context media I/O is not
+ * qualified. */
 
-#define GTA4L_LOG_INTERVAL_MS 2000u
+/* A one-second tick keeps at most the last second of msgbuf out of the
+ * window; the deadline panic reads whatever the last tick wrote because
+ * media I/O in panic context is not qualified. */
+#define GTA4L_LOG_INTERVAL_MS 1000u
 #define GTA4L_LOG_MSGBUF_MAX (1024u * 1024u)
 
 bool
@@ -13778,6 +13782,10 @@ Gta4lEmmcBlock::logStart(void)
 	    (value != 1u)) {
 		return 0;
 	}
+	value = 0u;
+	if (PE_parse_boot_argn("gta4l-deadline", &value, sizeof(value))) {
+		logDeadline = value;
+	}
 	if ((gate == nullptr) || !online || (capacityBlocks == 0u)) {
 		IOLog("GTA4L-LOG: no driver\n");
 		return 0;
@@ -13882,10 +13890,11 @@ Gta4lEmmcBlock::logStart(void)
 	logFailed = false;
 	logArmed = true;
 	gta4l_log_owner = this;
-	IOLog("GTA4L-LOG: gen=%u slot=%u lba=%llu blocks=%u reserve=%u\n",
-	    generation, slot, (unsigned long long)plan.first_lba,
+	IOLog("GTA4L-LOG: gen=%u slot=%u lba=%llu blocks=%u reserve=%u "
+	    "deadline=%u\n", generation, slot,
+	    (unsigned long long)plan.first_lba,
 	    (uint32_t)GTA4L_LOG_WINDOW_BLOCKS,
-	    (uint32_t)GTA4L_EMMC_STORE_RESERVE_BLOCKS);
+	    (uint32_t)GTA4L_EMMC_STORE_RESERVE_BLOCKS, logDeadline);
 	(void)logFlushNow(false);
 	retain();
 	if (kernel_thread_start(&Gta4lEmmcBlock::logEntry, this,
@@ -13948,16 +13957,6 @@ Gta4lEmmcBlock::logEntry(void *context, wait_result_t waitResult)
 		self->release();
 	}
 	thread_terminate(current_thread());
-}
-
-extern "C" void
-native_gta4l_log_flush(void)
-{
-	Gta4lEmmcBlock *owner = gta4l_log_owner;
-
-	if (owner != nullptr) {
-		owner->logFlushNow(false);
-	}
 }
 
 extern volatile uint64_t native_ram_block_bytes;
