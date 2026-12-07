@@ -142,4 +142,8 @@ Step 1 of §7 is implemented on `log/emmc-ring` behind `gta4l-log=1` (off by def
 
 **Evidence.** `scripts/test-gta4l-log-ring.py` checks the reference plan (`first_block=5,729,403`, LBA `61,038,552..61,071,319`), the refusals, the wrap arithmetic, the text start, both codecs, five source mutations, and a synthetic `16 MiB` window that the Python decoder must reproduce with one hole and one torn block. `scripts/check-gta4l-log-window.py` pins the kernel symbols, the deadline hook, the opt-in release arguments and the shared geometry. `docs/storage.md` and `docs/boot-arguments.md` document the run path.
 
-**Open `[U]`.** The diagnostic boot (`gta4l-log=1 gta4l-deadline=480`), the first live window pull, the decode, and the protected-region close-out have not run on hardware. The step-0 read-only check of the window range in TWRP is also pending because no tablet was attached to the audit host.
+**Step 0 `[H]`.** A read-only TWRP session found `userdata` at 5,733,499 4 KiB blocks; the window is blocks 5,729,403..5,733,498 and the store plan ends at block 5,471,355, so the regions are 258,048 blocks apart. The last 16 MiB hashed to `080acf35…` and contained zero nonzero bytes before the write.
+
+**Diagnostic image `[H]`.** Kernel `6584abf1`, payload `2d3abe05`, BOOT `1a34e7e6` (85,696,512 bytes), 37/37 preflight, exact-kernel storage audit `6584abf1`. One BOOT-only write with full readback: p69 `d57352be…` → `4e1543bd…`, image region and tail matched, and RECOVERY, EFS, sec_efs, the manifest, both vroots and the still-zero window were unchanged. The tablet was not rebooted; the owner starts the boot.
+
+**Open `[U]`.** The diagnostic boot (`gta4l-log=1 gta4l-deadline=480`), the first live window pull, the decode, and the final protected-region close-out have not run yet.

@@ -74,7 +74,7 @@ def main():
     report['deadline_tick'] = 'GTA4L_LOG_INTERVAL_MS 1000u' in source
 
     board = tomllib.loads(args.board.read_text())
-    boot_args = board.get('payload', {}).get('boot_args', [])
+    boot_args = board.get('payload', {}).get('kernel_args', [])
     enabled = [argument for argument in boot_args
                if re.match(r'^gta4l-log=', argument)]
     report['release_arguments'] = enabled
