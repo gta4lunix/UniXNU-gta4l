@@ -1318,11 +1318,13 @@ before the panic; the panic line itself stays screen-only because media I/O
 in panic context is not qualified.
 
 A cache-enabled card or a failing GPT check refuses the window, matching the
-store's media contract. The window inherits the store's fixed SM-T505N
-`userdata` bounds; `storeVerifyGpt()` refuses a different partition layout
-(the SM-T500 case), so the window cannot be placed by accident. The
-`GTA4L-LOG:` lines in the log report the generation, slot, first LBA and
-every failure.
+store's media contract. `userdata` is found at boot by its GPT name, so the
+same kernel serves the SM-T505N (`userdata` at LBA `0xe7fc00`) and the
+SM-T500 (`0xe74000`) and larger eMMC parts. The check requires both GPT
+copies to agree, exactly one partition named `userdata`, whole-sector
+bounds, and the partition ending on the GPT's last usable sector; anything
+else fails closed instead of writing at a guessed LBA. The `GTA4L-LOG:`
+lines in the log report the generation, slot, first LBA and every failure.
 
 Read it from TWRP (read-only; the script verifies `gta4l` and `*gta4lunix`,
 unmounts Data, dd's the window to `/tmp` and pulls it):

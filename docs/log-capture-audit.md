@@ -80,7 +80,7 @@ On SM-T505N (`gta4l-gpt.bin` + `package/Gta4lEmmcStore.h:34-41`), `userdata` spa
 **Recommendation `[C]`:** Carve a small fixed raw log window (for example `16 MiB` = `4,096` 4 KiB blocks, matching a fraction of the `1,024 MiB` reserve) at a fixed offset inside `userdata`'s tail reserve, strictly above `storePlan.last_lba` and verified by `storeVerifyGpt()`.
 - Preserves the `userdata`-only media boundary (never touches Samsung partitions).
 - Leaves >1,000 MiB of tail reserve free and stays completely disjoint from `SHNGROOT` and `SHNGDATA`.
-- Avoids depending on SM-T505N vs SM-T500 hardcoded LBAs once derived relative to `partition_first_lba` / `partition_last_lba` (or once dynamic GPT `userdata` discovery lands).
+- Avoids depending on SM-T505N vs SM-T500 hardcoded LBAs once derived relative to `partition_first_lba` / `partition_last_lba`; the merged driver now discovers `userdata` by its GPT name and gates on the partition ending at the last usable sector, so the window and the store follow the live layout on both models `[S]`.
 - **`ramoops` is not a complement:** the live check closed the retention question with DRAM bit-rot after a cold power-cycle, so the eMMC window is the only trustworthy path `[H]`.
 
 ### 5.3 Kernel writer design aligned with `log-capture.md §4` (`[S]`/`[C]`)

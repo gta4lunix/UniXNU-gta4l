@@ -1279,6 +1279,7 @@ public:
 	IOLock *storeGate(void) const { return gate; }
 	int storeSync(void);
 	unsigned storeGptCheck(void);
+	bool discoverUserdata(void);
 	bool storeVerifyGpt(void);
 	void runScratch(void);
 
@@ -1554,6 +1555,12 @@ private:
 	uint32_t requestKernelBytes = 0;
 	uint8_t *chunk = nullptr;
 	uint32_t capacityBlocks = 0;
+	/* Live userdata bounds from the verified GPT, in 512-byte sectors.
+	 * Zero until discoverUserdata() accepts the table. The SM-T505N
+	 * constants in the header are only the host test fixture. */
+	uint64_t userdataFirstLba = 0;
+	uint64_t userdataBlocks = 0;
+	bool userdataValid = false;
 	bool chunkedMode = false;
 	volatile bool online = false;
 	volatile bool reportCancel = false;
@@ -12144,6 +12151,137 @@ Gta4lEmmcBlock::windowsHashEdge(IOMedia *media, uint64_t offset,
 	return true;
 }
 
+bool
+Gta4lEmmcBlock::discoverUserdata(void)
+{
+	uint8_t pmbr[GTA4L_EMMC_BLOCK_BYTES];
+	uint8_t header[GTA4L_EMMC_BLOCK_BYTES];
+	uint8_t *array = nullptr;
+	struct gta4l_emmc_block_gpt *gpt = nullptr;
+	struct gta4l_emmc_block_gpt *backup = nullptr;
+	struct gta4l_emmc_block_partmap_media match;
+	uint64_t entry_lba = 0u;
+	uint32_t slots = 0u;
+	uint32_t index;
+	uint32_t arrayBytes = 0u;
+	uint32_t matches = 0u;
+	uint64_t blocks;
+	bool result = false;
+
+	userdataValid = false;
+#ifdef GTA4L_EMMC_BLOCK_HOST_TEST
+	if (gta4l_test_userdata_override != 0) {
+		userdataFirstLba = gta4l_test_userdata_first_lba;
+		userdataBlocks = gta4l_test_userdata_blocks;
+		userdataValid = true;
+		return true;
+	}
+#endif
+	if ((gate == nullptr) || (capacityBlocks == 0u)) {
+		return false;
+	}
+	if ((gta4l_emmc_read_block(&host, 0u, pmbr) != GTA4L_EMMC_OK) ||
+	    (gta4l_emmc_read_block(&host, 1u, header) != GTA4L_EMMC_OK)) {
+		return false;
+	}
+	if ((gta4l_emmc_block_gpt_geometry(header, capacityBlocks, 1,
+	    &entry_lba, &slots) == 0) || (slots == 0u) ||
+	    (slots > GTA4L_EMMC_BLOCK_PARTMAP_MAX_SLOTS)) {
+		return false;
+	}
+	arrayBytes = slots * GTA4L_EMMC_BLOCK_WINDOWS_ENTRY_BYTES;
+	array = (uint8_t *)IOMallocAligned(arrayBytes, PAGE_SIZE);
+	gpt = (struct gta4l_emmc_block_gpt *)IOMalloc(sizeof(*gpt));
+	backup = (struct gta4l_emmc_block_gpt *)IOMalloc(sizeof(*backup));
+	if ((array == nullptr) || (gpt == nullptr) || (backup == nullptr)) {
+		goto out;
+	}
+	bzero(gpt, sizeof(*gpt));
+	bzero(backup, sizeof(*backup));
+	for (index = 0u;
+	    index < arrayBytes / GTA4L_EMMC_BLOCK_BYTES; index++) {
+		if (gta4l_emmc_read_block(&host, entry_lba + index,
+		    array + index * GTA4L_EMMC_BLOCK_BYTES) !=
+		    GTA4L_EMMC_OK) {
+			goto out;
+		}
+	}
+	if (gta4l_emmc_block_gpt_primary(pmbr, header, array,
+	    capacityBlocks, gpt) == 0) {
+		goto out;
+	}
+	if (gta4l_emmc_read_block(&host, (uint64_t)capacityBlocks - 1u,
+	    header) != GTA4L_EMMC_OK) {
+		goto out;
+	}
+	if ((gta4l_emmc_block_gpt_geometry(header, capacityBlocks, 0,
+	    &entry_lba, &slots) == 0) || (slots == 0u) ||
+	    (slots > GTA4L_EMMC_BLOCK_PARTMAP_MAX_SLOTS)) {
+		goto out;
+	}
+	if (slots * GTA4L_EMMC_BLOCK_WINDOWS_ENTRY_BYTES > arrayBytes) {
+		goto out;
+	}
+	for (index = 0u;
+	    index < slots * GTA4L_EMMC_BLOCK_WINDOWS_ENTRY_BYTES /
+	    GTA4L_EMMC_BLOCK_BYTES; index++) {
+		if (gta4l_emmc_read_block(&host, entry_lba + index,
+		    array + index * GTA4L_EMMC_BLOCK_BYTES) !=
+		    GTA4L_EMMC_OK) {
+			goto out;
+		}
+	}
+	if (gta4l_emmc_block_gpt_backup(header, array, capacityBlocks,
+	    gpt, backup) == 0) {
+		goto out;
+	}
+	if ((gpt->pmbr == 0u) || (gpt->hdr == 0u) || (gpt->arr == 0u) ||
+	    (gpt->bak == 0u) || (gpt->xcheck == 0u) ||
+	    (gpt->reason != GTA4L_EMMC_BLOCK_PARTMAP_REASON_NONE)) {
+		goto out;
+	}
+	/* The live layout comes from the table, not from a compile-time
+	 * model: SM-T505N and SM-T500 place userdata's start differently and
+	 * a larger eMMC moves its end. Require one entry with the canonical
+	 * name, whole-block geometry and the partition ending at the GPT's
+	 * last usable sector, which is where the store, its reserve and the
+	 * log window are anchored. */
+	bzero(&match, sizeof(match));
+	if (!gta4l_emmc_block_gpt_find_named(gpt,
+	    GTA4L_EMMC_BLOCK_USERDATA_NAME, &match, &matches) ||
+	    (matches != 1u)) {
+		goto out;
+	}
+	if (gta4l_emmc_block_partmap_media_check(match.base, match.size,
+	    (uint64_t)capacityBlocks * GTA4L_EMMC_BLOCK_BYTES) != 0) {
+		goto out;
+	}
+	blocks = match.size / GTA4L_EMMC_BLOCK_BYTES;
+	if (((match.base / GTA4L_EMMC_BLOCK_BYTES) + blocks - 1u) !=
+	    (uint64_t)gpt->last_usable) {
+		goto out;
+	}
+	userdataFirstLba = match.base / GTA4L_EMMC_BLOCK_BYTES;
+	userdataBlocks = blocks;
+	userdataValid = true;
+	IOLog("GTA4L-EMMC GPT: userdata=%llu+%llu slots=%u used=%u\n",
+	    (unsigned long long)userdataFirstLba,
+	    (unsigned long long)userdataBlocks, gpt->slots, gpt->used);
+	result = true;
+out:
+	if (array != nullptr) {
+		IOFreeAligned(array, arrayBytes);
+	}
+	if (gpt != nullptr) {
+		IOFree(gpt, sizeof(*gpt));
+	}
+	if (backup != nullptr) {
+		IOFree(backup, sizeof(*backup));
+	}
+	return result;
+}
+
+
 IOMedia *
 Gta4lEmmcBlock::waitUserdataMedia(uint32_t *count, uint32_t *waitedMs,
     int32_t *reason)
@@ -12161,6 +12299,10 @@ Gta4lEmmcBlock::waitUserdataMedia(uint32_t *count, uint32_t *waitedMs,
 	*count = 0;
 	*waitedMs = 0;
 	*reason = GTA4L_EMMC_BLOCK_WINDOWS_REASON_NONE;
+	if (gate == nullptr) {
+		*reason = GTA4L_EMMC_BLOCK_WINDOWS_REASON_MEDIA;
+		return nullptr;
+	}
 	wholeSize = (uint64_t)capacityBlocks * GTA4L_EMMC_BLOCK_BYTES;
 	while (waited < GTA4L_EMMC_BLOCK_WINDOWS_WHOLE_WAIT_MS) {
 		if (reportCancel) {
@@ -12219,6 +12361,17 @@ Gta4lEmmcBlock::waitUserdataMedia(uint32_t *count, uint32_t *waitedMs,
 		*waitedMs = waited;
 		return nullptr;
 	}
+	/* The partition is where the verified GPT says userdata is, not a
+	 * compiled-in LBA. The scheme probes the same table through the same
+	 * gate, so this read cannot interleave with its transfer. */
+	IOLockLock(gate);
+	if (!discoverUserdata()) {
+		IOLockUnlock(gate);
+		*reason = GTA4L_EMMC_BLOCK_WINDOWS_REASON_MEDIA;
+		*waitedMs = waited;
+		return nullptr;
+	}
+	IOLockUnlock(gate);
 	while (partWaited < GTA4L_EMMC_BLOCK_WINDOWS_PART_WAIT_MS) {
 		if (reportCancel) {
 			*reason = GTA4L_EMMC_BLOCK_WINDOWS_REASON_CANCEL;
@@ -12226,8 +12379,8 @@ Gta4lEmmcBlock::waitUserdataMedia(uint32_t *count, uint32_t *waitedMs,
 		}
 		*count = 0;
 		found = findPartitionMedia(
-		    GTA4L_EMMC_BLOCK_USERDATA_BASE_BYTES,
-		    GTA4L_EMMC_BLOCK_USERDATA_SIZE_BYTES, count);
+		    userdataFirstLba * GTA4L_EMMC_BLOCK_BYTES,
+		    userdataBlocks * GTA4L_EMMC_BLOCK_BYTES, count);
 		if (*count > 1u) {
 			if (found != nullptr) {
 				found->release();
@@ -12417,7 +12570,7 @@ Gta4lEmmcBlock::runWindows()
 	}
 	(void)gta4l_emmc_block_windows_parse(windowsManifest,
 	    GTA4L_EMMC_BLOCK_WINDOWS_MANIFEST_BYTES,
-	    GTA4L_EMMC_BLOCK_USERDATA_SIZE_BYTES, &parsed);
+	    userdataBlocks * GTA4L_EMMC_BLOCK_BYTES, &parsed);
 	IOLockLock(reportLock);
 	report.windows_valid = parsed.valid;
 	report.windows_reason = parsed.reason;
@@ -12515,7 +12668,7 @@ Gta4lEmmcBlock::runWindows()
 		    !pending[slot]->init(nullptr) ||
 		    !pending[slot]->configureWindow(this,
 		    parsed.window[slot].name,
-		    GTA4L_EMMC_BLOCK_USERDATA_BASE_BYTES +
+		    userdataFirstLba * GTA4L_EMMC_BLOCK_BYTES +
 		    parsed.window[slot].offset,
 		    parsed.window[slot].size) ||
 		    !pending[slot]->attach(this)) {
@@ -12890,7 +13043,6 @@ Gta4lEmmcBlock::storeOpen(uint64_t blocks, uint64_t *firstLba,
 	struct gta4l_emmc_store_geometry geometry;
 	uint8_t ext_csd[GTA4L_EMMC_EXT_CSD_BYTES];
 	uint64_t pages;
-	uint64_t capacity;
 	uint64_t image = 0u;
 	uint32_t valid = 0u;
 	uint32_t published = 0u;
@@ -12947,15 +13099,6 @@ Gta4lEmmcBlock::storeOpen(uint64_t blocks, uint64_t *firstLba,
 		}
 		return 0;
 	}
-	capacity = (uint64_t)capacityBlocks;
-	if (((uint64_t)GTA4L_EMMC_BLOCK_USERDATA_BASE_LBA +
-	    GTA4L_EMMC_BLOCK_USERDATA_BLOCKS) > capacity) {
-		if (why != nullptr) {
-			*why = "geometry";
-		}
-		return 0;
-	}
-
 	IOLockLock(gate);
 	if (storeArmed != 0u) {
 		result = (storeArmed == ramMode) ? 1 : 0;
@@ -13019,10 +13162,8 @@ Gta4lEmmcBlock::storeOpen(uint64_t blocks, uint64_t *firstLba,
 		return 0;
 	}
 	bzero(&geometry, sizeof(geometry));
-	geometry.partition_first_lba = GTA4L_EMMC_BLOCK_USERDATA_BASE_LBA;
-	geometry.partition_last_lba = (uint64_t)
-	    GTA4L_EMMC_BLOCK_USERDATA_BASE_LBA +
-	    GTA4L_EMMC_BLOCK_USERDATA_BLOCKS - 1u;
+	geometry.partition_first_lba = userdataFirstLba;
+	geometry.partition_last_lba = userdataFirstLba + userdataBlocks - 1u;
 	geometry.root_image_bytes = image;
 	geometry.disk_bytes = pages * GTA4L_EMMC_STORE_BLOCK_BYTES;
 	geometry.reserve_blocks = GTA4L_EMMC_STORE_RESERVE_BLOCKS;
@@ -13483,106 +13624,7 @@ Gta4lEmmcBlock::storeSync(void)
 bool
 Gta4lEmmcBlock::storeVerifyGpt(void)
 {
-	uint8_t pmbr[GTA4L_EMMC_BLOCK_BYTES];
-	uint8_t header[GTA4L_EMMC_BLOCK_BYTES];
-	uint8_t *array = nullptr;
-	struct gta4l_emmc_block_gpt *gpt = nullptr;
-	struct gta4l_emmc_block_gpt *backup = nullptr;
-	uint64_t entry_lba = 0u;
-	uint32_t slots = 0u;
-	uint32_t index;
-	uint32_t arrayBytes = 0u;
-	uint32_t found = 0u;
-	bool result = false;
-
-	if ((gate == nullptr) || (capacityBlocks == 0u)) {
-		return false;
-	}
-	if ((gta4l_emmc_read_block(&host, 0u, pmbr) != GTA4L_EMMC_OK) ||
-	    (gta4l_emmc_read_block(&host, 1u, header) != GTA4L_EMMC_OK)) {
-		return false;
-	}
-	if ((gta4l_emmc_block_gpt_geometry(header, capacityBlocks, 1,
-	    &entry_lba, &slots) == 0) || (slots == 0u) ||
-	    (slots > GTA4L_EMMC_BLOCK_PARTMAP_MAX_SLOTS)) {
-		return false;
-	}
-	arrayBytes = slots * GTA4L_EMMC_BLOCK_WINDOWS_ENTRY_BYTES;
-	array = (uint8_t *)IOMallocAligned(arrayBytes, PAGE_SIZE);
-	gpt = (struct gta4l_emmc_block_gpt *)IOMalloc(sizeof(*gpt));
-	backup = (struct gta4l_emmc_block_gpt *)IOMalloc(sizeof(*backup));
-	if ((array == nullptr) || (gpt == nullptr) || (backup == nullptr)) {
-		goto out;
-	}
-	bzero(gpt, sizeof(*gpt));
-	bzero(backup, sizeof(*backup));
-	for (index = 0u;
-	    index < arrayBytes / GTA4L_EMMC_BLOCK_BYTES; index++) {
-		if (gta4l_emmc_read_block(&host, entry_lba + index,
-		    array + index * GTA4L_EMMC_BLOCK_BYTES) !=
-		    GTA4L_EMMC_OK) {
-			goto out;
-		}
-	}
-	if (gta4l_emmc_block_gpt_primary(pmbr, header, array,
-	    capacityBlocks, gpt) == 0) {
-		goto out;
-	}
-	if (gta4l_emmc_read_block(&host, (uint64_t)capacityBlocks - 1u,
-	    header) != GTA4L_EMMC_OK) {
-		goto out;
-	}
-	if ((gta4l_emmc_block_gpt_geometry(header, capacityBlocks, 0,
-	    &entry_lba, &slots) == 0) || (slots == 0u) ||
-	    (slots > GTA4L_EMMC_BLOCK_PARTMAP_MAX_SLOTS)) {
-		goto out;
-	}
-	if (slots * GTA4L_EMMC_BLOCK_WINDOWS_ENTRY_BYTES > arrayBytes) {
-		goto out;
-	}
-	for (index = 0u;
-	    index < slots * GTA4L_EMMC_BLOCK_WINDOWS_ENTRY_BYTES /
-	    GTA4L_EMMC_BLOCK_BYTES; index++) {
-		if (gta4l_emmc_read_block(&host, entry_lba + index,
-		    array + index * GTA4L_EMMC_BLOCK_BYTES) !=
-		    GTA4L_EMMC_OK) {
-			goto out;
-		}
-	}
-	if (gta4l_emmc_block_gpt_backup(header, array, capacityBlocks,
-	    gpt, backup) == 0) {
-		goto out;
-	}
-	if ((gpt->pmbr == 0u) || (gpt->hdr == 0u) || (gpt->arr == 0u) ||
-	    (gpt->bak == 0u) || (gpt->xcheck == 0u) ||
-	    (gpt->reason != GTA4L_EMMC_BLOCK_PARTMAP_REASON_NONE)) {
-		goto out;
-	}
-	for (index = 0u; index < gpt->used; index++) {
-		if ((gpt->entry[index].base ==
-		    GTA4L_EMMC_BLOCK_USERDATA_BASE_BYTES) &&
-		    (gpt->entry[index].size ==
-		    GTA4L_EMMC_BLOCK_USERDATA_SIZE_BYTES)) {
-			found++;
-		}
-	}
-	if (found != 1u) {
-		goto out;
-	}
-	IOLog("GTA4L-EMMC STORE: gpt ok slots=%u used=%u\n", gpt->slots,
-	    gpt->used);
-	result = true;
-out:
-	if (array != nullptr) {
-		IOFreeAligned(array, arrayBytes);
-	}
-	if (gpt != nullptr) {
-		IOFree(gpt, sizeof(*gpt));
-	}
-	if (backup != nullptr) {
-		IOFree(backup, sizeof(*backup));
-	}
-	return result;
+	return discoverUserdata();
 }
 
 unsigned
@@ -13773,9 +13815,8 @@ Gta4lEmmcBlock::logStart(void)
 		IOLog("GTA4L-LOG: no driver\n");
 		return 0;
 	}
-	if (((uint64_t)GTA4L_EMMC_BLOCK_USERDATA_BASE_LBA +
-	    GTA4L_EMMC_BLOCK_USERDATA_BLOCKS) > (uint64_t)capacityBlocks) {
-		IOLog("GTA4L-LOG: userdata beyond the card\n");
+	if (!userdataValid) {
+		IOLog("GTA4L-LOG: userdata unknown\n");
 		return 0;
 	}
 	IOLockLock(reportLock);
@@ -13787,10 +13828,8 @@ Gta4lEmmcBlock::logStart(void)
 		return 0;
 	}
 	bzero(&geometry, sizeof(geometry));
-	geometry.partition_first_lba = GTA4L_EMMC_BLOCK_USERDATA_BASE_LBA;
-	geometry.partition_last_lba = (uint64_t)
-	    GTA4L_EMMC_BLOCK_USERDATA_BASE_LBA +
-	    GTA4L_EMMC_BLOCK_USERDATA_BLOCKS - 1u;
+	geometry.partition_first_lba = userdataFirstLba;
+	geometry.partition_last_lba = userdataFirstLba + userdataBlocks - 1u;
 	geometry.root_image_bytes = image;
 	geometry.reserve_blocks = GTA4L_EMMC_STORE_RESERVE_BLOCKS;
 	geometry.guard_blocks = GTA4L_EMMC_STORE_GUARD_BLOCKS;
@@ -14016,10 +14055,8 @@ Gta4lEmmcBlock::runScratch(void)
 		rc = 1u;
 		goto unlock;
 	}
-	if (((lba % 8u) != 0u) ||
-	    (lba < (uint64_t)GTA4L_EMMC_BLOCK_USERDATA_BASE_LBA) ||
-	    ((lba + 8u) > ((uint64_t)GTA4L_EMMC_BLOCK_USERDATA_BASE_LBA +
-	    GTA4L_EMMC_BLOCK_USERDATA_BLOCKS))) {
+	if (((lba % 8u) != 0u) || (lba < userdataFirstLba) ||
+	    ((lba + 8u) > (userdataFirstLba + userdataBlocks))) {
 		stage = 4u;
 		rc = 1u;
 		goto unlock;
@@ -15111,6 +15148,7 @@ Gta4lEmmcBlock::runVerify(IOMedia *media,
 			if (dmaEnabled && (dmaBuffer != nullptr)) {
 				uint64_t lba =
 				    gta4l_emmc_block_verify_lba(
+				    userdataFirstLba * GTA4L_EMMC_BLOCK_BYTES,
 				    object->offset, offset);
 
 				dmaRequests++;

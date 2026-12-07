@@ -695,10 +695,11 @@ gta4l_emmc_block_verify_request_bytes(uint64_t object_bytes, uint64_t offset)
 }
 
 uint64_t
-gta4l_emmc_block_verify_lba(uint64_t object_offset, uint64_t offset)
+gta4l_emmc_block_verify_lba(uint64_t userdata_base_bytes,
+    uint64_t object_offset, uint64_t offset)
 {
-	return (GTA4L_EMMC_BLOCK_USERDATA_BASE_BYTES + object_offset +
-	    offset) / GTA4L_EMMC_BLOCK_BYTES;
+	return (userdata_base_bytes + object_offset + offset) /
+	    GTA4L_EMMC_BLOCK_BYTES;
 }
 
 uint32_t
@@ -1823,6 +1824,38 @@ gta4l_emmc_block_gpt_geometry(const uint8_t *header,
 }
 
 static int
+gta4l_emmc_block_name_equal(const char *left, const char *right)
+{
+	uint32_t at = 0;
+
+	while ((left[at] != 0) && (left[at] == right[at])) {
+		at++;
+	}
+	return (left[at] == right[at]) ? 1 : 0;
+}
+
+static void
+gta4l_emmc_block_gpt_entry_name(const uint8_t *entry, char *name)
+{
+	uint32_t at;
+	uint32_t len = 0;
+
+	for (at = 0; at < 72u; at += 2u) {
+		uint16_t unit = (uint16_t)entry[56u + at] |
+		    ((uint16_t)entry[56u + at + 1u] << 8);
+
+		if (unit == 0u) {
+			break;
+		}
+		if (len + 1u >= GTA4L_EMMC_BLOCK_PARTMAP_NAME_BYTES) {
+			break;
+		}
+		name[len++] = (unit < 0x80u) ? (char)unit : '?';
+	}
+	name[len] = 0;
+}
+
+static int
 gta4l_emmc_block_gpt_array(const uint8_t *array,
     const struct gta4l_emmc_block_gpt_header *header,
     struct gta4l_emmc_block_gpt *target, uint32_t *reason)
@@ -1879,6 +1912,8 @@ gta4l_emmc_block_gpt_array(const uint8_t *array,
 		target->entry[used].base = first * 512u;
 		target->entry[used].size =
 		    (last - first + 1u) * 512u;
+		gta4l_emmc_block_gpt_entry_name(entry,
+		    target->entry[used].name);
 		used++;
 	}
 	target->slots = header->slots;
@@ -1975,7 +2010,9 @@ gta4l_emmc_block_gpt_backup(const uint8_t *header, const uint8_t *array,
 	}
 	for (index = 0; index < gpt->used; index++) {
 		if ((backup->entry[index].base != gpt->entry[index].base) ||
-		    (backup->entry[index].size != gpt->entry[index].size)) {
+		    (backup->entry[index].size != gpt->entry[index].size) ||
+		    !gta4l_emmc_block_name_equal(backup->entry[index].name,
+		    gpt->entry[index].name)) {
 			gpt->reason =
 			    GTA4L_EMMC_BLOCK_PARTMAP_REASON_DISAGREE;
 			return 0;
@@ -2032,6 +2069,30 @@ gta4l_emmc_block_partmap_find(
 	}
 	return ((sorted[low].base == key->base) &&
 	    (sorted[low].size == key->size)) ? 1 : 0;
+}
+
+int
+gta4l_emmc_block_gpt_find_named(
+    const struct gta4l_emmc_block_gpt *gpt, const char *name,
+    struct gta4l_emmc_block_partmap_media *match, uint32_t *count)
+{
+	uint32_t index;
+
+	if ((gpt == 0) || (name == 0) || (count == 0)) {
+		return 0;
+	}
+	*count = 0;
+	for (index = 0; index < gpt->used; index++) {
+		if (!gta4l_emmc_block_name_equal(gpt->entry[index].name,
+		    name)) {
+			continue;
+		}
+		(*count)++;
+		if ((match != 0) && (*count == 1u)) {
+			*match = gpt->entry[index];
+		}
+	}
+	return (*count == 1u) ? 1 : 0;
 }
 
 int

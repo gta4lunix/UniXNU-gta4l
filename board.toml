@@ -64,6 +64,9 @@ source = "device:dts/gta4l.dts"
 include_dirs = ["soc:dts"]
 
 [userdata]
+# SM-T505N reference layout. The host build lays the image out against these
+# values; the driver finds the live partition by its GPT name at boot, so an
+# SM-T500 (0xe74000) or a larger eMMC needs no rebuild.
 first_lba = 0xe7fc00
 last_lba = 0x3a3dfde
 lba_bytes = 512

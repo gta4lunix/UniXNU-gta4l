@@ -22,6 +22,7 @@ STORE_FRAMES = {
     '__ZN14NativeRamBlock11attachStoreEv': 1024,
     '__ZN14Gta4lEmmcBlock9storeOpenEyPyPPKc': 3072,
     '__ZN14Gta4lEmmcBlock14storeVerifyGptEv': 1536,
+    '__ZN14Gta4lEmmcBlock16discoverUserdataEv': 1536,
     '_native_ufs_store_open': 3072,
     '_gta4l_emmc_read_block': 2048,
     '_gta4l_emmc_read_ext_csd': 2048,
@@ -146,8 +147,9 @@ def main():
     print(f'chain sum (informational, not simultaneous): {peak} B')
 
     # The persistent Data mount runs attachStore -> native_ufs_store_open ->
-    # storeOpen -> storeVerifyGpt -> the block transport on one 16 KiB kernel
-    # stack. A page-sized local here overflows it before any store write.
+    # storeOpen -> storeVerifyGpt -> discoverUserdata -> the block transport
+    # on one 16 KiB kernel stack. A page-sized local here overflows it before
+    # any store write.
     store = {}
     for name, limit in STORE_FRAMES.items():
         if name not in by_name:

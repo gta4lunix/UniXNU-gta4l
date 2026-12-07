@@ -288,17 +288,21 @@ def policy():
     check('guard_blocks' in source and 'reserve_blocks' in source,
           'policy: guard and reserve are enforced')
     adapter = ADAPTER.read_text()
-    start = adapter.index('Gta4lEmmcBlock::storeVerifyGpt(')
-    end = adapter.index('Gta4lEmmcBlock::storeGptCheck(', start)
+    start = adapter.index('Gta4lEmmcBlock::discoverUserdata(')
+    end = adapter.index('Gta4lEmmcBlock::storeVerifyGpt(', start)
     body = adapter[start:end]
-    check('GTA4L_EMMC_BLOCK_USERDATA_BASE_BYTES' in body,
-          'policy: GPT gate compares the byte-form userdata base')
-    check('GTA4L_EMMC_BLOCK_USERDATA_SIZE_BYTES' in body,
-          'policy: GPT gate compares the byte-form userdata size')
-    check('GTA4L_EMMC_BLOCK_USERDATA_BASE_LBA' not in body,
-          'policy: GPT gate must not compare a byte base to LBAs')
-    check('GTA4L_EMMC_BLOCK_USERDATA_BLOCKS' not in body,
-          'policy: GPT gate must not compare a byte size to blocks')
+    check('GTA4L_EMMC_BLOCK_USERDATA_NAME' in body,
+          'policy: GPT gate finds userdata by name')
+    check('gta4l_emmc_block_gpt_find_named' in body,
+          'policy: GPT gate requires one named entry')
+    check('gpt->last_usable' in body,
+          'policy: GPT gate anchors userdata on the last usable sector')
+    check('GTA4L_EMMC_BLOCK_USERDATA_BASE_BYTES' not in body,
+          'policy: GPT gate must not compile the base in')
+    check('GTA4L_EMMC_BLOCK_USERDATA_SIZE_BYTES' not in body,
+          'policy: GPT gate must not compile the size in')
+    check('return discoverUserdata();' in adapter,
+          'policy: storeVerifyGpt must delegate to the live discovery')
     header = (ROOT / 'package' / 'Gta4lEmmcBlock.h').read_text()
     scratch = 0x03000000
     check(scratch % 8 == 0, 'policy: scratch page is 4 KiB aligned')

@@ -417,6 +417,37 @@ partcmp_build_fixture(uint32_t used)
 }
 
 static void
+partcmp_rebuild_arrays(void);
+
+static void
+partcmp_named_entry(uint8_t *entry, const char *name, uint64_t first,
+    uint64_t last)
+{
+	uint32_t at;
+
+	memset(entry, 0, 128u);
+	entry[0] = 0xa5u;
+	for (at = 1u; at < 16u; at++) {
+		entry[at] = 0x11u;
+	}
+	partcmp_put64(entry + 32u, first);
+	partcmp_put64(entry + 40u, last);
+	for (at = 0u; (name[at] != 0) && (at < 35u); at++) {
+		entry[56u + at * 2u] = (uint8_t)name[at];
+	}
+}
+
+/* Two named entries on the reference 32 GB layout. */
+static void
+partcmp_named_userdata(uint64_t first, uint64_t last)
+{
+	partcmp_build_fixture(2u);
+	partcmp_named_entry(g_partcmp_array, "boot", 34u, 1000u);
+	partcmp_named_entry(g_partcmp_array + 128u, "userdata", first, last);
+	partcmp_rebuild_arrays();
+}
+
+static void
 partcmp_rebuild_arrays(void)
 {
 	uint32_t crc;
@@ -1378,6 +1409,87 @@ scenario_partcmp_geometry(void)
 	partcmp_fix_header_crc(header);
 	CHECK(gta4l_emmc_block_gpt_geometry(header, capacity, 0, &entry_lba,
 	    &slots) == 0);
+	return 0;
+}
+
+static int
+scenario_gpt_named_userdata(void)
+{
+	static const uint64_t first_cases[] = { 15203328ull, 15155200ull };
+	struct gta4l_emmc_block_gpt gpt;
+	struct gta4l_emmc_block_gpt backup;
+	struct gta4l_emmc_block_partmap_media match;
+	uint32_t count;
+	uint64_t capacity;
+	uint64_t last = 61071326ull;
+	uint32_t index;
+	uint32_t crc;
+
+	begin("gta4l-emmc-block=1 gta4l-emmc-partcmp=1");
+	CHECK(g_started);
+	partcmp_setup(80, 80, 0);
+	capacity = g_partcmp_capacity;
+
+	/* Both shipping layouts: only userdata's start moves, the end stays
+	 * on the last usable sector. */
+	for (index = 0; index < sizeof(first_cases) / sizeof(first_cases[0]);
+	    index++) {
+		partcmp_named_userdata(first_cases[index], last);
+		bzero(&gpt, sizeof(gpt));
+		bzero(&backup, sizeof(backup));
+		CHECK(gta4l_emmc_block_gpt_primary(g_partcmp_pmbr,
+		    g_partcmp_primary, g_partcmp_array, (uint32_t)capacity,
+		    &gpt) == 1);
+		CHECK(gta4l_emmc_block_gpt_backup(g_partcmp_backup,
+		    g_partcmp_backup_array, (uint32_t)capacity, &gpt,
+		    &backup) == 1);
+		CHECK(gta4l_emmc_block_gpt_find_named(&gpt, "userdata",
+		    &match, &count) == 1);
+		CHECK(count == 1u);
+		CHECK(match.base ==
+		    first_cases[index] * GTA4L_EMMC_BLOCK_BYTES);
+		CHECK(match.size ==
+		    (last - first_cases[index] + 1u) *
+		    GTA4L_EMMC_BLOCK_BYTES);
+		CHECK(strcmp(match.name, "userdata") == 0);
+	}
+
+	/* Two entries with the canonical name are ambiguous. */
+	partcmp_named_userdata(first_cases[0], last);
+	partcmp_named_entry(g_partcmp_array + 2u * 128u, "userdata", 2000u,
+	    3000u);
+	partcmp_rebuild_arrays();
+	bzero(&gpt, sizeof(gpt));
+	CHECK(gta4l_emmc_block_gpt_primary(g_partcmp_pmbr, g_partcmp_primary,
+	    g_partcmp_array, (uint32_t)capacity, &gpt) == 1);
+	CHECK(gta4l_emmc_block_gpt_find_named(&gpt, "userdata", &match,
+	    &count) == 0);
+	CHECK(count == 2u);
+
+	/* A missing name is not a match. */
+	partcmp_named_userdata(first_cases[0], last);
+	bzero(&gpt, sizeof(gpt));
+	CHECK(gta4l_emmc_block_gpt_primary(g_partcmp_pmbr, g_partcmp_primary,
+	    g_partcmp_array, (uint32_t)capacity, &gpt) == 1);
+	CHECK(gta4l_emmc_block_gpt_find_named(&gpt, "userdata0", &match,
+	    &count) == 0);
+	CHECK(count == 0u);
+
+	/* The backup copy must carry the same names. */
+	partcmp_named_userdata(first_cases[0], last);
+	bzero(&gpt, sizeof(gpt));
+	bzero(&backup, sizeof(backup));
+	CHECK(gta4l_emmc_block_gpt_primary(g_partcmp_pmbr, g_partcmp_primary,
+	    g_partcmp_array, (uint32_t)capacity, &gpt) == 1);
+	g_partcmp_backup_array[128u + 56u] = 'X';
+	crc = partcmp_crc32(g_partcmp_backup_array,
+	    g_partcmp_slots * 128u);
+	partcmp_put32(g_partcmp_backup + 88u, crc);
+	partcmp_fix_backup_header();
+	CHECK(gta4l_emmc_block_gpt_backup(g_partcmp_backup,
+	    g_partcmp_backup_array, (uint32_t)capacity, &gpt,
+	    &backup) == 0);
+	CHECK(gpt.reason == GTA4L_EMMC_BLOCK_PARTMAP_REASON_DISAGREE);
 	return 0;
 }
 
@@ -13837,11 +13949,14 @@ scenario_policy(void)
 	    0) == GTA4L_EMMC_BLOCK_ROOT_REFUSED);
 	CHECK(gta4l_emmc_block_root_select(1, 1, 0, 1, 3, 1, 1, 1,
 	    1) == GTA4L_EMMC_BLOCK_ROOT_REFUSED);
-	CHECK(gta4l_emmc_block_verify_lba(9382658048ull, 0ull) ==
+	CHECK(gta4l_emmc_block_verify_lba(GTA4L_EMMC_BLOCK_USERDATA_BASE_BYTES,
+	    9382658048ull, 0ull) ==
 	    33528832ull);
-	CHECK(gta4l_emmc_block_verify_lba(9382658048ull, 47480832ull) ==
+	CHECK(gta4l_emmc_block_verify_lba(GTA4L_EMMC_BLOCK_USERDATA_BASE_BYTES,
+	    9382658048ull, 47480832ull) ==
 	    33621568ull);
-	CHECK(gta4l_emmc_block_verify_lba(9430142976ull, 0ull) ==
+	CHECK(gta4l_emmc_block_verify_lba(GTA4L_EMMC_BLOCK_USERDATA_BASE_BYTES,
+	    9430142976ull, 0ull) ==
 	    33621576ull);
 	{
 		struct gta4l_emmc_block_verify_span spans[9];
@@ -15750,6 +15865,11 @@ windows_hook_reset(void)
 	g_windows_read_calls = 0;
 	gta4l_test_media_read_hook = 0;
 	gta4l_test_windows_media_hook = 0;
+	/* Every windows scenario models the same drive, whose GPT is not
+	 * part of the synthetic media list. */
+	gta4l_test_userdata_override = 1;
+	gta4l_test_userdata_first_lba = GTA4L_EMMC_BLOCK_USERDATA_BASE_LBA;
+	gta4l_test_userdata_blocks = GTA4L_EMMC_BLOCK_USERDATA_BLOCKS;
 	gta4l_test_windows_read_hook = 0;
 	gta4l_test_windows_start_hook = 0;
 	gta4l_test_detach_count = 0;
@@ -15941,6 +16061,9 @@ windows_apfs_fixture(void)
 static void
 windows_media_attach(void)
 {
+	gta4l_test_userdata_override = 1;
+	gta4l_test_userdata_first_lba = GTA4L_EMMC_BLOCK_USERDATA_BASE_LBA;
+	gta4l_test_userdata_blocks = GTA4L_EMMC_BLOCK_USERDATA_BLOCKS;
 	g_windows_userdata = add_media(false,
 	    GTA4L_EMMC_BLOCK_USERDATA_BASE_BYTES,
 	    GTA4L_EMMC_BLOCK_USERDATA_SIZE_BYTES, false,
@@ -17130,6 +17253,7 @@ static const struct scenario_entry scenarios[] = {
 	{ "partcmp-gpt-invalid", scenario_partcmp_gpt_invalid },
 	{ "partcmp-entry-variants", scenario_partcmp_entry_variants },
 	{ "partcmp-geometry", scenario_partcmp_geometry },
+	{ "gpt-named-userdata", scenario_gpt_named_userdata },
 	{ "partcmp-media-invalid", scenario_partcmp_media_invalid },
 	{ "partcmp-read-failure", scenario_partcmp_read_failure },
 	{ "partcmp-read-short", scenario_partcmp_read_short },
