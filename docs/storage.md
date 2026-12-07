@@ -1345,6 +1345,14 @@ Captured windows live under `out/logs/<UTC>/` (`out/` is ignored, so raw
 `9ca3e1e676f7178b42cfa0548a751e0188eac3c4911c11c23a095148f2667365`,
 generation 1, 212 blocks.
 
+The `userdata`-by-GPT discovery boot is
+`out/logs/2026-12-07-gpt-userdata/`, window SHA-256
+`34ef9b10e4a44565bb5317ae29b6bb37e805e4d3ce08cedd940f6f002297085f`,
+generation 2, 183 blocks. It logged
+`GTA4L-EMMC GPT: userdata=15203328+45867999 slots=84 used=80`, so the driver
+read the live table instead of a compiled-in LBA, and the window plan landed
+on the same last 4096 full blocks.
+
 The captured text starts at XNU's first line (`vm_cache_geometry_colors`,
 `kprintf initialized`, `initialize_screen`); the first timestamp, `25.969`,
 counts UEFI and DarwinBoot time before the kernel started, not missing kernel
