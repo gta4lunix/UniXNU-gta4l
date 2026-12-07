@@ -1308,8 +1308,11 @@ monotonic sequence number, the `msgbuf` offset of their first byte and a
 CRC32. The writer starts at the first retained text byte, flushes only new
 bytes every second through the same gate-protected ADMA2 4 KiB slot path as
 the Data store, and keeps its own failure latch: a log write failure never
-closes the Data store. If `msgbuf` wraps past the retained window the writer
-keeps the newest bytes ending at `msg_bufx`, never the oldest prefix. A
+closes the Data store. The copy always runs forward from the last read
+position, so it keeps the newest bytes ending at `msg_bufx`, never the oldest
+prefix. If the producer writes more than one `msgbuf` between ticks, the
+start of that burst is already overwritten; the copy stays in order but the
+writer cannot flag the loss without a producer-side counter. A
 `gta4l-deadline=` boot therefore keeps the log complete up to the last second
 before the panic; the panic line itself stays screen-only because media I/O
 in panic context is not qualified.
@@ -1329,8 +1332,8 @@ scripts/pull-gta4l-log.sh --out out/logs/$(date -u +%Y%m%dT%H%M%SZ)
 ```
 
 The decoder writes `log.log` (text, in sequence order) and `log.json`
-(generation, block and byte counts, holes, torn blocks, truncation) next to
-`log.bin`, and prints the window SHA-256. A blank window or a missing valid
+(generation, block and byte counts, holes, torn blocks, any truncation flag)
+next to `log.bin`, and prints the window SHA-256. A blank window or a missing valid
 header is an error, never an empty success.
 
 Captured windows live under `out/logs/<UTC>/` (`out/` is ignored, so raw
