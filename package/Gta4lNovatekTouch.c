@@ -33,7 +33,6 @@ extern void IOLog(const char *format, ...);
 
 #define NT_ARG "gta4l-touch-nt"
 #define NT_HID_ARG "gta4l-touch-nt-hid"
-#define NT_DIAG_DL_ARG "gta4l-touch-nt-dl"
 #define NT_PANEL_ARG "gta4l-touch-nt-panel"
 
 #define NT_GCC_VOTE_PHYS 0x01479000u
@@ -888,7 +887,6 @@ gta4l_novatek_probe_line(char *out, unsigned int size)
 {
 	static const char hex[] = "0123456789abcdef";
 	uint32_t enabled = 0u;
-	uint32_t dl = 0u;
 	uint32_t frame = 0u;
 	const struct nt_panel *panel = NULL;
 	unsigned int used;
@@ -902,19 +900,18 @@ gta4l_novatek_probe_line(char *out, unsigned int size)
 		nt.stage = 6u;
 		if ((panel != NULL) && (nt_parse_blob(panel->blob,
 		    panel->size) == 0)) {
-			if ((PE_parse_boot_argn(NT_DIAG_DL_ARG, &dl,
-			    sizeof(dl)) != 0) && (dl != 0u)) {
-				nt.stage = 7u;
-				if (nt_boot(panel->blob) == 0) {
-					uint8_t data[GTA4L_NOVATEK_FRAME_BYTES];
+			/* The diagnostic exists to boot the firmware and read
+			 * one frame; there is no separate download token. */
+			nt.stage = 7u;
+			if (nt_boot(panel->blob) == 0) {
+				uint8_t data[GTA4L_NOVATEK_FRAME_BYTES];
 
-					nt.stage = 8u;
-					nt.downloaded = 1u;
-					if (nt_read_frame(data) == 0) {
-						frame =
-						    gta4l_novatek_frame_checksum(data);
-						nt.frame_ok = frame;
-					}
+				nt.stage = 8u;
+				nt.downloaded = 1u;
+				if (nt_read_frame(data) == 0) {
+					frame =
+					    gta4l_novatek_frame_checksum(data);
+					nt.frame_ok = frame;
 				}
 			}
 		} else {

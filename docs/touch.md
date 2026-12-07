@@ -132,7 +132,7 @@ It runs only with `gta4l-touch-nt=1` and panics with that line, so a
 diagnostic image can report it without a serial console. The line also carries
 `parts=` and `crc=` from the firmware stage.
 
-With `gta4l-touch-nt-dl=1` as well it parses the embedded image, writes every
+It then parses the embedded image, writes every
 partition, enables the bootloader CRC, sets Boot Ready and waits for the
 firmware to report its reset state. The event buffer, boot sequence and
 65-byte frame layout follow the tested Linux nt36523 SPI driver for the same
