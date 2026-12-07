@@ -96,8 +96,10 @@
 #define GTA4L_DSI_BRIGHT_BOOT 0x07ffu
 #define GTA4L_DSI_BRIGHT_TEST 0x03ffu
 
-/* Debounced HID poll: 10 ms sample, two equal samples to accept a change. */
-#define GTA4L_BUTTONS_POLL_MS 10u
+/* Debounced HID poll: 20 ms sample, two equal samples to accept a change.
+ * 50 Hz is enough for the power/volume chords and halves the idle SPMI
+ * wakeups; the report-2 path is edge-driven. */
+#define GTA4L_BUTTONS_POLL_MS 20u
 #define GTA4L_BUTTONS_POWER (1u << 0)
 #define GTA4L_BUTTONS_VOLDOWN (1u << 1)
 #define GTA4L_BUTTONS_VOLUP (1u << 2)

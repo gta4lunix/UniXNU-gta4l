@@ -10,8 +10,6 @@
 // and the sandbox treat it as the built-in display's backlight.
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
-#include <IOKit/IOWorkLoop.h>
-#include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSDictionary.h>
@@ -40,8 +38,6 @@ public:
 	IOReturn setProperties(OSObject *properties) override;
 	void free() override;
 private:
-	IOWorkLoop *loop = nullptr;
-	IOTimerEventSource *timer = nullptr;
 	uint32_t target = kBootLevel;
 	uint32_t requests = 0;
 	uint32_t lastDone = 0;
@@ -93,31 +89,6 @@ private:
 		OSSafeReleaseNULL(brightness);
 		OSSafeReleaseNULL(parameters);
 	}
-	static IOReturn begin(OSObject *owner, void *, void *, void *, void *)
-	{
-		(void)owner;
-		return kIOReturnSuccess;
-	}
-	static void timerFired(OSObject *owner, IOTimerEventSource *)
-	{
-		Gta4lBacklight *self = OSDynamicCast(Gta4lBacklight, owner);
-		if (!self) {
-			return;
-		}
-		self->lastDone = (uint32_t)gta4l_dsi_set_brightness(self->target);
-		gta4l_backlight_state[3] = self->lastDone;
-		gta4l_backlight_state[4] = gta4l_backlight_state[4] + 1;
-		gta4l_backlight_state[5] = gta4l_dsi_bright_state[0];
-		gta4l_backlight_state[6] = gta4l_dsi_bright_state[1];
-		gta4l_backlight_state[7] = gta4l_dsi_bright_state[2];
-		self->publish(self->target);
-		self->setProperty("gta4l-backlight-requests",
-		    OSNumber::withNumber((unsigned long long)self->requests, 32));
-		self->setProperty("gta4l-backlight-level",
-		    OSNumber::withNumber((unsigned long long)self->target, 32));
-		self->setProperty("gta4l-backlight-done",
-		    OSNumber::withNumber((unsigned long long)self->lastDone, 32));
-	}
 };
 
 OSDefineMetaClassAndStructors(Gta4lBacklight, IOService)
@@ -149,21 +120,13 @@ gta4l_backlight_report(char *out, size_t size)
 bool
 Gta4lBacklight::startBacklight()
 {
-	loop = IOWorkLoop::workLoop();
-	timer = IOTimerEventSource::timerEventSource(this,
-	    &Gta4lBacklight::timerFired);
-	if (!loop || !timer || loop->addEventSource(timer) != kIOReturnSuccess) {
-		return false;
-	}
-	if (loop->runAction(&Gta4lBacklight::begin, this) != kIOReturnSuccess) {
-		return false;
-	}
 	publish(kBootLevel);
 	gta4l_backlight_state[0] = 1;
 	const bool impersonated = impersonate();
 	gta4l_backlight_state[0] = impersonated ? 2 : 1;
-	setProperty("gta4l-backlight-stage",
-	    OSNumber::withNumber(impersonated ? 2ULL : 1ULL, 32));
+	OSNumber *stage = OSNumber::withNumber(impersonated ? 2ULL : 1ULL, 32);
+	setProperty("gta4l-backlight-stage", stage);
+	OSSafeReleaseNULL(stage);
 	if (impersonated) {
 		setProperty("NativeSandboxGrantProcess", "backboardd");
 		setProperty("backlight-control", kOSBooleanTrue);
@@ -232,8 +195,6 @@ Gta4lBacklight::setProperties(OSObject *properties)
 void
 Gta4lBacklight::free()
 {
-	OSSafeReleaseNULL(timer);
-	OSSafeReleaseNULL(loop);
 	IOService::free();
 }
 

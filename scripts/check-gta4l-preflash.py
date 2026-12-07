@@ -162,6 +162,9 @@ gates.append(run('s5z36-timing', [
 gates.append(run('s5z37-readahead', [
     sys.executable, '-B', 'scripts/test-gta4l-s5z37.py',
     '--tree', str(TREE / '.cache/xnu-work'), '--require']))
+gates.append(run('pcore-preference', [
+    sys.executable, '-B', 'scripts/test-gta4l-pcore-preference.py',
+    '--tree', str(TREE / '.cache/xnu-work'), '--require']))
 if rung.startswith(('t1', 't2')):
     gates.append(run('t1-touch', [
         sys.executable, '-B', 'scripts/test-gta4l-himax-t1.py', '--require']))

@@ -263,6 +263,7 @@ gta4l_buttons_start(gta4l_buttons_callback callback)
 		gta4l_buttons_state[1] = 1;
 		return 0;
 	}
+	thread_deallocate(thread);
 	return 1;
 }
 
