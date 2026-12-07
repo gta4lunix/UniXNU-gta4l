@@ -95,7 +95,7 @@ gates, and each image is booted once.
 | [docs/flashing.md](docs/flashing.md) | iPadOS userdata installation, BOOT writes, boot rules |
 | [docs/boot-arguments.md](docs/boot-arguments.md) | gta4l and component boot arguments |
 | [docs/hardware.md](docs/hardware.md) | Per-area hardware facts and limits |
-| [docs/storage.md](docs/storage.md) | Read-only eMMC driver and verified root |
+| [docs/storage.md](docs/storage.md) | Read-only eMMC driver, verified root and the `gta4l-log` window |
 | [docs/touch.md](docs/touch.md) | Himax touch driver, diagnostic line, HID publication |
 | [docs/himax-hx83102e-protocol.md](docs/himax-hx83102e-protocol.md) | Himax SPI protocol transcription |
 | [docs/touch-firmware-dump.md](docs/touch-firmware-dump.md) | Read-only procedure to collect the other touch firmwares |

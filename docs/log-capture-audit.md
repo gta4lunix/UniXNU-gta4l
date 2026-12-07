@@ -105,7 +105,7 @@ scripts/pull-gta4l-log.sh --out "out/logs/$(date -u +%Y%m%dT%H%M%SZ)"
 
 The script verifies `gta4l` and `*gta4lunix`, unmounts Data, reads the window to `/tmp`, pulls it, hashes it and runs the decoder; it never writes a block device. The equivalent manual read is `dd if=/dev/block/by-name/userdata bs=4096 skip=5729403 count=4096` (the last 4096 4 KiB blocks).
 
-- When verifying root or cryptex contents alongside the log, mount `APFS OS` / `APFS SystemOS` read-only in TWRP (`docs/storage.md:1273-1279`) and unmount cleanly afterward.
+- When verifying root or cryptex contents alongside the log, mount `APFS OS` / `APFS SystemOS` read-only in TWRP (`docs/storage.md#twrp-apfs-access`) and unmount cleanly afterward.
 - Pair `log.bin` with the exact preflight report, BOOT SHA-256, and host decoder output in `out/logs/<boot-id>/`.
 
 ### 6.2 Why `sheng`-style unattended automation does not apply (`[S]`)
