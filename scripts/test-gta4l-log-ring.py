@@ -321,6 +321,27 @@ def constants():
     check('HEADER_MAGIC = 0x484C3447' in decoder, 'decoder header magic')
     check('BLOCK_MAGIC = 0x424C3447' in decoder, 'decoder block magic')
 
+    # The storage.md header table must match the C defines; the decoder bug
+    # this test caught (seq at 12 instead of 32) started as a doc/code drift.
+    storage = (ROOT / 'docs' / 'storage.md').read_text()
+    section = storage.split('Header slot (little-endian', 1)[1].split(
+        'Data block (little-endian', 1)[0]
+    rows = re.findall(r'\| `0x([0-9A-F]{2})` \| `u(?:16|32|64)` (.+?) \|', section)
+    doc = {label.strip(): int(offset, 16) for offset, label in rows}
+    want = {
+        'generation': 8,
+        'window first LBA': 16,
+        'window blocks `4096`': 24,
+        'data blocks `4094`': 28,
+        'sequence hint (currently `0`)': 32,
+        'block bytes `4096`': 36,
+        'payload bytes `4064`': 40,
+        'CRC32 over `0x00..0x3B`': 60,
+    }
+    for label, offset in want.items():
+        check(doc.get(label) == offset,
+              f'storage.md {label} at 0x{offset:02x}, got {doc.get(label)}')
+
 
 def backend(compiler, temp):
     obj = temp / 'ring.o'

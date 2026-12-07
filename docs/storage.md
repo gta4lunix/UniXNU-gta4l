@@ -1279,12 +1279,12 @@ Header slot (little-endian, `G4LH` magic):
 | `0x04` | `u16` version `1` |
 | `0x06` | `u16` header bytes `64` |
 | `0x08` | `u32` generation |
-| `0x0C` | `u32` sequence hint (currently `0`) |
 | `0x10` | `u64` window first LBA |
 | `0x18` | `u32` window blocks `4096` |
 | `0x1C` | `u32` data blocks `4094` |
-| `0x20` | `u32` block bytes `4096` |
-| `0x24` | `u32` payload bytes `4064` |
+| `0x20` | `u32` sequence hint (currently `0`) |
+| `0x24` | `u32` block bytes `4096` |
+| `0x28` | `u32` payload bytes `4064` |
 | `0x3C` | `u32` CRC32 over `0x00..0x3B` |
 
 Data block (little-endian, `G4LB` magic):
