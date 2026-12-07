@@ -95,8 +95,8 @@ def main():
         if not structural(mutated):
             raise SystemExit(f'{name}: control was not detected')
     print('PASS pcore preference wiring: series entry, non-Edge stub body, '
-          'preferred=0xF0, one call between the frequency write and the '
-          'scratch allocation; controls rejected: '
+          'preferred=0xF0, one call before the scratch allocation; '
+          'controls rejected: '
           f'{len(rejected)} needles + 3 structural')
 
 

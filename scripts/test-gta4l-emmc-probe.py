@@ -340,24 +340,36 @@ gta4l_emmc_platform_delay_us(struct gta4l_emmc_platform *platform,
 {
 \tuint64_t start;
 \tuint64_t ticks;
-\tuint64_t spins = 0;
-\tuint64_t limit;
+\tuint64_t last;
+\tuint32_t unchanged = 0;
 \tuint64_t hz = platform->counter_hz;
 
 \tif (hz == 0u) {
 \t\thz = 19200000u;
 \t}
 \tticks = (((uint64_t)microseconds * hz) + 999999u) / 1000000u;
-\tlimit = ticks + 1000000u;
 \tstart = gta4l_emmc_platform_counter();
-\twhile ((gta4l_emmc_platform_counter() - start) < ticks) {
-\t\tif (++spins > limit) {
-\t\t\t/* A stalled counter would silently skip the settle
-\t\t\t * interval. Stop the diagnostic instead. */
-\t\t\tpanic("GTA4L-EMMC PROBE FAILED: generic counter "
-\t\t\t    "stalled (hz=%u us=%u)",
-\t\t\t    (unsigned int)hz,
-\t\t\t    (unsigned int)microseconds);
+\tlast = start;
+\tfor (;;) {
+\t\tuint64_t now = gta4l_emmc_platform_counter();
+
+\t\tif ((now - start) >= ticks) {
+\t\t\tbreak;
+\t\t}
+\t\tif (now == last) {
+\t\t\t/* A real 19.2 MHz counter changes every ~52 ns.
+\t\t\t * Two million unchanged reads means it has stopped;
+\t\t\t * a fixed iteration cap would false-fire on faster
+\t\t\t * cores because each read takes fewer cycles. */
+\t\t\tif (++unchanged > 2000000u) {
+\t\t\t\tpanic("GTA4L-EMMC PROBE FAILED: generic counter "
+\t\t\t\t    "stalled (hz=%u us=%u)",
+\t\t\t\t    (unsigned int)hz,
+\t\t\t\t    (unsigned int)microseconds);
+\t\t\t}
+\t\t} else {
+\t\t\tlast = now;
+\t\t\tunchanged = 0;
 \t\t}
 \t\t__asm__ volatile("yield");
 \t}

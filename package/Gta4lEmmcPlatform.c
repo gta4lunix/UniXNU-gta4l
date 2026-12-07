@@ -198,8 +198,8 @@ gta4l_emmc_platform_delay_us(struct gta4l_emmc_platform *platform,
 			 * a fixed iteration cap would false-fire on faster
 			 * cores because each read takes fewer cycles. */
 			if (++unchanged > 2000000u) {
-				panic("GTA4L-EMMC PROBE FAILED: generic "
-				    "counter stalled (hz=%u us=%u)",
+				panic("GTA4L-EMMC PROBE FAILED: generic counter "
+				    "stalled (hz=%u us=%u)",
 				    (unsigned int)hz,
 				    (unsigned int)microseconds);
 			}

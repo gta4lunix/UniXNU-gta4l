@@ -70,6 +70,11 @@ def structural(texts):
         bad.append('call-count')
     if 'gta4l_cpufreq_init();' in texts['exec']:
         bad.append('late-call')
+    autoconf = texts['bsd'].find('bsd_autoconf();')
+    call = texts['bsd'].find('gta4l_cpufreq_init();')
+    mount = texts['bsd'].find('vfs_mountroot()')
+    if autoconf < 0 or call < 0 or mount < 0 or not (autoconf < call < mount):
+        bad.append('call-placement')
     if 'gta4l-cpufreq=1' not in texts['board']:
         bad.append('board-arg')
     if '"\\ngta4l s5z34:' not in texts['patch']:
@@ -109,6 +114,7 @@ def main():
         ('guard', 'exec', 'if ((ctl & 1U) == 0U) {', 'if (ctl == 0xdeadU) {'),
         ('arg', 'board', '"gta4l-cpufreq=1",', '"gta4l-cpufreq=0",'),
         ('sep', 'patch', '"\\ngta4l s5z34: c=', '"gta4l s5z34: c='),
+        ('autoconf', 'bsd', '\tbsd_autoconf();\n', '\t/* removed */\n'),
     ]
     for name, key, old, new in controls:
         mutated = dict(texts)

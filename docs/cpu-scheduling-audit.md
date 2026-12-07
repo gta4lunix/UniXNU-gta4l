@@ -96,7 +96,7 @@ Enabling `MAX_CPU_CLUSTERS = 2` (`__ARM_AMP__` / `CONFIG_SCHED_EDGE`) without fi
 - `[S]` `patches/xnu/gta4l-s5z35-cpufreq.patch` now calls `gta4l_cpufreq_init()` after `bsd_autoconf()` in `bsd/kern/bsd_init.c`, before the root-mount loop. The eMMC delay guard in `Gta4lEmmcPlatform.c` detects a non-changing counter instead of a fixed iteration budget.
 - `[H]` `porting.toml:50` records that the bootloader leaves the Cortex-A73 cluster (`cpu4..7`) at `300 MHz`, whereas `gta4l-cpufreq=1` raises clusters to `1804.8 MHz` / `2016 MHz` and reduces time-to-first-frame from `453 s` to `348 s`.
 - `[C]` Kernel bootstrap, SMP secondary bring-up, the IOKit probe, eMMC initialization and the VerifiedRoot SHA-256 verification still run before the write; the root mount and launchd run after it. At `initCPU` the A53s are at 1305 MHz and the A73s at 300 MHz `[H]`; the A53s carry most early work (Finding 1). The old "`6.72x`" figure assumed all early work ran on A73 and is withdrawn.
-- `[H]` Rung 1 attempt (2026-12-06): the pre-autoconf placement (`8d26014f`) hit a false "generic counter stalled" panic. The guard counted loop iterations, so the faster post-write cores exhausted the fixed budget before the 10 ms counter interval. Fixing the guard to watch for a non-changing counter let the image boot, but it left the A73 EPSS domain disabled (`cf=7/2995,-3/0`), kept the A73s at 300 MHz and raised `ready=` to 250.
+- `[H]` Rung 1 attempt (2026-12-06): the first early placements (`133c2376`, `581cb0b7`) hit a false "generic counter stalled" panic. The guard counted loop iterations, so the faster post-write cores exhausted the fixed budget before the 10 ms counter interval. After the guard fix, the pre-autoconf image `8d26014f` booted but left the A73 EPSS domain disabled (`cf=7/2995,-3/0`), kept the A73s at 300 MHz and raised `ready=` to 250.
 - `[H]` Final placement (`c8974b2`, image `4693fd07`): after `bsd_autoconf()`, both domains are enabled (`cf=7/2995,8/2995`), `mhz2=1804/1804/1804/1804/2015/2015/2015/2015` and `ready=107` versus the 111-130 baseline. `cp=` stayed 87 ms in Zoomed mode. The A73 300 MHz window is closed for the root mount and launchd; the earlier phases still start low because their drivers are not up yet.
 
 ---
@@ -110,17 +110,15 @@ Enabling `MAX_CPU_CLUSTERS = 2` (`__ARM_AMP__` / `CONFIG_SCHED_EDGE`) without fi
   - **Recommended fix:** Add an interrupt-driven SDHCI completion wait (`msleep` / `IOLockSleep` woken from the SDHCI IRQ handler) or back off with `IOSleep` for multi-millisecond transfers, instead of a pure counter spin.
   - `[C]` This is not a local change: the CMD3/CMD7 timeline and the 2,134-line core host suite pin the 10 us poll step and iteration counts. A back-off must update those timing tests and re-qualify storage on hardware; it belongs in a separate storage branch, not the current CPU branch.
 
-- **4b — `225 Hz` continuous idle polling & `thread_t` reference leak (`[S]` `package/Gta4lHimaxTouch.c:98, 986–1005`, `package/Gta4lHandoffAudit.c:204–266`, `package/Gta4lHandoffAudit.h:100`):**
+- **4b — `175 Hz` continuous idle polling (`[S]` `package/Gta4lHimaxTouch.c:98, 986–1005`, `package/Gta4lHandoffAudit.c:204–266`, `package/Gta4lHandoffAudit.h:100`):**
   - `Gta4lHimaxTouch.c` polls touch at `GTA4L_TOUCH_POLL_MS = 8u` (`125 Hz`) when `gta4l-touch-poll=1` is active, and performs a full idle SPI packet read every `~96 ms` (`10.4 Hz`).
   - `Gta4lHandoffAudit.c:204–266` polls buttons at `GTA4L_BUTTONS_POLL_MS = 20u` (`50 Hz`) when `gta4l-buttons-hid=1` is set. The 10u/100 Hz value was the pre-Rung-2 baseline.
   - Combined steady-state idle wakeup rate on CPU/timer subsystem is **`175 Hz`** after Rung 2 (125 + 50; the idle SPI read is inside the 125 Hz loop, not an extra rate); the pre-Rung-2 baseline was 225 Hz.
   - `[H]` Rung 2 button image `4475a193` (kernel `5157c4e9`, payload `01d8fc16`) booted: `up=508 ready=126`, `c=26391/14239/11560/46253/42257/43915/44368`, and the panel did two lock/wake cycles (`pp=2/3/1/1/4/1`). The slider (`req=5`), touch and chords worked; TSENS read 34.5/34.2/34.8 C. No regression, but no UI-speed change is claimed.
-  - Additionally, `Gta4lHandoffAudit.c:261–266` creates the buttons poll kernel thread with `kernel_thread_start(...)` without calling `thread_deallocate(thread)` afterwards, leaking a `thread_t` reference.
+  - `[S]` Rung 1 releases the button poll thread with `thread_deallocate` after `kernel_thread_start`; the pre-fix `thread_t` leak is closed.
 
-- **4c — Dead backlight timer and one one-shot `OSNumber` leak (`[S]` `package/Gta4lBacklight.cpp:101–120, 166`):**
-  - The work-loop `timerFired` never ran: the H5 deadline report read `req=59 set=0`, and the fix was to call the DCS setter directly from `setProperties`. The timer and its work loop are dead code.
-  - `Gta4lBacklight.cpp:166` passes one `OSNumber` to `setProperty` without releasing it. That is one leak at service start, not a per-tick leak.
-  - **Recommended fix:** delete the unused timer/work-loop path; release the `:166` number.
+- **4c — Dead backlight timer (resolved):**
+  - The work-loop `timerFired` never ran: the H5 deadline report read `req=59 set=0`, and the fix was to call the DCS setter directly from `setProperties`. Rung 1 deleted the unused timer/work loop and released the one-shot stage `OSNumber`; the service now only keeps the direct path.
 
 ---
 
@@ -146,12 +144,11 @@ Enabling `MAX_CPU_CLUSTERS = 2` (`__ARM_AMP__` / `CONFIG_SCHED_EDGE`) without fi
 
 ---
 
-### Finding 6 (Medium): Lack of Dynamic Thermal Governance, DCVS, & `sleep-disabled` Prop
+### Finding 6 (Medium): Thermal Governance, DCVS, and the `sleep-disabled` Guard
 
 - `[S]` **Static max-OPP clocks:** `gta4l-cpufreq=1` locks both clusters at their top OPPs (`1804.8 MHz` / `2016 MHz`), with no load-based frequency scaling (unlike the `sheng` reference port using `cpufreq=4` + `zzye-sheng-cpu-idle.patch`). The A53s start at 1305 MHz and the A73s at 300 MHz `[H]`.
 - `[S]` **Passive-only thermal reads (`patches/xnu/gta4l-s5z36-timing.patch:42–61`, `porting.toml`):** `gta4l_tsens_decic()` reads 3 TSENS sensors (`~35 °C` idle/bring-up baseline `[H]`; the H7 panic read `t=351/348/358`), but only emits diagnostics on panic/summary rather than feeding thermal throttling or OPP step-down under sustained load.
-- `[S]` **Missing `sleep-disabled` safety guard (`ArmCpu.cpp:751, 774`, `docs/porting/device-tree.md:239`, `sirius-yooglery.md:461`, `dodge.md:538`):**
-  - Other UniXNU ports explicitly set `[adt.defaults] sleep-disabled = 1` in DT when system S2R/sleep is unimplemented, because `ArmCpu::initCPU(false)` on wake/re-init panics (`ArmCpu.cpp:751, 774`). `gta4l` has no `[adt.defaults]` section in `board.toml`, so the property is absent.
+- `[S]` **`sleep-disabled` guard (resolved):** Rung 1 adds `[adt.defaults.u32] sleep-disabled = 1`; the release ADT contains it. `ArmCpu::initCPU(false)` on wake/re-init still panics (`ArmCpu.cpp:751, 774`), so suspend/resume remains unimplemented.
 
 ---
 
