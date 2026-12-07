@@ -979,6 +979,19 @@ void thread_deallocate(thread_t thread);
 thread_t current_thread(void);
 kern_return_t thread_terminate(thread_t thread);
 
+/* Minimal msgbuf seam: the adapter reads msgbufp for the opt-in log window.
+ * Host scenarios set the buffer and the write pointer directly. */
+#define MSG_MAGIC 0x063061
+struct msgbuf {
+	int msg_magic;
+	int msg_size;
+	int msg_bufx;
+	int msg_bufr;
+	char *msg_bufc;
+};
+extern struct msgbuf gta4l_test_msgbuf;
+extern struct msgbuf *msgbufp;
+
 extern "C" {
 int gta4l_emmc_platform_map(struct gta4l_emmc_platform *platform);
 uint64_t gta4l_emmc_platform_counter(void);

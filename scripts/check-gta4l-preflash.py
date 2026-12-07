@@ -165,6 +165,13 @@ gates.append(run('s5z37-readahead', [
 gates.append(run('pcore-preference', [
     sys.executable, '-B', 'scripts/test-gta4l-pcore-preference.py',
     '--tree', str(TREE / '.cache/xnu-work'), '--require']))
+gates.append(run('log-window-self-test', [
+    sys.executable, '-B', 'scripts/test-gta4l-log-ring.py']))
+gates.append(run('log-window-kernel', [
+    sys.executable, '-B', 'scripts/check-gta4l-log-window.py',
+    '--kernel', str(args.kernel),
+    '--tree', str(TREE / '.cache/xnu-work'),
+    '--json', str(args.out.with_suffix('.log-window.json'))]))
 if rung.startswith(('t1', 't2')):
     gates.append(run('t1-touch', [
         sys.executable, '-B', 'scripts/test-gta4l-himax-t1.py', '--require']))

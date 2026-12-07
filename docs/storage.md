@@ -1256,6 +1256,56 @@ meets the one-command release requirement.
 Discard, partition switching and write-back remain out of scope. The one-time
 TWRP recovery install was separately approved.
 
+## Log window
+
+`gta4l-log=1` keeps the full XNU `msgbuf` (`dmesg`) on media without touching
+`SHNGROOT`, `SHNGDATA` or any Samsung partition. The window is the last
+**4096 4 KiB blocks (16 MiB)** of `userdata`, inside the Data store's 1024 MiB
+tail reserve and above every block the store can name. The store plan always
+ends at `usable_blocks - reserve_blocks`, so the two regions cannot overlap;
+`Gta4lLogRing.c` refuses any window that leaves the reserve, reaches the
+padded root image or crosses the partition end.
+
+| Block | Purpose |
+| --- | --- |
+| 0, 1 | Header slots, alternating by generation, each with a CRC32 |
+| 2..4095 | Data blocks: 32-byte header, 4064 payload bytes, CRC32 |
+
+A boot reads both header slots, picks the newest valid generation and writes
+the next one to the other slot. Data blocks carry that generation, a
+monotonic sequence number, the `msgbuf` offset of their first byte and a
+CRC32. The writer starts at the first retained text byte, flushes only new
+bytes every second through the same gate-protected ADMA2 4 KiB slot path as
+the Data store, and keeps its own failure latch: a log write failure never
+closes the Data store. If `msgbuf` wraps past the retained window the writer
+keeps the newest bytes ending at `msg_bufx`, never the oldest prefix. A
+`gta4l-deadline=` boot therefore keeps the log complete up to the last second
+before the panic; the panic line itself stays screen-only because media I/O
+in panic context is not qualified.
+
+A cache-enabled card or a failing GPT check refuses the window, matching the
+store's media contract. The `GTA4L-LOG:` lines in the log report the
+generation, slot, first LBA and every failure.
+
+Read it from TWRP (read-only; the script verifies `gta4l` and `*gta4lunix`,
+unmounts Data, dd's the window to `/tmp` and pulls it):
+
+```sh
+scripts/pull-gta4l-log.sh --out out/logs/$(date -u +%Y%m%dT%H%M%SZ)
+```
+
+The decoder writes `log.log` (text, in sequence order) and `log.json`
+(generation, block and byte counts, holes, torn blocks, truncation) next to
+`log.bin`, and prints the window SHA-256. A blank window or a missing valid
+header is an error, never an empty success.
+
+The release payload does not set `gta4l-log=1`; add it with `--kernel-arg` to
+one diagnostic payload build when a boot needs a persistent log. The first
+diagnostic boot (kernel `6584abf1`, BOOT `1a34e7e6`) wrote generation 1:
+212 blocks, 233,528 bytes, no holes or torn blocks, carrying `dmesg` from
+25.9 s to 513.0 s; the decoder, the manifest, both vroots and every protected
+partition matched afterwards.
+
 ## TWRP APFS access
 
 The APFS OS and SystemOS mounts are **exclusive to our gta4lunix TWRP

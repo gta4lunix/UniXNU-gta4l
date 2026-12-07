@@ -9,6 +9,8 @@ volatile uint64_t native_ram_block_bytes = 0;
 #endif
 
 gta4l_test_state gta4l_test;
+struct msgbuf gta4l_test_msgbuf = {MSG_MAGIC, 0, 0, 0, nullptr};
+struct msgbuf *msgbufp = &gta4l_test_msgbuf;
 static uint8_t gta4l_test_table_shadow[GTA4L_EMMC_BLOCK_DMA_TABLE_BYTES];
 static uint8_t gta4l_test_buffer_shadow[
     GTA4L_EMMC_BLOCK_BULK_CHUNK_BYTES + PAGE_SIZE];

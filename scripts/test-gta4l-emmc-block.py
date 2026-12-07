@@ -3458,6 +3458,52 @@ def check_adapter_source():
         'adapter must observe the actual sweep subrequest decomposition'
 
 
+def check_log_window_source():
+    """Pin the opt-in log window's wiring, separate from its host module."""
+    device = ROOT
+    adapter = (device / 'package' / 'Gta4lEmmcBlock.cpp').read_text()
+    ring = (device / 'package' / 'Gta4lLogRing.c').read_text()
+    header = (device / 'package' / 'Gta4lLogRing.h').read_text()
+    pull = (device / 'scripts' / 'pull-gta4l-log.sh').read_text()
+
+    assert '#include "Gta4lLogRing.h"' in adapter, \
+        'adapter must use the shared log-window module'
+    assert 'gta4l_log_plan_build(&geometry, &plan, &reason)' in adapter, \
+        'log start must build the fixed window plan'
+    assert 'gta4l_log_sector(&logPlan, lba,' in adapter, \
+        'log writes must pass the independent sector bound check'
+    assert 'storeWriteMulti((uint32_t)lba, block)' in adapter, \
+        'log writes must reuse the qualified 4 KiB slot path'
+    assert '(void)logStart();' in adapter, \
+        'the verified-root path must start the opt-in window'
+    assert 'PE_parse_boot_argn("gta4l-log", &value, sizeof(value))' in \
+        adapter and '(value != 1u)' in adapter, \
+        'the window must stay opt-in on gta4l-log=1'
+    assert 'logArmed = false;' in adapter and \
+        'logFailures++;' in adapter, \
+        'a log write failure must latch the window closed'
+    assert 'storeWriteFailed' not in adapter[
+        adapter.index('Gta4lEmmcBlock::logFlushLocked'):
+        adapter.index('Gta4lEmmcBlock::logEntry')], \
+        'the log window must not touch the Data store write latch'
+    assert 'GTA4L_LOG_INTERVAL_MS 2000u' in adapter, \
+        'the periodic flush interval is pinned'
+    assert 'GTA4L_EMMC_EXT_CSD_CACHE_CTRL_OFF' in adapter, \
+        'the window must refuse a cache-enabled card like the store'
+    assert 'gta4l_log_crc32' in ring and 'gta4l_log_chunk_next' in ring, \
+        'the log module must carry its own ring and CRC'
+    assert 'GTA4L_LOG_WINDOW_BLOCKS 4096u' in header, \
+        'the window size is pinned'
+    assert 'PE_parse_boot_argn("gta4l-deadline"' in adapter and \
+        'GTA4L_LOG_INTERVAL_MS 1000u' in adapter, \
+        'the writer must tick once a second and report the deadline'
+    assert 'of=/tmp/gta4l-log.bin' in pull and \
+        'of=/dev/block' not in pull, \
+        'the pull script must never write a block device'
+    assert 'skip=$skip count=4096' in pull, \
+        'the pull script must read exactly the window'
+
+
 def compile_adapter(compiler, temp):
     cxx = shutil.which('g++') or shutil.which('clang++')
     if not cxx:
@@ -3848,6 +3894,7 @@ def main():
                 (run.stdout + run.stderr)
             print(f'PASS mutation {name} rejected ({scenario})')
         check_adapter_source()
+        check_log_window_source()
         check_sha_provider(compiler, temp)
         run, built, policy_objects = compile_adapter(compiler, temp)
         if run is None:
