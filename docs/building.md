@@ -411,7 +411,10 @@ python3 -B scripts/package-gta4l-diagnostic.py \
 ```
 
 `ARGS` holds only the image-specific arguments; the builder adds the
-`[payload] kernel_args` of `board.toml` and the diagnostic personality. It
+`[payload] kernel_args` of `board.toml` and the diagnostic personality. Add
+`--kernel-arg=gta4l-log=1` (and, for a deadline panic,
+`--kernel-arg=gta4l-deadline=480`) when the boot must keep its `dmesg` in the
+eMMC window; see [storage.md](storage.md#log-window). It
 copies the device checkout to a temporary directory, runs `unixnu build
 payload` there and copies the result out, so it writes into
 `$OUT/payload/` as an intermediate step: do not run two builds that share
