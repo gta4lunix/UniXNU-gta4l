@@ -20,6 +20,7 @@
 #include "Gta4lHimaxPanels.h"
 
 int gta4l_novatek_probe_line(char *out, unsigned int size);
+int gta4l_novatek_run(void);
 
 struct gta4l_himax_state gta4l_himax;
 
@@ -192,6 +193,15 @@ gta4l_himax_notify(void)
 	if (sink != NULL) {
 		sink(gta4l_touch_sink_ctx);
 	}
+}
+
+/* The Novatek path publishes through the same weak ring; it only needs the
+ * out-of-lock notification. */
+void
+gta4l_touch_notify(void)
+{
+	gta4l_touch_pending = 1u;
+	gta4l_himax_notify();
 }
 
 /* Board HID probe state (Gta4lHidProbe.cpp). */
@@ -1144,7 +1154,14 @@ gta4l_himax_start(void)
 	kern_return_t started;
 
 	if (gta4l_touch_enabled == 0u) {
-		return;
+		uint32_t nt = 0u;
+
+		if (!((PE_parse_boot_argn("gta4l-touch-nt", &nt,
+		    sizeof(nt)) != 0) && (nt != 0u)) &&
+		    !((PE_parse_boot_argn("gta4l-touch-nt-hid", &nt,
+		    sizeof(nt)) != 0) && (nt != 0u))) {
+			return;
+		}
 	}
 	started = kernel_thread_start(gta4l_himax_thread, NULL, &thread);
 	if (started != KERN_SUCCESS) {
@@ -1170,9 +1187,16 @@ gta4l_himax_run(void)
 	{
 		char nt_line[160];
 		uint32_t nt_enabled = 0u;
+		uint32_t nt_hid = 0u;
 
-		/* Diagnostic-only Novatek first stage; it reports and panics
-		 * before the Himax path so one payload can probe either. */
+		/* The Novatek driver owns SE0 and never returns from its poll
+		 * loop, so it runs before the Himax path. The diagnostic token
+		 * keeps the one-line panic report. */
+		if ((PE_parse_boot_argn("gta4l-touch-nt-hid", &nt_hid,
+		    sizeof(nt_hid)) != 0) && (nt_hid != 0u)) {
+			(void)gta4l_novatek_run();
+			return;
+		}
 		if ((PE_parse_boot_argn("gta4l-touch-nt", &nt_enabled,
 		    sizeof(nt_enabled)) != 0) && (nt_enabled != 0u) &&
 		    (gta4l_novatek_probe_line(nt_line,

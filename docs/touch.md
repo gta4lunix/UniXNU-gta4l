@@ -132,11 +132,19 @@ It runs only with `gta4l-touch-nt=1` and panics with that line, so a
 diagnostic image can report it without a serial console. The line also carries
 `parts=` and `crc=` from the firmware stage.
 
-With `gta4l-touch-nt-dl=1` as well, it parses the embedded NT36523 image,
-writes the ILM and DLM partitions to SRAM, loads the bootloader CRC banks and
-enables the CRC check, then reports the CRC-done flag. It does **not** start
-the firmware, read frames or publish contacts, and it has never run on
-hardware. The start sequence and the frame layout are still unknown. A firmware blob can be
+With `gta4l-touch-nt-dl=1` as well it parses the embedded image, writes every
+partition, enables the bootloader CRC, sets Boot Ready and waits for the
+firmware to report its reset state. The event buffer, boot sequence and
+65-byte frame layout follow the tested Linux nt36523 SPI driver for the same
+tablet; the driver still needs a hardware run.
+
+`gta4l-touch-nt-hid=1` runs the full driver instead of the panic report:
+identify, download the selected panel image, boot, then poll the event buffer
+every 16 ms and publish contacts through the same HID ring as the Himax glue.
+It is built from `package/Gta4lNovatekTouch.c` and the pure decoder in
+`package/Gta4lNovatekFrame.h`; `scripts/test-gta4l-novatek-touch.py` pins the
+frame decode and the controller sequence on the host. No Novatek unit has run
+it yet, and each panel image must be collected first. A firmware blob can be
 validated on the host before any image:
 
 ```sh

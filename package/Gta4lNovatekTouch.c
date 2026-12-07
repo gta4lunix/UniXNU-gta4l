@@ -1,33 +1,39 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 //
-// gta4l Novatek NT36523 touch probe (first stage).
+// gta4l Novatek NT36523 touch driver.
 //
-// Derived from register facts and the published behaviour of the vendor
-// driver and the GPL-2.0-only Arch port (drivers/input/touchscreen/
-// novatek-nt36523-spi.c); no GPL code is copied. The probe is opt-in with
-// "gta4l-touch-nt=1" and is currently diagnostic only: it brings up the
-// shared QUP SE0 SPI block, resets the controller, reads its chip ID and
-// validates the embedded firmware image, then panics with one line so the
-// result is visible without a serial console. It publishes no contacts.
+// The controller sits on the shared QUP SE0 SPI block (mode 3) and speaks the
+// NT36xxx page protocol: a 0xff page-select write, then a one-byte command
+// with the low address, with one dummy byte before read data. The panel
+// firmware is a Samsung `novatek_ts_fw_<panel>.bin` package; the boot
+// sequence, partition headers and 65-byte frame layout follow the tested
+// Linux nt36523 SPI driver for the same tablet tree. No GPL code is copied.
 //
-// The bus, pin and clock setup mirrors the Himax glue because both
-// controllers sit on the same SE0 block; the duplication is temporary until
-// one board touch-bus helper serves both drivers.
+// "gta4l-touch-nt-hid=1" runs the driver: identify, download the selected
+// panel image, boot the firmware, poll the event buffer and publish contacts
+// through the same weak HID ring the Himax glue uses. "gta4l-touch-nt=1"
+// keeps the staged diagnostic: it reports one line and the caller panics.
 
 #include <sys/types.h>
 #include <pexpert/pexpert.h>
 #include <kern/debug.h>
+#include <kern/thread.h>
 #include <machine/machine_routines.h>
 #include <string.h>
 #include <vm/vm_kern.h>
 
 #include "GeniSpi.h"
 #include "Gta4lNovatekPanels.h"
+#include "Gta4lNovatekFrame.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void IODelay(unsigned int microseconds);
+extern void IOSleep(unsigned int milliseconds);
+extern void IOLog(const char *format, ...);
 
 #define NT_ARG "gta4l-touch-nt"
+#define NT_HID_ARG "gta4l-touch-nt-hid"
+#define NT_DIAG_DL_ARG "gta4l-touch-nt-dl"
 #define NT_PANEL_ARG "gta4l-touch-nt-panel"
 
 #define NT_GCC_VOTE_PHYS 0x01479000u
@@ -64,35 +70,75 @@ extern void IODelay(unsigned int microseconds);
 #define NT_SPI_MODE 3u
 #define NT_IRQ_GPIO 80u
 
-/* NT36523 register facts (vendor and Arch driver). */
-#define NT_PAGE_REG 0xffu
+/* NT36523 page protocol. */
+#define NT_REG_PAGE 0xffu
+#define NT_SPI_WRITE_MASK 0x80u
+#define NT_SPI_READ_MASK 0x7fu
+#define NT_SPI_DUMMY_BYTES 1u
+#define NT_XFER_MAX 4096u
+#define NT_PAGE_CHUNK 128u
+
+/* NT36523 register facts (vendor and tested Linux driver). */
 #define NT_ENG_RST_ADDR 0x7fff80u
 #define NT_CHIP_ID_ADDR 0x3f004u
 #define NT_CHIP_ID_LEN 6u
 #define NT_SWRST_N8_ADDR 0x3f0feu
 #define NT_SPI_RD_FAST_ADDR 0x3f310u
 #define NT_BOOT_RDY_ADDR 0x3f10du
-#define NT_SECTOR 4096u
-#define NT_HEADER_MIN 0x30u
+#define NT_TX_AUTO_COPY_ADDR 0x3f7e8u
+#define NT_SPI_DMA_TX_ADDR 0x3f7f1u
+#define NT_BLD_CRC_EN_ADDR 0x3f30eu
+#define NT_BLD_CRC_FLAG_ADDR 0x3f133u
+#define NT_ILM_DES_ADDR 0x3f128u
+#define NT_ILM_LEN_ADDR 0x3f118u
+#define NT_ILM_CRC_ADDR 0x3f100u
+#define NT_DLM_DES_ADDR 0x3f12cu
+#define NT_DLM_LEN_ADDR 0x3f130u
+#define NT_DLM_CRC_ADDR 0x3f104u
+
+#define NT_EVENT_BUF_ADDR 0x2fe00u
+#define NT_EVENT_RESET_COMPLETE 0x60u
+#define NT_EVENT_HOST_CMD 0x50u
+#define NT_EVENT_FWINFO 0x78u
+#define NT_EVENT_PROJECTID 0x9au
+#define NT_CMD_FW_CRC_ENABLE 0xaeu
+#define NT_CMD_DEEP_SLEEP 0x11u
+#define NT_RESET_STATE_INIT 0xa0u
+#define NT_RESET_STATE_MAX 0xafu
+
+#define NT_FLASH_SECTOR 4096u
+#define NT_FW_HEADER_MIN 0x30u
+#define NT_FW_MAX_PARTITIONS 64u
+#define NT_POLL_MS 16u
 
 static const uint8_t kChipId[NT_CHIP_ID_LEN] =
     { 0xff, 0xff, 0xff, 0x23, 0x65, 0x03 };
 static const uint8_t kChipIdMask[NT_CHIP_ID_LEN] =
     { 0, 0, 0, 1, 1, 1 };
 
+struct nt_bin {
+	uint32_t sram;
+	uint32_t bin;
+	uint32_t size;
+	uint32_t crc;
+};
+
 struct nt_state {
 	uint32_t stage;
 	int32_t error;
 	uint32_t id[NT_CHIP_ID_LEN];
 	uint32_t id_match;
-	uint32_t blob_bytes;
-	uint32_t blob_sectors;
-	uint32_t blob_ok;
 	uint32_t panel_index;
 	uint32_t parts;
-	uint32_t bytes;
-	uint32_t crc_seen;
 	uint32_t downloaded;
+	uint32_t booted;
+	uint32_t fw_ver;
+	uint32_t frame_ok;
+	uint32_t contacts;
+	uint32_t max_x;
+	uint32_t max_y;
+	struct nt_bin bin[NT_FW_MAX_PARTITIONS];
+	uint32_t cascade;
 };
 
 #define NT_PANEL_ENTRY(name, blob, size) { name, blob, size },
@@ -103,6 +149,7 @@ struct nt_panel {
 };
 static const struct nt_panel nt_panels[] = { GTA4L_NOVATEK_PANELS(NT_PANEL_ENTRY) };
 #undef NT_PANEL_ENTRY
+#define NT_PANEL_COUNT (sizeof(nt_panels) / sizeof(nt_panels[0]))
 
 static struct nt_state nt;
 static vm_offset_t nt_gcc_vote;
@@ -111,6 +158,15 @@ static vm_offset_t nt_tlmm;
 static vm_offset_t nt_wrap;
 static vm_offset_t nt_se0;
 static struct geni_spi nt_spi;
+
+/* The HID ring is defined by the Himax glue (weak) and overridden by
+ * ShengHidInput. The sink notification is exported by the same glue. */
+extern volatile uint32_t native_touch_seq;
+extern volatile uint32_t native_touch_count;
+extern volatile int native_touch_ids[12];
+extern volatile int native_touch_xs[12];
+extern volatile int native_touch_ys[12];
+extern void gta4l_touch_notify(void);
 
 static uint32_t
 nt_read32(vm_offset_t base, uint32_t offset)
@@ -250,32 +306,40 @@ nt_spi_init(void)
 	return geni_spi_set_clock(&nt_spi, NT_SPI_HZ, NT_SCLK_HZ, 0);
 }
 
-/* One NT transfer: function byte with address high/mid/low, then payload. */
 static int
-nt_addr_xfer(uint32_t addr, uint8_t *data, uint32_t len, int write)
+nt_spi_write(uint8_t command, const uint8_t *data, uint32_t len)
 {
-	uint8_t frame[4u + 32u];
-	uint8_t reply[4u + 32u];
-	uint32_t i;
+	uint8_t frame[1u + NT_PAGE_CHUNK];
 
-	if (len > 32u) {
+	if (len > NT_PAGE_CHUNK) {
 		return -1;
 	}
-	frame[0] = (uint8_t)(((addr >> 15) & 0xffu) |
-	    (write ? 0x80u : 0x00u));
-	frame[1] = (uint8_t)((addr >> 7) & 0xffu);
-	frame[2] = (uint8_t)((addr & 0x7fu) << 1);
-	frame[3] = 0u;
-	for (i = 0u; i < len; i++) {
-		frame[4u + i] = write ? data[i] : 0u;
+	frame[0] = (uint8_t)(command | NT_SPI_WRITE_MASK);
+	if (len != 0u) {
+		memcpy(&frame[1], data, len);
 	}
-	if (geni_spi_transfer(&nt_spi, frame, reply, 4u + len, 0) != 0) {
+	return geni_spi_transfer(&nt_spi, frame, NULL, 1u + len, 0) == 0 ?
+	    0 : -1;
+}
+
+static int
+nt_spi_read(uint8_t command, uint8_t *data, uint32_t len)
+{
+	uint8_t frame[1u + NT_SPI_DUMMY_BYTES + GTA4L_NOVATEK_FRAME_BYTES];
+	uint8_t reply[1u + NT_SPI_DUMMY_BYTES + GTA4L_NOVATEK_FRAME_BYTES];
+	uint32_t at;
+
+	if (len > GTA4L_NOVATEK_FRAME_BYTES) {
 		return -1;
 	}
-	if (!write) {
-		for (i = 0u; i < len; i++) {
-			data[i] = reply[4u + i];
-		}
+	memset(frame, 0, sizeof(frame));
+	frame[0] = (uint8_t)(command & NT_SPI_READ_MASK);
+	if (geni_spi_transfer(&nt_spi, frame, reply,
+	    1u + NT_SPI_DUMMY_BYTES + len, 0) != 0) {
+		return -1;
+	}
+	for (at = 0u; at < len; at++) {
+		data[at] = reply[1u + NT_SPI_DUMMY_BYTES + at];
 	}
 	return 0;
 }
@@ -283,13 +347,11 @@ nt_addr_xfer(uint32_t addr, uint8_t *data, uint32_t len, int write)
 static int
 nt_set_page(uint32_t addr)
 {
-	uint8_t page[4];
+	uint8_t page[2];
 
-	page[0] = (uint8_t)(addr >> 16);
-	page[1] = (uint8_t)(addr >> 24);
-	page[2] = 0u;
-	page[3] = 0u;
-	return nt_addr_xfer(NT_PAGE_REG, page, 4u, 1);
+	page[0] = (uint8_t)((addr >> 15) & 0xffu);
+	page[1] = (uint8_t)((addr >> 7) & 0xffu);
+	return nt_spi_write(NT_REG_PAGE, page, 2u);
 }
 
 static int
@@ -298,22 +360,48 @@ nt_read_addr(uint32_t addr, uint8_t *data, uint32_t len)
 	if (nt_set_page(addr) != 0) {
 		return -1;
 	}
-	return nt_addr_xfer(addr & 0xffffu, data, len, 0);
+	return nt_spi_read((uint8_t)(addr & 0x7fu), data, len);
+}
+
+static int
+nt_write_addr(uint32_t addr, const uint8_t *data, uint32_t len)
+{
+	if (nt_set_page(addr) != 0) {
+		return -1;
+	}
+	return nt_spi_write((uint8_t)(addr & 0x7fu), data, len);
 }
 
 static int
 nt_write_addr_u8(uint32_t addr, uint8_t value)
 {
-	if (nt_set_page(addr) != 0) {
-		return -1;
-	}
-	return nt_addr_xfer(addr & 0xffffu, &value, 1u, 1);
+	return nt_write_addr(addr, &value, 1u);
+}
+
+static int
+nt_read_addr_u8(uint32_t addr, uint8_t *value)
+{
+	return nt_read_addr(addr, value, 1u);
 }
 
 static int
 nt_eng_reset(void)
 {
-	return nt_write_addr_u8(NT_ENG_RST_ADDR, 0x5au);
+	if (nt_write_addr_u8(NT_ENG_RST_ADDR, 0x5au) != 0) {
+		return -1;
+	}
+	IOSleep(2u);
+	return 0;
+}
+
+static int
+nt_bootloader_reset(void)
+{
+	if (nt_write_addr_u8(NT_SWRST_N8_ADDR, 0x69u) != 0) {
+		return -1;
+	}
+	IOSleep(6u);
+	return nt_write_addr_u8(NT_SPI_RD_FAST_ADDR, 0x00u);
 }
 
 static int
@@ -322,17 +410,13 @@ nt_identify(void)
 	uint8_t id[NT_CHIP_ID_LEN];
 	uint32_t i;
 	uint32_t matched = 1u;
-	int result;
 
 	nt.error = -20;
-	result = nt_write_addr_u8(NT_SWRST_N8_ADDR, 0x69u);
-	if (result != 0) {
+	if (nt_bootloader_reset() != 0) {
 		return -1;
 	}
-	(void)nt_write_addr_u8(NT_SPI_RD_FAST_ADDR, 0x00u);
 	nt.error = -21;
-	result = nt_read_addr(NT_CHIP_ID_ADDR, id, NT_CHIP_ID_LEN);
-	if (result != 0) {
+	if (nt_read_addr(NT_CHIP_ID_ADDR, id, NT_CHIP_ID_LEN) != 0) {
 		return -1;
 	}
 	for (i = 0u; i < NT_CHIP_ID_LEN; i++) {
@@ -346,44 +430,6 @@ nt_identify(void)
 	return matched ? 0 : -1;
 }
 
-/* Firmware structure check; the download itself is not implemented yet. */
-static int
-nt_check_blob(const uint8_t *data, uint32_t size)
-{
-	uint32_t sectors;
-	uint32_t end;
-	uint32_t start;
-
-	if ((size == 0u) || ((size % NT_SECTOR) != 0u)) {
-		return -1;
-	}
-	sectors = size / NT_SECTOR;
-	while (sectors > 0u) {
-		const uint8_t *flag = data + sectors * NT_SECTOR - 3u;
-		if (((flag[0] == 'N') && (flag[1] == 'V') && (flag[2] == 'T')) ||
-		    ((flag[0] == 'M') && (flag[1] == 'O') && (flag[2] == 'D'))) {
-			break;
-		}
-		sectors--;
-	}
-	if (sectors == 0u) {
-		return -1;
-	}
-	start = sectors * NT_SECTOR - NT_SECTOR;
-	if ((uint8_t)(data[start] + data[start + 1u]) != 0xffu) {
-		return -1;
-	}
-	end = (uint32_t)data[0] | ((uint32_t)data[1] << 8) |
-	    ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
-	if ((end < NT_HEADER_MIN) || (end > sectors * NT_SECTOR)) {
-		return -1;
-	}
-	nt.blob_sectors = sectors;
-	return 0;
-}
-
-static int nt_write_addr(uint32_t addr, const uint8_t *data, uint32_t len);
-
 static uint32_t
 nt_le32(const uint8_t *p)
 {
@@ -391,216 +437,513 @@ nt_le32(const uint8_t *p)
 	    ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+/* The image ends at the last whole sector carrying the vendor flag; its
+ * first two bytes of that sector are the version and its complement. */
+static uint32_t
+nt_image_bytes(const uint8_t *data, uint32_t size)
+{
+	uint32_t sectors = size / NT_FLASH_SECTOR;
+
+	while (sectors > 0u) {
+		const uint8_t *flag = data + sectors * NT_FLASH_SECTOR - 3u;
+
+		if (((flag[0] == 'N') && (flag[1] == 'V') && (flag[2] == 'T')) ||
+		    ((flag[0] == 'M') && (flag[1] == 'O') && (flag[2] == 'D'))) {
+			return sectors * NT_FLASH_SECTOR;
+		}
+		sectors--;
+	}
+	return 0u;
+}
+
+/* Partition table of a firmware package: ILM and DLM first, then the header
+ * and information sections, then DLM overlays. The layout is the one the
+ * tested Linux driver parses for this panel family. */
 static int
-nt_write_sram(uint32_t sram, uint32_t bin, uint32_t size, const uint8_t *data)
+nt_parse_blob(const uint8_t *data, uint32_t size)
+{
+	uint32_t need;
+	uint32_t base;
+	uint32_t end;
+	uint32_t info = 0u;
+	uint32_t ovly;
+	uint32_t parts;
+	uint32_t pos;
+	uint32_t index;
+	uint32_t found_header = 0u;
+
+	need = nt_image_bytes(data, size);
+	if (need == 0u) {
+		return -1;
+	}
+	base = need - NT_FLASH_SECTOR;
+	if ((uint8_t)(data[base] + data[base + 1u]) != 0xffu) {
+		return -1;
+	}
+	end = nt_le32(data);
+	if ((end < NT_FW_HEADER_MIN) || (end > need)) {
+		return -1;
+	}
+	nt.cascade = (data[0x20u] & 0x02u) ? 1u : 0u;
+	if (nt.cascade != 0u) {
+		for (pos = 0x30u; pos < end / 2u; pos += 0x10u) {
+			info++;
+		}
+		info++;
+	} else {
+		for (pos = 0x30u; pos < end; pos += 0x10u) {
+			info++;
+		}
+	}
+	ovly = (data[0x28u] & 0x10u) ? (data[0x28u] & 0x0fu) : 0u;
+	parts = 2u + info + ovly;
+	if (parts > NT_FW_MAX_PARTITIONS) {
+		return -1;
+	}
+	bzero(nt.bin, sizeof(nt.bin));
+	for (index = 0u; index < 2u; index++) {
+		nt.bin[index].bin = nt_le32(data + index * 12u);
+		nt.bin[index].sram = nt_le32(data + 4u + index * 12u);
+		nt.bin[index].size = nt_le32(data + 8u + index * 12u);
+		nt.bin[index].crc = nt_le32(data + 0x18u + index * 4u);
+	}
+	pos = 0u;
+	for (index = 2u; index < 2u + info; index++) {
+		if (found_header == 0u) {
+			pos = 0x30u + 0x10u * (index - 2u);
+		} else if (nt.cascade != 0u) {
+			pos = end - 0x10u;
+		}
+		nt.bin[index].sram = nt_le32(data + pos);
+		nt.bin[index].size = nt_le32(data + pos + 4u);
+		nt.bin[index].bin = nt_le32(data + pos + 8u);
+		nt.bin[index].crc = nt_le32(data + pos + 12u);
+		if ((nt.bin[index].bin < end) && (nt.bin[index].size != 0u)) {
+			found_header = 1u;
+		}
+	}
+	for (index = 2u + info; index < parts; index++) {
+		uint32_t n = index - 2u - info;
+		uint32_t at = nt.bin[1].bin + 0x10u * n;
+
+		if (at + 16u > need) {
+			return -1;
+		}
+		nt.bin[index].sram = nt_le32(data + at);
+		nt.bin[index].size = nt_le32(data + at + 4u);
+		nt.bin[index].bin = nt_le32(data + at + 8u);
+		nt.bin[index].crc = nt_le32(data + at + 12u);
+	}
+	for (index = 0u; index < parts; index++) {
+		if ((nt.bin[index].bin > need) ||
+		    (nt.bin[index].size > need - nt.bin[index].bin)) {
+			return -1;
+		}
+	}
+	nt.parts = parts;
+	return 0;
+}
+
+static int
+nt_write_sram(const struct nt_bin *part, const uint8_t *data)
 {
 	uint32_t offset = 0u;
 
-	while (offset < size) {
-		uint32_t chunk = size - offset;
-		if (chunk > 16u) {
-			chunk = 16u;
+	/* The vendor writes one byte past each partition; the write pads it. */
+	while (offset <= part->size) {
+		uint8_t chunk[NT_PAGE_CHUNK + 1u];
+		uint32_t left = part->size + 1u - offset;
+		uint32_t take = (left > NT_PAGE_CHUNK) ? NT_PAGE_CHUNK : left;
+
+		memset(chunk, 0, sizeof(chunk));
+		if (offset < part->size) {
+			uint32_t copy = part->size - offset;
+
+			if (copy > take) {
+				copy = take;
+			}
+			memcpy(chunk, data + part->bin + offset, copy);
 		}
-		if (nt_set_page(sram + offset) != 0) {
+		if (nt_write_addr(part->sram + offset, chunk, take) != 0) {
 			return -1;
 		}
-		if (nt_addr_xfer((sram + offset) & 0xffffu,
-		    (uint8_t *)(data + bin + offset), chunk, 1) != 0) {
-			return -1;
-		}
-		offset += chunk;
+		offset += take;
 	}
 	return 0;
 }
 
 static int
-nt_crc_bank(uint32_t des, uint32_t len_reg, uint32_t sum_reg,
-    uint32_t sram, uint32_t size, uint32_t crc)
+nt_set_crc_bank(uint32_t des, uint32_t len_reg, uint32_t sum_reg,
+    const struct nt_bin *part)
 {
 	uint8_t buf[4];
 
-	buf[0] = (uint8_t)sram;
-	buf[1] = (uint8_t)(sram >> 8);
-	buf[2] = (uint8_t)(sram >> 16);
+	buf[0] = (uint8_t)part->sram;
+	buf[1] = (uint8_t)(part->sram >> 8);
+	buf[2] = (uint8_t)(part->sram >> 16);
 	if (nt_write_addr(des, buf, 3u) != 0) {
 		return -1;
 	}
-	buf[0] = (uint8_t)size;
-	buf[1] = (uint8_t)(size >> 8);
-	buf[2] = (uint8_t)(size >> 16);
+	buf[0] = (uint8_t)part->size;
+	buf[1] = (uint8_t)(part->size >> 8);
+	buf[2] = (uint8_t)(part->size >> 16);
 	if (nt_write_addr(len_reg, buf, 3u) != 0) {
 		return -1;
 	}
-	buf[0] = (uint8_t)crc;
-	buf[1] = (uint8_t)(crc >> 8);
-	buf[2] = (uint8_t)(crc >> 16);
-	buf[3] = (uint8_t)(crc >> 24);
+	buf[0] = (uint8_t)part->crc;
+	buf[1] = (uint8_t)(part->crc >> 8);
+	buf[2] = (uint8_t)(part->crc >> 16);
+	buf[3] = (uint8_t)(part->crc >> 24);
 	return nt_write_addr(sum_reg, buf, 4u);
 }
 
 static int
-nt_write_addr(uint32_t addr, const uint8_t *data, uint32_t len)
+nt_wait_state(uint8_t state, uint32_t retries)
 {
-	if (nt_set_page(addr) != 0) {
-		return -1;
+	uint8_t buf[5];
+	uint32_t at;
+
+	for (at = 0u; at <= retries; at++) {
+		if (nt_read_addr(NT_EVENT_BUF_ADDR | NT_EVENT_RESET_COMPLETE,
+		    buf, sizeof(buf)) == 0) {
+			if ((buf[0] >= state) && (buf[0] <= NT_RESET_STATE_MAX)) {
+				return 0;
+			}
+		}
+		IOSleep(10u);
 	}
-	return nt_addr_xfer(addr & 0xffffu, (uint8_t *)data, len, 1);
+	return -1;
 }
 
 static int
-nt_download(const struct nt_panel *panel)
+nt_wait_dma_tx(void)
 {
-	const uint8_t *data = panel->blob;
-	uint32_t size = panel->size;
-	uint32_t sectors;
-	uint32_t end;
-	uint32_t start;
-	uint32_t ilm_bin, ilm_sram, ilm_len, ilm_crc;
-	uint32_t dlm_bin, dlm_sram, dlm_len, dlm_crc;
-	uint8_t flag;
+	uint32_t at;
+	uint8_t value;
 
-	if (nt_check_blob(data, size) != 0) {
+	for (at = 0u; at < 200u; at++) {
+		if (nt_read_addr_u8(NT_SPI_DMA_TX_ADDR, &value) != 0) {
+			return -1;
+		}
+		if (value == 0u) {
+			return 0;
+		}
+		IOSleep(1u);
+	}
+	return -1;
+}
+
+static int
+nt_boot(const uint8_t *data)
+{
+	uint32_t index;
+	uint32_t at;
+	uint8_t value;
+
+	nt.error = -30;
+	if (nt_bootloader_reset() != 0) {
 		return -1;
 	}
-	sectors = nt.blob_sectors;
-	start = sectors * NT_SECTOR - NT_SECTOR;
-	end = nt_le32(data);
-	(void)end;
-	ilm_bin = nt_le32(data);
-	ilm_sram = nt_le32(data + 4);
-	ilm_len = nt_le32(data + 8);
-	ilm_crc = nt_le32(data + 0x18);
-	dlm_bin = nt_le32(data + 12);
-	dlm_sram = nt_le32(data + 16);
-	dlm_len = nt_le32(data + 20);
-	dlm_crc = nt_le32(data + 0x1c);
-	if ((ilm_bin + ilm_len > size) || (dlm_bin + dlm_len > size) ||
-	    (ilm_len == 0u) || (dlm_len == 0u) || (start < NT_SECTOR)) {
+	nt.error = -31;
+	if ((nt_set_crc_bank(NT_ILM_DES_ADDR, NT_ILM_LEN_ADDR,
+	    NT_ILM_CRC_ADDR, &nt.bin[0]) != 0) ||
+	    (nt_set_crc_bank(NT_DLM_DES_ADDR, NT_DLM_LEN_ADDR,
+	    NT_DLM_CRC_ADDR, &nt.bin[1]) != 0)) {
 		return -1;
 	}
-	nt.parts = 2u;
-	nt.bytes = ilm_len + dlm_len;
-	if (nt_write_sram(ilm_sram, ilm_bin, ilm_len, data) != 0) {
+	if (nt.cascade != 0u) {
+		if (nt_write_addr_u8(NT_TX_AUTO_COPY_ADDR, 0x69u) != 0) {
+			return -1;
+		}
+	}
+	nt.error = -32;
+	for (index = 0u; index < nt.parts; index++) {
+		if (nt.bin[index].size == 0u) {
+			continue;
+		}
+		if (nt_write_sram(&nt.bin[index], data) != 0) {
+			return -1;
+		}
+	}
+	if (nt.cascade != 0u) {
+		if (nt_wait_dma_tx() != 0) {
+			return -1;
+		}
+	}
+	nt.error = -33;
+	if (nt_read_addr_u8(NT_BLD_CRC_EN_ADDR, &value) != 0) {
 		return -1;
 	}
-	if (nt_write_sram(dlm_sram, dlm_bin, dlm_len, data) != 0) {
+	value |= 0x80u;
+	if (nt_write_addr_u8(NT_BLD_CRC_EN_ADDR, value) != 0) {
 		return -1;
 	}
-	nt.parts = 3u;
-	if ((nt_crc_bank(0x3f128u, 0x3f118u, 0x3f100u, ilm_sram, ilm_len,
-	    ilm_crc) != 0) ||
-	    (nt_crc_bank(0x3f12cu, 0x3f130u, 0x3f104u, dlm_sram, dlm_len,
-	    dlm_crc) != 0)) {
+	if ((nt_write_addr_u8(NT_EVENT_BUF_ADDR | NT_EVENT_RESET_COMPLETE,
+	    0x00u) != 0) ||
+	    (nt_write_addr_u8(NT_EVENT_BUF_ADDR | NT_EVENT_HOST_CMD,
+	    NT_CMD_FW_CRC_ENABLE) != 0) ||
+	    (nt_write_addr_u8(NT_BOOT_RDY_ADDR, 0x01u) != 0)) {
 		return -1;
 	}
-	nt.parts = 4u;
-	if (nt_write_addr_u8(0x3f30eu, 0x01u) != 0) {
-		return 0;
+	IOSleep(6u);
+	nt.error = -34;
+	if (nt_wait_state(NT_RESET_STATE_INIT, 10u) != 0) {
+		return -1;
 	}
-	nt.downloaded = 1u;
-	(void)nt_read_addr(0x3f133u, &flag, 1u);
-	nt.crc_seen = flag;
+	/* Baseline calibration is not fatal; give it time if it reports. */
+	(void)nt_wait_state(0xa1u, 50u);
+	nt.error = -35;
+	for (at = 0u; at < 4u; at++) {
+		uint8_t info[38];
+
+		if (nt_read_addr(NT_EVENT_BUF_ADDR | NT_EVENT_FWINFO, info,
+		    sizeof(info)) != 0) {
+			return -1;
+		}
+		if ((uint8_t)(info[0] + info[1]) == 0xffu) {
+			nt.fw_ver = info[0];
+			nt.max_x = ((uint32_t)info[4] << 8) | info[5];
+			nt.max_y = ((uint32_t)info[6] << 8) | info[7];
+			if ((nt.max_x == 0u) || (nt.max_y == 0u)) {
+				nt.max_x = 1200u;
+				nt.max_y = 2000u;
+			}
+			break;
+		}
+	}
+	if ((nt.max_x == 0u) || (nt.max_y == 0u)) {
+		nt.max_x = 1200u;
+		nt.max_y = 2000u;
+	}
+	if (nt_set_page(NT_EVENT_BUF_ADDR) != 0) {
+		return -1;
+	}
+	nt.booted = 1u;
+	nt.error = 0;
 	return 0;
 }
 
-int
-gta4l_novatek_probe_line(char *out, unsigned int size)
+static int
+nt_read_frame(uint8_t *data)
 {
-	char panel[24];
-	uint32_t enabled = 0u;
-	unsigned int used;
+	return nt_spi_read(0x00u, data, GTA4L_NOVATEK_FRAME_BYTES);
+}
 
-	if (PE_parse_boot_argn(NT_ARG, &enabled, sizeof(enabled)) == 0) {
-		return 0;
+static void
+nt_publish(const struct gta4l_novatek_contact *contacts, uint32_t count)
+{
+	uint32_t seq;
+	uint32_t index;
+	uint32_t max_x = (nt.max_x > 1u) ? (nt.max_x - 1u) : 1u;
+	uint32_t max_y = (nt.max_y > 1u) ? (nt.max_y - 1u) : 1u;
+
+	if (count > 12u) {
+		count = 12u;
 	}
-	if (enabled == 0u) {
-		return 0;
+	seq = native_touch_seq;
+	native_touch_seq = seq | 1u;
+	__asm__ volatile("dmb ish" ::: "memory");
+	for (index = 0u; index < count; index++) {
+		native_touch_ids[index] = (int)contacts[index].id;
+		native_touch_xs[index] =
+		    (int)(((uint32_t)contacts[index].x * 30479u) / max_x);
+		native_touch_ys[index] =
+		    (int)(((uint32_t)contacts[index].y * 20319u) / max_y);
 	}
-	nt.panel_index = 0u;
-	if (PE_parse_boot_argn(NT_PANEL_ARG, panel, sizeof(panel))) {
-		/* Panel selection lands with the download path. */
+	native_touch_count = count;
+	__asm__ volatile("dmb ish" ::: "memory");
+	native_touch_seq = (seq + 2u) & ~1u;
+	gta4l_touch_notify();
+}
+
+static uint32_t
+nt_hid_requested(void)
+{
+	uint32_t value = 0u;
+
+	return (PE_parse_boot_argn("gta4l-touch-hid", &value,
+	    sizeof(value)) != 0) && (value == 1u) ? 1u : 0u;
+}
+
+static const struct nt_panel *
+nt_panel_for_boot(void)
+{
+	char name[24];
+	uint32_t index;
+
+	if (NT_PANEL_COUNT == 0u) {
+		return NULL;
 	}
+	if (PE_parse_boot_argn(NT_PANEL_ARG, name, sizeof(name))) {
+		for (index = 0u; index < NT_PANEL_COUNT; index++) {
+			if (strcmp(name, nt_panels[index].token) == 0) {
+				return &nt_panels[index];
+			}
+		}
+	}
+	for (index = 0u; index < NT_PANEL_COUNT; index++) {
+		if (nt_panels[index].blob != NULL) {
+			return &nt_panels[index];
+		}
+	}
+	return NULL;
+}
+
+/* Bring up the bus and the controller. Returns 0 once the firmware runs. */
+static int
+nt_bring_up(const struct nt_panel **panel_out)
+{
+	const struct nt_panel *panel;
+
 	nt.stage = 1u;
 	nt.error = 0;
 	nt_gcc_vote = ml_io_map(NT_GCC_VOTE_PHYS, 0x1000u);
 	nt_gcc_branch = ml_io_map(NT_GCC_BRANCH_PHYS, 0x1000u);
 	nt_tlmm = ml_io_map(NT_TLMM_WEST_PHYS, 0x60000u);
 	if (nt_vote_clocks() != 0) {
-		goto report;
+		return -1;
 	}
 	nt.stage = 2u;
 	nt_wrap = ml_io_map(NT_QUP_WRAP_PHYS, 0x1000u);
 	nt_se0 = ml_io_map(NT_QUP_SE0_PHYS, 0x4000u);
 	if ((nt_wrap == 0u) || (nt_se0 == 0u)) {
 		nt.error = -30;
-		goto report;
+		return -1;
 	}
 	nt_pins_init();
 	nt.stage = 3u;
 	if (nt_spi_init() != 0) {
 		nt.error = -31;
-		goto report;
+		return -1;
 	}
 	nt.stage = 4u;
 	if (nt_eng_reset() != 0) {
 		nt.error = -32;
-		goto report;
+		return -1;
 	}
 	nt.stage = 5u;
-	(void)nt_identify();
-	if (nt.id_match != 0u) {
-		uint32_t dl = 0u;
-		char panel_name[24];
-		const struct nt_panel *panel = &nt_panels[0];
-		unsigned int count = (unsigned int)(sizeof(nt_panels) /
-		    sizeof(nt_panels[0]));
-		unsigned int index;
-
-		if ((count == 0u) || (panel->blob == NULL)) {
-			nt.error = -40;
-			goto report;
-		}
-		if (PE_parse_boot_argn(NT_PANEL_ARG, panel_name,
-		    sizeof(panel_name))) {
-			for (index = 0u; index < count; index++) {
-				if (strcmp(panel_name,
-				    nt_panels[index].token) == 0) {
-					panel = &nt_panels[index];
-					break;
-				}
-			}
-		}
-		nt.stage = 6u;
-		if (nt_check_blob(panel->blob, panel->size) != 0) {
-			nt.error = -41;
-			goto report;
-		}
-		if ((PE_parse_boot_argn("gta4l-touch-nt-dl", &dl,
-		    sizeof(dl)) != 0) && (dl != 0u)) {
-			nt.stage = 7u;
-			if (nt_download(panel) != 0) {
-				nt.error = -42;
-			}
-		}
+	if (nt_identify() != 0) {
+		return -1;
 	}
+	panel = nt_panel_for_boot();
+	if (panel == NULL) {
+		nt.error = -40;
+		return -1;
+	}
+	*panel_out = panel;
+	return 0;
+}
 
-report:
+int
+gta4l_novatek_run(void)
+{
+	const struct nt_panel *panel = NULL;
+	struct gta4l_novatek_contact contacts[GTA4L_NOVATEK_MAX_FINGERS];
+	uint8_t frame[GTA4L_NOVATEK_FRAME_BYTES];
+	uint32_t count;
+
+	if (nt_bring_up(&panel) != 0) {
+		IOLog("GTA4L-NT: bring-up failed st=%u err=%d\n", nt.stage,
+		    (int)nt.error);
+		return -1;
+	}
+	nt.stage = 6u;
+	if (nt_parse_blob(panel->blob, panel->size) != 0) {
+		nt.error = -41;
+		IOLog("GTA4L-NT: firmware image %s rejected\n", panel->token);
+		return -1;
+	}
+	nt.stage = 7u;
+	if (nt_boot(panel->blob) != 0) {
+		IOLog("GTA4L-NT: boot failed st=%u err=%d parts=%u cascade=%u\n",
+		    nt.stage, (int)nt.error, nt.parts, nt.cascade);
+		return -1;
+	}
+	nt.stage = 8u;
+	nt.downloaded = 1u;
+	IOLog("GTA4L-NT: firmware %s booted fw=%u %ux%u parts=%u hid=%u\n",
+	    panel->token, nt.fw_ver, nt.max_x, nt.max_y, nt.parts,
+	    nt_hid_requested());
+	if (nt_hid_requested() == 0u) {
+		return 0;
+	}
+	for (;;) {
+		if (nt_read_frame(frame) == 0) {
+			if (gta4l_novatek_frame_checksum(frame) != 0) {
+				count = gta4l_novatek_frame_decode(frame,
+				    contacts, GTA4L_NOVATEK_MAX_FINGERS,
+				    (uint16_t)nt.max_x, (uint16_t)nt.max_y);
+				nt.frame_ok++;
+				nt.contacts += count;
+				nt_publish(contacts, count);
+			}
+		}
+		IOSleep(NT_POLL_MS);
+	}
+	return 0;
+}
+
+int
+gta4l_novatek_probe_line(char *out, unsigned int size)
+{
 	static const char hex[] = "0123456789abcdef";
+	uint32_t enabled = 0u;
+	uint32_t dl = 0u;
+	uint32_t frame = 0u;
+	const struct nt_panel *panel = NULL;
+	unsigned int used;
 	unsigned int i;
 
-	if ((out == NULL) || (size < 40u)) {
+	if ((PE_parse_boot_argn(NT_ARG, &enabled, sizeof(enabled)) == 0) ||
+	    (enabled == 0u)) {
+		return 0;
+	}
+	if (nt_bring_up(&panel) == 0) {
+		nt.stage = 6u;
+		if ((panel != NULL) && (nt_parse_blob(panel->blob,
+		    panel->size) == 0)) {
+			if ((PE_parse_boot_argn(NT_DIAG_DL_ARG, &dl,
+			    sizeof(dl)) != 0) && (dl != 0u)) {
+				nt.stage = 7u;
+				if (nt_boot(panel->blob) == 0) {
+					uint8_t data[GTA4L_NOVATEK_FRAME_BYTES];
+
+					nt.stage = 8u;
+					nt.downloaded = 1u;
+					if (nt_read_frame(data) == 0) {
+						frame =
+						    gta4l_novatek_frame_checksum(data);
+						nt.frame_ok = frame;
+					}
+				}
+			}
+		} else {
+			nt.error = -41;
+		}
+	}
+	if ((out == NULL) || (size < 48u)) {
 		return 1;
 	}
-	memcpy(out, "gta4l nt: st=0/0 id=", 21);
-	used = 21u;
+	memcpy(out, "gta4l nt: st=", 13);
+	used = 13u;
 	out[used++] = (char)('0' + (nt.stage % 10u));
 	out[used++] = '/';
 	out[used++] = (nt.error < 0) ? '-' : '+';
 	{
 		unsigned int magnitude = (nt.error < 0) ?
 		    (unsigned int)(-nt.error) : (unsigned int)nt.error;
-		out[used++] = (char)('0' + (magnitude % 10u));
+		if (magnitude >= 100u) {
+			out[used++] = (char)('0' + (magnitude / 100u));
+			magnitude %= 100u;
+		}
+		if (magnitude >= 10u) {
+			out[used++] = (char)('0' + (magnitude / 10u));
+			magnitude %= 10u;
+		}
+		out[used++] = (char)('0' + magnitude);
 	}
+	memcpy(out + used, " id=", 4);
+	used += 4u;
 	for (i = 0u; i < NT_CHIP_ID_LEN; i++) {
 		out[used++] = hex[(nt.id[i] >> 4) & 0xfu];
 		out[used++] = hex[nt.id[i] & 0xfu];
@@ -610,11 +953,15 @@ report:
 	out[used++] = (char)('0' + (nt.id_match & 1u));
 	memcpy(out + used, " parts=", 7);
 	used += 7u;
-	out[used++] = (char)('0' + (nt.parts % 10u));
-	memcpy(out + used, " crc=", 5);
-	used += 5u;
-	out[used++] = hex[(nt.crc_seen >> 4) & 0xfu];
-	out[used++] = hex[nt.crc_seen & 0xfu];
+	out[used++] = hex[(nt.parts >> 4) & 0xfu];
+	out[used++] = hex[nt.parts & 0xfu];
+	memcpy(out + used, " fw=", 4);
+	used += 4u;
+	out[used++] = hex[(nt.fw_ver >> 4) & 0xfu];
+	out[used++] = hex[nt.fw_ver & 0xfu];
+	memcpy(out + used, " frame=", 7);
+	used += 7u;
+	out[used++] = (char)('0' + (frame & 1u));
 	out[used] = 0;
 	return 1;
 }

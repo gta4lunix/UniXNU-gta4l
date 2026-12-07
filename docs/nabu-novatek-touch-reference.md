@@ -105,7 +105,10 @@ only, the same rule as for the Linux sources already used here.
 Reference only; no integration. When the Novatek panels are picked up:
 
 1. Add stage-numbered download diagnostics and the write/read-back captures
-   to `package/Gta4lNovatekTouch.c`.
+   to `package/Gta4lNovatekTouch.c`. Done on 2026-12-08 together with the
+   tested SPI framing, the full partition download, Boot Ready and the HID
+   poll path; the register sequence now follows the tested gta4l Linux
+   driver rather than the NT36532 code.
 2. Read `ilm_length` at 0/1/2 dummy bytes before trusting any other read.
 3. Take the start sequence and event-buffer layout from a tested NT36523
    source (Linux behavior), not from this NT36532 code.
