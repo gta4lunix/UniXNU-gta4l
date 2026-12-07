@@ -1,6 +1,6 @@
 # gta4l log-capture audit
 
-Status: host-only, read-only audit of `gta4l` firmware/kernel/recovery logging against the UniXNU log-capture contract (`UniXNU/docs/porting/log-capture.md`) `[S]`. Live `adb` probing of a connected tablet was not run here (`adb` was unavailable in the audit shell), so runtime-only checks such as `ramoops` persistence across Samsung ABL warm reset and reboot-reason writes remain `[U]`. The §5.2 recommendation is implemented behind `gta4l-log=1`; its host gates pass and the one hardware boot is pending (see §8).
+Status: host-only, read-only audit of `gta4l` firmware/kernel/recovery logging against the UniXNU log-capture contract (`UniXNU/docs/porting/log-capture.md`) `[S]`. The original audit shell had no `adb`; a later read-only TWRP session (2026-12-07) verified the implemented window bit-for-bit and closed the `ramoops` question (`[H]`, §8). The §5.2 recommendation is implemented behind `gta4l-log=1`, host-gated and booted once.
 
 Markers: `[S]` read directly in a checked-in source file, script, firmware config, or DT/GPT capture; `[C]` conclusion derived directly from `[S]`; `[H]` confirmed in prior on-device boots; `[U]` unresolved pending hardware test.
 
@@ -24,9 +24,9 @@ Markers: `[S]` read directly in a checked-in source file, script, firmware confi
 | `log-capture.md` Stage | Current `gta4l` Status | Gap Summary |
 | --- | --- | --- |
 | §1–2 Firmware log exporter (`AdvancedLogDxe` + OneSend QR) | **Missing** `[S]` | Mu `AdvLoggerPkg` & `QrEncoderLib` exist in `Mu-Silicium/Common/Mu`, but `gta4l.dsc`/`gta4l.fdf` do not wire `AdvancedLogDxe.inf`, `PcdUniXNUDeviceModel`, or `tools = true` |
-| §3 Kernel handoff diagnostics | **Working (framebuffer panic screen)** `[S]`/`[H]` | `panic_screen = true` + `gta4l-deadline=`/`gta4l-sample=`/`gta4l-emmc-stats=` capture compact summaries without UART; full `msgbuf` (`dmesg`) is missing `[S]` |
-| §4 Persistent log writer & reader | **Partial (TWRP reader ready; writer/region missing)** `[S]` | `twrp-gta4l` already provides ADB root, raw `/dev/block/by-name/*`, and read-only APFS mounts, so no Linux CDC-ACM reader is needed; missing a dedicated raw eMMC log window + XNU ring writer |
-| §5 Manual capture cycle | **Working (TWRP read-only hash/overlay workflow)** `[S]` | Used today for BOOT readbacks and `SHNGDATA` overlay pulls; lacks a simple `dd` raw log pull + host decoder `[S]` |
+| §3 Kernel handoff diagnostics | **Working (panic screen + eMMC `msgbuf` window)** `[S]`/`[H]` | `panic_screen = true` + `gta4l-deadline=`/`gta4l-sample=`/`gta4l-emmc-stats=` capture compact summaries without UART; `gta4l-log=1` now keeps the full `msgbuf` (`dmesg`) in the eMMC window (§8) |
+| §4 Persistent log writer & reader | **Working (implemented and booted)** `[S]`/`[H]` | `twrp-gta4l` provides ADB root and raw `/dev/block/by-name/*`, so no Linux CDC-ACM reader is needed; the raw eMMC window, XNU ring writer, read-only pull and host decoder are in place (§8) |
+| §5 Manual capture cycle | **Working (TWRP read-only hash/overlay workflow)** `[S]`/`[H]` | Used for BOOT readbacks and `SHNGDATA` overlay pulls; `scripts/pull-gta4l-log.sh` adds the `dd` raw log pull and `scripts/decode-gta4l-log.py` the host decoder (§8) |
 | §6 Automated reboot cycle (`fastboot boot`) | **N/A (Samsung ABL & owner-boot policy)** `[S]` | Samsung ABL lacks Qualcomm `fastboot boot`, and `docs/flashing.md:23-25` reserves all reboots for the physical device holder `[S]` |
 
 ---
@@ -124,23 +124,23 @@ adb shell rm -rf /tmp/unixnu-log
 
 ## 7. Recommended Next Steps
 
-1. **Implement a `16 MiB` raw eMMC log window in `userdata`'s `1,024 MiB` tail reserve + TWRP `dd` pull + host decoder:** delivers full XNU `msgbuf` (`dmesg`) and crash/hang traces with zero UART hardware and without modifying `SHNGROOT` or `SHNGDATA`.
+1. **Implement a `16 MiB` raw eMMC log window in `userdata`'s `1,024 MiB` tail reserve + TWRP `dd` pull + host decoder:** delivers full XNU `msgbuf` (`dmesg`) and crash/hang traces with zero UART hardware and without modifying `SHNGROOT` or `SHNGDATA`. Implemented and booted once; see §8.
 2. **Keep `AdvancedLogDxe` (`§3`) optional:** add it to `gta4l.dsc`/`gta4l.fdf` (with Clang `22.1.8`) only when diagnosing UEFI DXE or DarwinBoot handoff failures.
-3. **Test `ramoops@71300000` retention (`[U]`) only if early pre-eMMC logs are needed:** check in TWRP whether `0x71300000` survives a warm reset cleanly before relying on it.
+3. **Test `ramoops@71300000` retention (`[H]`, closed):** TWRP attaches `ramoops: 0x100000@0x71300000, ecc: 0/0` at `/sys/fs/pstore`, but `console-ramoops-0` shows heavy DRAM bit-rot after a cold power-cycle (`hEalth@2.1-cerv`, `batp_capaciTi`). It is not a trustworthy log store; the eMMC tail-reserve window is the supported path.
 
 ---
 
-## 8. Implemented Window (`[S]`, hardware `[U]`)
+## 8. Implemented Window (`[S]`, `[H]`)
 
 Step 1 of §7 is implemented on `log/emmc-ring` behind `gta4l-log=1` (off by default).
 
 **Layout.** The window is the last `4096` 4 KiB blocks (`16 MiB`) of `userdata`, inside the store's `1,024 MiB` tail reserve. Blocks `0` and `1` are header slots carrying a generation, the window first LBA and a CRC32; the boot picks the newest valid generation and writes the next one to the other slot. Blocks `2..4095` are data blocks with a 32-byte header (generation, sequence, `msgbuf` offset, length, flags, payload CRC32) and `4,064` payload bytes. The plan refuses a window that leaves the reserve, reaches the padded root image plus its guard, or crosses the partition end; a write also passes an independent sector bound check immediately before the command.
 
-**Writer.** `Gta4lLogRing.c` is pure policy and codec code. `Gta4lEmmcBlock` starts the window after the verified windows are published, requires both GPT copies and a cache-disabled card, writes the first header, dumps the retained `msgbuf` and then flushes only new bytes every second through the same gate-protected ADMA2 4 KiB slot path as the Data store. When `msgbuf` wraps past the window capacity it keeps the newest bytes ending at `msg_bufx`, never the oldest prefix. A log write failure latches the window closed without touching the Data store's write latch. A `gta4l-deadline=` boot is complete up to the last second before the panic; the panic line itself remains screen-only because panic-context media I/O is not qualified, and that is the deliberate v1 limit. The flush lives in the driver thread, not in the panic patch, so no shared panic patch is touched.
+**Writer.** `Gta4lLogRing.c` is pure policy and codec code. `Gta4lEmmcBlock` starts the window after the verified windows are published, requires both GPT copies and a cache-disabled card, writes the first header, dumps the retained `msgbuf` and then flushes only new bytes every second through the same gate-protected ADMA2 4 KiB slot path as the Data store. The copy always runs forward from the last read position, so it keeps the newest bytes ending at `msg_bufx`, never the oldest prefix. If the producer laps the reader between ticks (more than one `msgbuf` of text in a second), the copied bytes stay in order but the start of that burst is already gone; the writer cannot observe that without a producer-side counter, and the decoder has no truncation flag for it. A log write failure latches the window closed without touching the Data store's write latch. A `gta4l-deadline=` boot is complete up to the last second before the panic; the panic line itself remains screen-only because panic-context media I/O is not qualified, and that is the deliberate v1 limit. The flush lives in the driver thread, not in the panic patch, so no shared panic patch is touched.
 
 **Reader.** `scripts/pull-gta4l-log.sh` verifies `gta4l` and `*gta4lunix`, unmounts Data, `dd`s the window to `/tmp` and pulls it; it never writes a block device. `scripts/decode-gta4l-log.py` picks the newest valid header, keeps that generation's blocks, verifies every payload CRC, prints the text in sequence order and records holes, torn blocks, truncation and the window hash in JSON. A blank window or a missing valid header is an error, not an empty success.
 
-**Evidence.** `scripts/test-gta4l-log-ring.py` checks the reference plan (`first_block=5,729,403`, LBA `61,038,552..61,071,319`), the refusals, the wrap arithmetic, the text start, both codecs, five source mutations, and a synthetic `16 MiB` window that the Python decoder must reproduce with one hole and one torn block. `scripts/check-gta4l-log-window.py` pins the kernel symbols, the deadline hook, the opt-in release arguments and the shared geometry. `docs/storage.md` and `docs/boot-arguments.md` document the run path.
+**Evidence.** `scripts/test-gta4l-log-ring.py` checks the reference plan (`first_block=5,729,403`, LBA `61,038,552..61,071,319`), the refusals, the wrap arithmetic, the text start, both codecs, five source mutations, and a synthetic `16 MiB` window that the Python decoder must reproduce with one hole and one torn block. `scripts/check-gta4l-log-window.py` pins the kernel symbols, the one-second deadline tick, the opt-in release arguments and the shared geometry. `docs/storage.md` and `docs/boot-arguments.md` document the run path.
 
 **Step 0 `[H]`.** A read-only TWRP session found `userdata` at 5,733,499 4 KiB blocks; the window is blocks 5,729,403..5,733,498 and the store plan ends at block 5,471,355, so the regions are 258,048 blocks apart. The last 16 MiB hashed to `080acf35…` and contained zero nonzero bytes before the write.
 
@@ -148,6 +148,6 @@ Step 1 of §7 is implemented on `log/emmc-ring` behind `gta4l-log=1` (off by def
 
 **First boot `[H]`.** The owner booted the diagnostic once and returned to TWRP. The decoder reads generation 1, slot 1, `first_lba` 61,038,552: **212 blocks, 233,528 bytes, 0 missing, 0 torn, 0 truncated**, with the start marker and the writer's `GTA4L-LOG: gen=1 slot=1 lba=61038552 blocks=4096 reserve=262144 deadline=480` line. The text is real `dmesg`, from `[25.969150]` through `[513.032914]`; the last retained line is the second the deadline fired, and the panic line itself is after the last tick, as designed. The window SHA-256 is `9ca3e1e6…`, and the manifest, both vroots, RECOVERY, EFS, sec_efs and the diagnostic BOOT (`4e1543bd…`) all matched.
 
-The captured window is kept outside the tracked tree as `out/logs/2026-12-07-first-boot/` (`log.bin`, `log.sha256`, `log.log`, `log.json`; `out/` is ignored) because the raw `dmesg` carries the build path. The early-boot limit is XNU's 128 KiB `msgbuf`: the first dump holds what the ring retained at driver start (25.9 s onward), not the first 25 s. Future pulls default to `out/logs/<UTC>/` through `scripts/pull-gta4l-log.sh`.
+The captured window is kept outside the tracked tree as `out/logs/2026-12-07-first-boot/` (`log.bin`, `log.sha256`, `log.log`, `log.json`; `out/` is ignored) because the raw `dmesg` carries the build path. A fresh TWRP read of the same window matched `9ca3e1e6…` bit-for-bit. The text starts at XNU's first line (`vm_cache_geometry_colors`, `kprintf initialized`, `initialize_screen`); the `25.969` timestamp is elapsed time that includes UEFI and DarwinBoot, not missing kernel log. The 128 KiB `msgbuf` bounds what the window can hold between reads, which is why the writer ticks every second. Future pulls default to `out/logs/<UTC>/` through `scripts/pull-gta4l-log.sh`.
 
 **Open `[U]`.** Nothing outstanding for v1. A panic-context flush and the firmware QR exporter stay out of scope; the release arguments leave the window off.

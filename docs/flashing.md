@@ -100,4 +100,4 @@ If the image carried `gta4l-log=1`, the kernel kept its full `msgbuf` in the
 session with `scripts/pull-gta4l-log.sh`; windows are kept under
 `out/logs/<UTC>/` (`out/` is ignored). The first captured window is
 `out/logs/2026-12-07-first-boot/`; see
-[storage.md](storage.md#log-window) for the layout and the early-boot limit.
+[storage.md](storage.md#log-window) for the layout and the ring-retention limit.

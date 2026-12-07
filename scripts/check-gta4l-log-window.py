@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Check the opt-in log window in a built kernel and its release wiring.
 
-The kernel must contain the ring codec, the window plan and the
-``native_gta4l_log_flush`` export the deadline patch calls, and the release
-boot arguments must not turn the window on: ``gta4l-log=1`` is a diagnostic
+The kernel must contain the ring codec and the window plan, the writer must
+tick once a second for a `gta4l-deadline` boot, and the release boot
+arguments must not turn the window on: ``gta4l-log=1`` is a diagnostic
 argument added per payload. The window geometry is pinned against the host
 decoder and the TWRP pull script so the three cannot drift.
 

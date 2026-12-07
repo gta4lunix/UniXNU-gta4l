@@ -102,6 +102,7 @@ window(const char *directory, uint32_t generation)
 	}
 	memset(&header, 0, sizeof(header));
 	header.generation = generation;
+	header.seq = generation * 7u + 3u;
 	header.first_lba = 0x03A00000u;
 	header.window_blocks = GTA4L_LOG_WINDOW_BLOCKS;
 	header.data_blocks = GTA4L_LOG_DATA_BLOCKS;

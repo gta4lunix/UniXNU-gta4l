@@ -3486,8 +3486,6 @@ def check_log_window_source():
         adapter.index('Gta4lEmmcBlock::logFlushLocked'):
         adapter.index('Gta4lEmmcBlock::logEntry')], \
         'the log window must not touch the Data store write latch'
-    assert 'GTA4L_LOG_INTERVAL_MS 2000u' in adapter, \
-        'the periodic flush interval is pinned'
     assert 'GTA4L_EMMC_EXT_CSD_CACHE_CTRL_OFF' in adapter, \
         'the window must refuse a cache-enabled card like the store'
     assert 'gta4l_log_crc32' in ring and 'gta4l_log_chunk_next' in ring, \

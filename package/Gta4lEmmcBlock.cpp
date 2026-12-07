@@ -1539,9 +1539,6 @@ private:
 	uint32_t logGeneration = 0;
 	uint32_t logSeq = 0;
 	uint32_t logNextOff = 0;
-	uint32_t logBlocks = 0;
-	uint32_t logBytes = 0;
-	uint32_t logDropped = 0;
 	uint32_t logFailures = 0;
 	bool logStarted = false;
 	bool logFailed = false;
@@ -13655,11 +13652,8 @@ Gta4lEmmcBlock::logFlushLocked(void)
 	const uint8_t *buffer;
 	struct gta4l_log_block block;
 	struct gta4l_log_chunk chunk;
-	uint64_t capacity;
 	uint32_t bufx;
-	uint32_t dropped;
 	uint32_t flags;
-	uint32_t pending;
 	uint32_t reason = GTA4L_LOG_OK;
 	uint32_t size;
 	uint64_t lba;
@@ -13683,21 +13677,12 @@ Gta4lEmmcBlock::logFlushLocked(void)
 		logNextOff = gta4l_log_text_start(buffer, size, bufx);
 		logStarted = true;
 	}
-	capacity = (uint64_t)GTA4L_LOG_DATA_BLOCKS *
-	    GTA4L_LOG_PAYLOAD_BYTES;
-	pending = (bufx >= logNextOff) ? (bufx - logNextOff) :
-	    (size - logNextOff + bufx);
 	flags = 0;
-	if ((uint64_t)pending > capacity) {
-		/* Keep the newest bytes ending at the write pointer, never the
-		 * oldest prefix from the start of the boot. */
-		dropped = (uint32_t)((uint64_t)pending - capacity);
-		logNextOff = (uint32_t)(((uint64_t)bufx + size - capacity) %
-		    size);
-		pending = (uint32_t)capacity;
-		logDropped += dropped;
-		flags = GTA4L_LOG_FLAG_TRUNCATED;
-	}
+	/* pending is bounded by msgbuf's size, so it cannot exceed the
+	 * window. If the producer laps this reader between ticks the copied
+	 * bytes stay in order, but the first bytes of the burst are already
+	 * gone; without a producer-side byte counter the reader cannot see
+	 * that, so it is documented rather than guessed. */
 	while (gta4l_log_chunk_next(size, logNextOff, bufx,
 	    GTA4L_LOG_PAYLOAD_BYTES, &chunk)) {
 		bzero(&block, sizeof(block));
@@ -13735,8 +13720,6 @@ Gta4lEmmcBlock::logFlushLocked(void)
 		}
 		logNextOff = (chunk.offset + chunk.bytes) % size;
 		logSeq++;
-		logBlocks++;
-		logBytes += chunk.bytes;
 		flags = 0;
 	}
 	return true;
@@ -13882,9 +13865,6 @@ Gta4lEmmcBlock::logStart(void)
 	logGeneration = generation;
 	logSeq = 0u;
 	logNextOff = 0u;
-	logBlocks = 0u;
-	logBytes = 0u;
-	logDropped = 0u;
 	logFailures = 0u;
 	logStarted = false;
 	logFailed = false;

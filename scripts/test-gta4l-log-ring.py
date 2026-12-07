@@ -10,6 +10,7 @@ reproduce the text and report the hole and the torn block. It then compiles
 source mutations that remove one check each and requires the corresponding
 case to flip. It never touches a device, IOKit, MMIO or a real image.
 """
+import json
 import os
 import re
 import shutil
@@ -258,7 +259,7 @@ def decode_cases(binary, temp):
     check(result.returncode == 0, 'decoder: ' + result.stderr[-300:])
     summary = (window / 'log.json').read_text()
     text = (window / 'log.log').read_text()
-    for needle in ('"generation": 7', '"blocks": 6',
+    for needle in ('"generation": 7', '"header_seq": 52', '"blocks": 6',
                    '"missing_count": 2', '"torn_blocks": 1',
                    '"first_seq": 0', '"last_seq": 7'):
         check(needle in summary, f'decoder summary: {needle}')
@@ -268,6 +269,23 @@ def decode_cases(binary, temp):
     for seq in (3, 5):
         check(f'gta4l log block {seq}\n' not in text,
               f'decoder text skips block {seq}')
+
+    # A corrupt block from an older generation is stale, not torn for this
+    # boot: flip seq 0's generation to 6 and break its CRC.
+    older = bytearray((window / 'log.bin').read_bytes())
+    offset = (2 + 0) * 4096
+    older[offset + 8:offset + 12] = (6).to_bytes(4, 'little')
+    older[offset + 32] ^= 0x01
+    (window / 'older.bin').write_bytes(older)
+    result = subprocess.run([sys.executable, str(DECODER),
+                             str(window / 'older.bin')],
+                            text=True, capture_output=True)
+    check(result.returncode == 0, 'decoder older generation: ' +
+          result.stderr[-300:])
+    older_summary = json.loads((window / 'older.json').read_text())
+    check(older_summary['blocks'] == 5, 'older block filtered')
+    check(older_summary['torn_blocks'] == 1,
+          'older corrupt block is not torn')
 
     blank = bytearray(4096 * 4096)
     (temp / 'blank.bin').write_bytes(blank)

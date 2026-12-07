@@ -67,7 +67,7 @@ def header(block, index):
     return {
         'slot': index,
         'generation': generation,
-        'seq': u32(block, 12),
+        'seq': u32(block, 32),
         'first_lba': first_lba,
         'window_blocks': WINDOW_BLOCKS,
         'data_blocks': DATA_BLOCKS,
@@ -125,7 +125,11 @@ def decode(data):
             continue
         block = data_block(raw)
         if block is None:
-            torn += 1
+            # A rejected block from an older boot is stale, not torn for
+            # this generation. The generation field sits in the first
+            # sector, so it survives a partial write often enough to tell.
+            if u32(raw, 8) == head['generation']:
+                torn += 1
             continue
         if block['generation'] == head['generation']:
             blocks.append(block)
@@ -142,6 +146,7 @@ def decode(data):
     summary = {
         'generation': head['generation'],
         'header_slot': head['slot'],
+        'header_seq': head['seq'],
         'first_lba': head['first_lba'],
         'blocks': len(blocks),
         'bytes': len(text),

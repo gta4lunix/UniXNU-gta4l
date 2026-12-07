@@ -1306,11 +1306,13 @@ Captured windows live under `out/logs/<UTC>/` (`out/` is ignored, so raw
 `9ca3e1e676f7178b42cfa0548a751e0188eac3c4911c11c23a095148f2667365`,
 generation 1, 212 blocks.
 
-The first dump is bounded by XNU's 128 KiB `msgbuf`: on the first boot the
-text starts at 25.9 s, so anything logged before the driver started had
-already been rotated out of the kernel ring. The window preserves everything
-from driver start onward; it is not a replacement for a larger `msgbuf` or a
-firmware-stage log.
+The captured text starts at XNU's first line (`vm_cache_geometry_colors`,
+`kprintf initialized`, `initialize_screen`); the first timestamp, `25.969`,
+counts UEFI and DarwinBoot time before the kernel started, not missing kernel
+log. XNU's 128 KiB `msgbuf` still bounds how much text the window can hold
+between two reads, which is why the writer ticks every second; a burst larger
+than one `msgbuf` inside a tick can lose the start of that burst without a
+flag.
 
 The release payload does not set `gta4l-log=1`; add it with `--kernel-arg` to
 one diagnostic payload build when a boot needs a persistent log. The first
