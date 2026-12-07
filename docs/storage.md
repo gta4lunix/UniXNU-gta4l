@@ -1271,6 +1271,37 @@ padded root image or crosses the partition end.
 | 0, 1 | Header slots, alternating by generation, each with a CRC32 |
 | 2..4095 | Data blocks: 32-byte header, 4064 payload bytes, CRC32 |
 
+Header slot (little-endian, `G4LH` magic):
+
+| Offset | Field |
+| --- | --- |
+| `0x00` | `u32` magic `0x484C3447` (`G4LH`) |
+| `0x04` | `u16` version `1` |
+| `0x06` | `u16` header bytes `64` |
+| `0x08` | `u32` generation |
+| `0x0C` | `u32` sequence hint (currently `0`) |
+| `0x10` | `u64` window first LBA |
+| `0x18` | `u32` window blocks `4096` |
+| `0x1C` | `u32` data blocks `4094` |
+| `0x20` | `u32` block bytes `4096` |
+| `0x24` | `u32` payload bytes `4064` |
+| `0x3C` | `u32` CRC32 over `0x00..0x3B` |
+
+Data block (little-endian, `G4LB` magic):
+
+| Offset | Field |
+| --- | --- |
+| `0x00` | `u32` magic `0x424C3447` (`G4LB`) |
+| `0x04` | `u16` version `1` |
+| `0x06` | `u16` header bytes `32` |
+| `0x08` | `u32` generation |
+| `0x0C` | `u32` sequence |
+| `0x10` | `u32` `msgbuf` offset of the first payload byte |
+| `0x14` | `u16` payload bytes |
+| `0x16` | `u16` flags |
+| `0x18` | `u32` CRC32 over the payload |
+| `0x20` | payload bytes |
+
 A boot reads both header slots, picks the newest valid generation and writes
 the next one to the other slot. Data blocks carry that generation, a
 monotonic sequence number, the `msgbuf` offset of their first byte and a
@@ -1318,7 +1349,12 @@ than one `msgbuf` inside a tick can lose the start of that burst without a
 flag.
 
 The release payload does not set `gta4l-log=1`; add it with `--kernel-arg` to
-one diagnostic payload build when a boot needs a persistent log. The first
+one diagnostic payload build when a boot needs a persistent log:
+
+```sh
+--kernel-arg=gta4l-log=1 --kernel-arg=gta4l-deadline=480
+```
+ The first
 diagnostic boot (kernel `6584abf1`, BOOT `1a34e7e6`) wrote 233,528 bytes of
 `dmesg` from 25.9 s to 513.0 s, no holes or torn blocks; the decoder, the
 manifest, both vroots and every protected partition matched afterwards.

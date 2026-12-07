@@ -75,13 +75,13 @@ On SM-T505N (`gta4l-gpt.bin` + `package/Gta4lEmmcStore.h:34-41`), `userdata` spa
 | `SHNGDATA` (6 GiB two-copy store) | `12.047 GiB` (`3,158,017` blocks) | `0x2025fd0..0x383dfd7` | Protected by `Gta4lEmmcStore.c`; do not overload `[S]` |
 | **`SHNGDATA` tail reserve (`GTA4L_EMMC_STORE_DEFAULT_RESERVE_MIB`)** | **`1,024 MiB` (`262,144` blocks)** | **`0x383dfd8..0x3a3dfde`** (`2,097,159` sectors) | **Unused tail inside `userdata` (`Gta4lEmmcStore.h:34-38`) `[S]`** |
 | Dedicated Samsung GPT partitions (`log`, `debug`, `cache`) | `64` / `10` / `200 MiB` | `0x1e1a00..`, `0xe7ac00..`, `0xdec000..` | Outside `userdata`; breaks `userdata`-only write rule (`storeVerifyGpt`) `[S]` |
-| `ramoops@71300000` (`live.dts:493-500`) | `1 MiB` (contiguous DRAM) | `0x71300000..0x71400000` | Reserved in `scripts/make-gta4l-adt.py:33`; volatile, warm-reset survival `[U]` |
+| `ramoops@71300000` (`live.dts:493-500`) | `1 MiB` (contiguous DRAM) | `0x71300000..0x71400000` | Reserved in `scripts/make-gta4l-adt.py:33`; TWRP attaches it at `/sys/fs/pstore`, but a cold power-cycle leaves DRAM bit-rot in `console-ramoops-0` (`hEalth@2.1-cerv`), so it is not a log store `[H]` |
 
 **Recommendation `[C]`:** Carve a small fixed raw log window (for example `16 MiB` = `4,096` 4 KiB blocks, matching a fraction of the `1,024 MiB` reserve) at a fixed offset inside `userdata`'s tail reserve, strictly above `storePlan.last_lba` and verified by `storeVerifyGpt()`.
 - Preserves the `userdata`-only media boundary (never touches Samsung partitions).
 - Leaves >1,000 MiB of tail reserve free and stays completely disjoint from `SHNGROOT` and `SHNGDATA`.
 - Avoids depending on SM-T505N vs SM-T500 hardcoded LBAs once derived relative to `partition_first_lba` / `partition_last_lba` (or once dynamic GPT `userdata` discovery lands).
-- **Optional complement:** `ramoops@71300000` (`live.dts:493-500`) can only help early pre-eMMC crashes if TWRP confirms DRAM retention across Samsung ABL warm reset (`[U]`).
+- **`ramoops` is not a complement:** the live check closed the retention question with DRAM bit-rot after a cold power-cycle, so the eMMC window is the only trustworthy path `[H]`.
 
 ### 5.3 Kernel writer design aligned with `log-capture.md §4` (`[S]`/`[C]`)
 
@@ -100,16 +100,10 @@ On SM-T505N (`gta4l-gpt.bin` + `package/Gta4lEmmcStore.h:34-41`), `userdata` spa
 Following `docs/flashing.md` and `log-capture.md §4–5` (keeping all media writes explicit and holder-initiated):
 
 ```sh
-adb wait-for-device
-adb shell getprop ro.product.device        # expect gta4l
-adb shell getprop ro.twrp.version          # expect *-gta4lunix
-adb shell umount /sdcard /data 2>/dev/null || true
-adb shell mkdir -p /tmp/unixnu-log
-adb shell dd if=/dev/block/by-name/userdata of=/tmp/unixnu-log/log.bin \
-  bs=4096 skip=<tail-log-first-block> count=<log-blocks>
-adb pull /tmp/unixnu-log/log.bin out/logs/<boot-id>/log.bin
-adb shell rm -rf /tmp/unixnu-log
+scripts/pull-gta4l-log.sh --out "out/logs/$(date -u +%Y%m%dT%H%M%SZ)"
 ```
+
+The script verifies `gta4l` and `*gta4lunix`, unmounts Data, reads the window to `/tmp`, pulls it, hashes it and runs the decoder; it never writes a block device. The equivalent manual read is `dd if=/dev/block/by-name/userdata bs=4096 skip=5729403 count=4096` (the last 4096 4 KiB blocks).
 
 - When verifying root or cryptex contents alongside the log, mount `APFS OS` / `APFS SystemOS` read-only in TWRP (`docs/storage.md:1273-1279`) and unmount cleanly afterward.
 - Pair `log.bin` with the exact preflight report, BOOT SHA-256, and host decoder output in `out/logs/<boot-id>/`.
@@ -132,13 +126,13 @@ adb shell rm -rf /tmp/unixnu-log
 
 ## 8. Implemented Window (`[S]`, `[H]`)
 
-Step 1 of §7 is implemented on `log/emmc-ring` behind `gta4l-log=1` (off by default).
+Step 1 of §7 is implemented and merged to `main` (PR #13) behind `gta4l-log=1` (off by default).
 
 **Layout.** The window is the last `4096` 4 KiB blocks (`16 MiB`) of `userdata`, inside the store's `1,024 MiB` tail reserve. Blocks `0` and `1` are header slots carrying a generation, the window first LBA and a CRC32; the boot picks the newest valid generation and writes the next one to the other slot. Blocks `2..4095` are data blocks with a 32-byte header (generation, sequence, `msgbuf` offset, length, flags, payload CRC32) and `4,064` payload bytes. The plan refuses a window that leaves the reserve, reaches the padded root image plus its guard, or crosses the partition end; a write also passes an independent sector bound check immediately before the command. The window inherits the store's fixed SM-T505N `userdata` bounds, and `storeVerifyGpt()` refuses any other layout, so the SM-T500 case fails closed instead of landing at the wrong LBA.
 
 **Writer.** `Gta4lLogRing.c` is pure policy and codec code. `Gta4lEmmcBlock` starts the window after the verified windows are published, requires both GPT copies and a cache-disabled card, writes the first header, dumps the retained `msgbuf` and then flushes only new bytes every second through the same gate-protected ADMA2 4 KiB slot path as the Data store. The copy always runs forward from the last read position, so it keeps the newest bytes ending at `msg_bufx`, never the oldest prefix. If the producer laps the reader between ticks (more than one `msgbuf` of text in a second), the copied bytes stay in order but the start of that burst is already gone; the writer cannot observe that without a producer-side counter, and the decoder has no truncation flag for it. A log write failure latches the window closed without touching the Data store's write latch. A `gta4l-deadline=` boot is complete up to the last second before the panic; the panic line itself remains screen-only because panic-context media I/O is not qualified, and that is the deliberate v1 limit. The flush lives in the driver thread, not in the panic patch, so no shared panic patch is touched.
 
-**Reader.** `scripts/pull-gta4l-log.sh` verifies `gta4l` and `*gta4lunix`, unmounts Data, `dd`s the window to `/tmp` and pulls it; it never writes a block device. `scripts/decode-gta4l-log.py` picks the newest valid header, keeps that generation's blocks, verifies every payload CRC, prints the text in sequence order and records holes, torn blocks, truncation and the window hash in JSON. A blank window or a missing valid header is an error, not an empty success.
+**Reader.** `scripts/pull-gta4l-log.sh` verifies `gta4l` and `*gta4lunix`, unmounts Data, `dd`s the window to `/tmp` and pulls it; it never writes a block device. `scripts/decode-gta4l-log.py` picks the newest valid header, keeps that generation's blocks, verifies every payload CRC, prints the text in sequence order and records holes, torn blocks, any truncation flag and the window hash in JSON. A blank window or a missing valid header is an error, not an empty success.
 
 **Evidence.** `scripts/test-gta4l-log-ring.py` checks the reference plan (`first_block=5,729,403`, LBA `61,038,552..61,071,319`), the refusals, the wrap arithmetic, the text start, both codecs, five source mutations, and a synthetic `16 MiB` window that the Python decoder must reproduce with one hole and one torn block. `scripts/check-gta4l-log-window.py` pins the kernel symbols, the one-second deadline tick, the opt-in release arguments and the shared geometry. `docs/storage.md` and `docs/boot-arguments.md` document the run path.
 
