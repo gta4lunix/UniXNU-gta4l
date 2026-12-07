@@ -173,15 +173,13 @@
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -820,7 +820,11 @@
- 	/*
- 	 * Initialize the calendar.
- 	 */
- 	bsd_init_kprintf("calling IOKitInitializeTime\n");
-+	/* S5z35: raise both clusters after the eMMC probe and PMGR, before
-+	 * the IOKit storage bring-up and VerifiedRoot hashing. */
+@@ -963,4 +963,9 @@
+ 	bsd_init_kprintf("calling bsd_autoconf\n");
+ 	bsd_autoconf();
+ 
++	/* S5z35: IOKit has enabled both EPSS domains by now; raise the
++	 * clusters before the root mount. */
 +	extern void gta4l_cpufreq_init(void);
 +	gta4l_cpufreq_init();
- 	IOKitInitializeTime();
- 
- 	/* Initialize the file systems. */
++
+ #if CONFIG_DTRACE

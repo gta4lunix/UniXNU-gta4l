@@ -11,7 +11,7 @@ userland starts. This gate pins:
     current vote 0x704, per-core DCVS flag 0xBC bit 0);
   - the "XO row, not turbo, nonzero multiplier" selection;
   - the enable-bit guard that prevents a write to a disabled block;
-  - the opt-in `gta4l-cpufreq=1` argument and the early call in bsd_init;
+  - the opt-in `gta4l-cpufreq=1` argument and the post-autoconf call in bsd_init;
   - the `cf=`/`now=` fields on the diagnostic line.
 
 Every pinned needle is removed once as a control and must be reported.
@@ -65,7 +65,7 @@ def structural(texts):
     write = texts['exec'].find('gta4l_epss_write(base, GTA4L_EPSS_PERF_STATE')
     if (guard < 0) or (write < 0) or (guard > write):
         bad.append('write-before-guard')
-    # Exactly one early call, in bsd_init; the old load_init_program call is gone.
+    # Exactly one call, in bsd_init after bsd_autoconf; the old load_init_program call is gone.
     if texts['bsd'].count('gta4l_cpufreq_init();') != 1:
         bad.append('call-count')
     if 'gta4l_cpufreq_init();' in texts['exec']:
@@ -117,7 +117,7 @@ def main():
             raise SystemExit(f'{name}: control was not detected')
     print('PASS S5z35 cpufreq wiring: both domains, qcom_soc_data offsets, '
           'XO/non-turbo row choice, enable guard before the write, opt-in '
-          'argument, one early call before storage, cf/now fields and the line '
+          'argument, one post-autoconf call, cf/now fields and the line '
           'separator; '
           f'controls rejected: {len(rejected)} needles + 3 structural')
 
