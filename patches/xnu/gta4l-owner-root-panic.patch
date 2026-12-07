@@ -50,7 +50,7 @@ index 7ddd310..5c506b0 100644
  
  	muap.fname = uap->fname;
  	muap.argp = uap->argp;
-@@ -7888,6 +7914,150 @@ done:
+@@ -7888,6 +7914,158 @@ done:
  }
  #endif
  
@@ -68,6 +68,8 @@ index 7ddd310..5c506b0 100644
 +    uint64_t *, uint64_t *, uint64_t *, uint64_t *)
 +    __attribute__((weak_import));
 +extern void native_gta4l_emmc_window(unsigned, uint64_t *)
++    __attribute__((weak_import));
++extern void native_gta4l_log_flush(void)
 +    __attribute__((weak_import));
 +extern unsigned int memorystatus_level;
 +extern unsigned int vm_page_free_count;
@@ -154,6 +156,12 @@ index 7ddd310..5c506b0 100644
 +	    (now.uptime > gta4l_first_sample.uptime)) {
 +		absolutetime_to_nanoseconds(now.uptime -
 +		    gta4l_first_sample.uptime, &delta_ns);
++	}
++	/* Thread context, not panic context: flush the raw log window
++	 * synchronously so the deadline line and the last interval survive
++	 * the panic. The hook skips rather than waits for a live flush. */
++	if (native_gta4l_log_flush != NULL) {
++		native_gta4l_log_flush();
 +	}
 +	panic("gta4l j: cache=%d/%d/%d data=%d/%d dev=%x size=%llx pid1=%s "
 +	    "pb=%d t0 ram=%llu/%llu/%llu emmc=%llu/%llu vrfy=%llu/%llu np=%d "

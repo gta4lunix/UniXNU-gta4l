@@ -30,12 +30,16 @@
 #include <pexpert/pexpert.h>
 #include <kern/debug.h>
 #include <sys/proc.h>
+#ifndef GTA4L_EMMC_BLOCK_HOST_TEST
+#include <sys/msgbuf.h>
+#endif
 #endif
 
 #include <stdint.h>
 #include <string.h>
 
 #include "Gta4lEmmcStore.h"
+#include "Gta4lLogRing.h"
 
 static void gta4l_window_parent(const char *label, uint64_t lba,
     uint32_t nblks, int verify, int error);
@@ -1278,6 +1282,11 @@ public:
 	bool storeVerifyGpt(void);
 	void runScratch(void);
 
+	/* Opt-in raw log window in userdata's tail reserve (gta4l-log=1). */
+	int logStart(void);
+	void logFlushNow(bool wait);
+	void logStopNow(void);
+
 	IOReturn doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block,
 	    UInt64 nblks, IOStorageAttributes *attributes,
 	    IOStorageCompletion *completion) override;
@@ -1520,6 +1529,24 @@ private:
 	bool storeWriteFailed = false;
 	bool storeMultiWrite = true;
 	struct gta4l_emmc_store_plan storePlan = {};
+	/* gta4l-log: the window, its record buffer and the flush state. */
+	static void logEntry(void *context, wait_result_t waitResult);
+	bool logFlushLocked(void);
+	bool logWrite(uint64_t lba, const uint8_t *block, uint32_t *reason);
+	IOLock *logLock = nullptr;
+	struct gta4l_log_plan logPlan = {};
+	uint8_t *logBlock = nullptr;
+	uint32_t logGeneration = 0;
+	uint32_t logSeq = 0;
+	uint32_t logNextOff = 0;
+	uint32_t logBlocks = 0;
+	uint32_t logBytes = 0;
+	uint32_t logDropped = 0;
+	uint32_t logFailures = 0;
+	bool logStarted = false;
+	bool logFailed = false;
+	volatile bool logArmed = false;
+	thread_t logThread = nullptr;
 	struct gta4l_emmc_platform platform;
 	struct gta4l_emmc_host host;
 	struct gta4l_emmc_block block;
@@ -1835,6 +1862,10 @@ OSDefineMetaClassAndStructors(Gta4lEmmcBlock, IOBlockStorageDevice)
 #if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
 static Gta4lEmmcBlock *gta4l_store_owner = nullptr;
 #endif
+
+/* The log window is independent of gta4l-data-persist: a boot with the store
+ * off still keeps its full msgbuf, and the deadline panic can flush it. */
+static Gta4lEmmcBlock *gta4l_log_owner = nullptr;
 
 /* Close the store before the last stats sample so the audit and the header
  * describe the same instant. The latch stops new writes; the bounded gate
@@ -4715,6 +4746,7 @@ Gta4lEmmcBlock::waitWindowMedia(Gta4lEmmcBlock *window,
 void
 Gta4lEmmcBlock::stop(IOService *provider)
 {
+	logStopNow();
 #if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
 	if (gta4l_store_owner == this) {
 		gta4l_store_owner = nullptr;
@@ -4739,6 +4771,7 @@ Gta4lEmmcBlock::stop(IOService *provider)
 void
 Gta4lEmmcBlock::free()
 {
+	logStopNow();
 #if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
 	if (gta4l_store_owner == this) {
 		gta4l_store_owner = nullptr;
@@ -4746,6 +4779,14 @@ Gta4lEmmcBlock::free()
 #endif
 	windowOwner = nullptr;
 	windowRole = false;
+	if (logLock != nullptr) {
+		IOLockFree(logLock);
+		logLock = nullptr;
+	}
+	if (logBlock != nullptr) {
+		IOFreeAligned(logBlock, GTA4L_LOG_BLOCK_BYTES);
+		logBlock = nullptr;
+	}
 	for (uint32_t slot = 0; slot < GTA4L_EMMC_BLOCK_RUN_SLOTS; slot++) {
 		if (runCache[slot] != nullptr) {
 			IOFreeAligned(runCache[slot],
@@ -12656,6 +12697,7 @@ done:
 		__atomic_store_n(&g_store_owner_us, gta4l_stats_now_us(),
 		    __ATOMIC_RELAXED);
 #endif
+		(void)logStart();
 		return false;
 	}
 	panicWithReport();
@@ -12778,6 +12820,31 @@ native_ram_block_gpu_addon(const uint8_t **addon, uint64_t *bytes)
 	(void)addon;
 	(void)bytes;
 	return 0;
+}
+
+/* The log window uses the store's qualified 4 KiB write path, so a build
+ * without RamBlock keeps the boot argument inert. */
+int
+Gta4lEmmcBlock::logStart(void)
+{
+	return 0;
+}
+
+void
+Gta4lEmmcBlock::logFlushNow(bool wait)
+{
+	(void)wait;
+}
+
+void
+Gta4lEmmcBlock::logStopNow(void)
+{
+	(void)gta4l_log_owner;
+}
+
+extern "C" void
+native_gta4l_log_flush(void)
+{
 }
 #else
 /* The board's persistent Data store: one bounded window inside userdata,
@@ -13537,6 +13604,360 @@ Gta4lEmmcBlock::storeGptCheck(void)
 	    (report.windows_published == 2u)) ? 1u : 0u;
 	IOLockUnlock(reportLock);
 	return valid;
+}
+
+/* --- gta4l-log: the opt-in raw msgbuf window in userdata's tail reserve ---
+ *
+ * The window is disjoint from the Data store by construction: it lives in
+ * the last 4096 4 KiB blocks of userdata, inside the 1024 MiB reserve, and
+ * the store plan always ends at the reserve's first block. Writes reuse the
+ * qualified ADMA2 4 KiB slot path behind the same controller gate, keep
+ * their own failure latch, and never touch storeArmed or storeWriteFailed. */
+
+#define GTA4L_LOG_INTERVAL_MS 2000u
+#define GTA4L_LOG_MSGBUF_MAX (1024u * 1024u)
+
+bool
+Gta4lEmmcBlock::logWrite(uint64_t lba, const uint8_t *block,
+    uint32_t *reason)
+{
+	int rc;
+
+	if (gta4l_log_sector(&logPlan, lba,
+	    GTA4L_LOG_SECTORS_PER_BLOCK, reason) == 0) {
+		return false;
+	}
+	if (lba > 0xFFFFFFFFull) {
+		if (reason != nullptr) {
+			*reason = GTA4L_LOG_OVERFLOW;
+		}
+		return false;
+	}
+	/* The caller holds the controller gate; storeWriteMulti uses the
+	 * existing ADMA table and bounce buffer or the CMD24 fallback. */
+	rc = storeWriteMulti((uint32_t)lba, block);
+	if (rc != GTA4L_EMMC_OK) {
+		if (reason != nullptr) {
+			*reason = GTA4L_LOG_MEDIA;
+		}
+		return false;
+	}
+	return true;
+}
+
+bool
+Gta4lEmmcBlock::logFlushLocked(void)
+{
+	const uint8_t *buffer;
+	struct gta4l_log_block block;
+	struct gta4l_log_chunk chunk;
+	uint64_t capacity;
+	uint32_t bufx;
+	uint32_t dropped;
+	uint32_t flags;
+	uint32_t pending;
+	uint32_t reason = GTA4L_LOG_OK;
+	uint32_t size;
+	uint64_t lba;
+
+	if (!logArmed || logFailed || (logBlock == nullptr)) {
+		return false;
+	}
+	if ((msgbufp == nullptr) || (msgbufp->msg_bufc == nullptr)) {
+		return false;
+	}
+	size = (uint32_t)msgbufp->msg_size;
+	if ((size < 64u) || (size > GTA4L_LOG_MSGBUF_MAX)) {
+		return false;
+	}
+	bufx = (uint32_t)msgbufp->msg_bufx;
+	if (bufx >= size) {
+		bufx %= size;
+	}
+	buffer = (const uint8_t *)msgbufp->msg_bufc;
+	if (!logStarted) {
+		logNextOff = gta4l_log_text_start(buffer, size, bufx);
+		logStarted = true;
+	}
+	capacity = (uint64_t)GTA4L_LOG_DATA_BLOCKS *
+	    GTA4L_LOG_PAYLOAD_BYTES;
+	pending = (bufx >= logNextOff) ? (bufx - logNextOff) :
+	    (size - logNextOff + bufx);
+	flags = 0;
+	if ((uint64_t)pending > capacity) {
+		/* Keep the newest bytes ending at the write pointer, never the
+		 * oldest prefix from the start of the boot. */
+		dropped = (uint32_t)((uint64_t)pending - capacity);
+		logNextOff = (uint32_t)(((uint64_t)bufx + size - capacity) %
+		    size);
+		pending = (uint32_t)capacity;
+		logDropped += dropped;
+		flags = GTA4L_LOG_FLAG_TRUNCATED;
+	}
+	while (gta4l_log_chunk_next(size, logNextOff, bufx,
+	    GTA4L_LOG_PAYLOAD_BYTES, &chunk)) {
+		bzero(&block, sizeof(block));
+		block.generation = logGeneration;
+		block.seq = logSeq;
+		block.msgbuf_offset = chunk.offset;
+		block.bytes = (uint16_t)chunk.bytes;
+		block.flags = (uint16_t)flags;
+		if (logSeq == 0u) {
+			block.flags |= GTA4L_LOG_FLAG_START;
+		}
+		if (gta4l_log_block_encode(&block, buffer + chunk.offset,
+		    logBlock) == 0) {
+			logFailed = true;
+			logArmed = false;
+			logFailures++;
+			IOLog("GTA4L-LOG: encode failed at seq %u\n",
+			    logSeq);
+			return false;
+		}
+		lba = logPlan.first_lba +
+		    (uint64_t)gta4l_log_block_slot(logSeq) *
+		    GTA4L_LOG_SECTORS_PER_BLOCK;
+		IOLockLock(gate);
+		bool written = logWrite(lba, logBlock, &reason);
+		IOLockUnlock(gate);
+		if (!written) {
+			logFailed = true;
+			logArmed = false;
+			logFailures++;
+			IOLog("GTA4L-LOG: write failed at seq %u lba %llu: "
+			    "%s\n", logSeq, (unsigned long long)lba,
+			    gta4l_log_reason_string(reason));
+			return false;
+		}
+		logNextOff = (chunk.offset + chunk.bytes) % size;
+		logSeq++;
+		logBlocks++;
+		logBytes += chunk.bytes;
+		flags = 0;
+	}
+	return true;
+}
+
+void
+Gta4lEmmcBlock::logFlushNow(bool wait)
+{
+	if (!logArmed || (logLock == nullptr)) {
+		return;
+	}
+	if (wait) {
+		IOLockLock(logLock);
+	} else if (!IOLockTryLock(logLock)) {
+		/* The periodic flush owns the records; the deadline hook must
+		 * never wait on media behind this lock. */
+		return;
+	}
+	(void)logFlushLocked();
+	IOLockUnlock(logLock);
+}
+
+int
+Gta4lEmmcBlock::logStart(void)
+{
+	struct gta4l_log_geometry geometry;
+	struct gta4l_log_header header;
+	struct gta4l_log_header newest;
+	struct gta4l_log_plan plan;
+	uint8_t *slots = nullptr;
+	uint8_t ext_csd[GTA4L_EMMC_EXT_CSD_BYTES];
+	uint64_t image = 0;
+	uint32_t generation = 1u;
+	uint32_t published = 0;
+	uint32_t reason = GTA4L_LOG_OK;
+	uint32_t slot;
+	uint32_t value = 0;
+	uint64_t lba;
+	int result = 0;
+
+	if (logArmed ||
+	    !PE_parse_boot_argn("gta4l-log", &value, sizeof(value)) ||
+	    (value != 1u)) {
+		return 0;
+	}
+	if ((gate == nullptr) || !online || (capacityBlocks == 0u)) {
+		IOLog("GTA4L-LOG: no driver\n");
+		return 0;
+	}
+	if (((uint64_t)GTA4L_EMMC_BLOCK_USERDATA_BASE_LBA +
+	    GTA4L_EMMC_BLOCK_USERDATA_BLOCKS) > (uint64_t)capacityBlocks) {
+		IOLog("GTA4L-LOG: userdata beyond the card\n");
+		return 0;
+	}
+	IOLockLock(reportLock);
+	image = report.windows_image_bytes;
+	published = report.windows_published;
+	IOLockUnlock(reportLock);
+	if ((image == 0u) || (published != 2u)) {
+		IOLog("GTA4L-LOG: no verified layout\n");
+		return 0;
+	}
+	bzero(&geometry, sizeof(geometry));
+	geometry.partition_first_lba = GTA4L_EMMC_BLOCK_USERDATA_BASE_LBA;
+	geometry.partition_last_lba = (uint64_t)
+	    GTA4L_EMMC_BLOCK_USERDATA_BASE_LBA +
+	    GTA4L_EMMC_BLOCK_USERDATA_BLOCKS - 1u;
+	geometry.root_image_bytes = image;
+	geometry.reserve_blocks = GTA4L_EMMC_STORE_RESERVE_BLOCKS;
+	geometry.guard_blocks = GTA4L_EMMC_STORE_GUARD_BLOCKS;
+	if (gta4l_log_plan_build(&geometry, &plan, &reason) == 0) {
+		IOLog("GTA4L-LOG: window refused: %s\n",
+		    gta4l_log_reason_string(reason));
+		return 0;
+	}
+	slots = (uint8_t *)IOMallocAligned(2u * GTA4L_LOG_BLOCK_BYTES,
+	    PAGE_SIZE);
+	logBlock = (uint8_t *)IOMallocAligned(GTA4L_LOG_BLOCK_BYTES,
+	    PAGE_SIZE);
+	logLock = IOLockAlloc();
+	if ((slots == nullptr) || (logBlock == nullptr) ||
+	    (logLock == nullptr)) {
+		IOLog("GTA4L-LOG: buffer allocation failed\n");
+		goto out;
+	}
+	IOLockLock(gate);
+	if (!storeVerifyGpt()) {
+		IOLockUnlock(gate);
+		IOLog("GTA4L-LOG: gpt refused\n");
+		goto out;
+	}
+	/* Same media contract as the store: a card cache that is enabled can
+	 * reorder or lose the slot, so the window refuses to write. */
+	if ((gta4l_emmc_read_ext_csd(&host, ext_csd) != GTA4L_EMMC_OK) ||
+	    ((ext_csd[GTA4L_EMMC_EXT_CSD_CACHE_CTRL_OFF] & 1u) != 0u)) {
+		IOLockUnlock(gate);
+		IOLog("GTA4L-LOG: ext_csd or cache refused\n");
+		goto out;
+	}
+	if ((gta4l_emmc_read_block(&host, plan.first_lba, slots) !=
+	    GTA4L_EMMC_OK) ||
+	    (gta4l_emmc_read_block(&host,
+	    plan.first_lba + GTA4L_LOG_SECTORS_PER_BLOCK,
+	    slots + GTA4L_LOG_BLOCK_BYTES) != GTA4L_EMMC_OK)) {
+		IOLockUnlock(gate);
+		IOLog("GTA4L-LOG: header read failed\n");
+		goto out;
+	}
+	if (gta4l_log_header_newest(slots,
+	    slots + GTA4L_LOG_BLOCK_BYTES, &newest, &slot)) {
+		generation = newest.generation + 1u;
+		if (generation == 0u) {
+			generation = 1u;
+		}
+	}
+	bzero(&header, sizeof(header));
+	header.generation = generation;
+	header.seq = 0u;
+	header.first_lba = plan.first_lba;
+	header.window_blocks = GTA4L_LOG_WINDOW_BLOCKS;
+	header.data_blocks = GTA4L_LOG_DATA_BLOCKS;
+	bzero(slots, 2u * GTA4L_LOG_BLOCK_BYTES);
+	slot = gta4l_log_header_encode(&header, slots);
+	if (slot == 0xFFFFFFFFu) {
+		IOLockUnlock(gate);
+		IOLog("GTA4L-LOG: header encode failed\n");
+		goto out;
+	}
+	logPlan = plan;
+	lba = plan.first_lba +
+	    (uint64_t)slot * GTA4L_LOG_SECTORS_PER_BLOCK;
+	result = logWrite(lba, slots, &reason) ? 1 : 0;
+	IOLockUnlock(gate);
+	if (result == 0) {
+		IOLog("GTA4L-LOG: header write failed: %s\n",
+		    gta4l_log_reason_string(reason));
+		goto out;
+	}
+	logGeneration = generation;
+	logSeq = 0u;
+	logNextOff = 0u;
+	logBlocks = 0u;
+	logBytes = 0u;
+	logDropped = 0u;
+	logFailures = 0u;
+	logStarted = false;
+	logFailed = false;
+	logArmed = true;
+	gta4l_log_owner = this;
+	IOLog("GTA4L-LOG: gen=%u slot=%u lba=%llu blocks=%u reserve=%u\n",
+	    generation, slot, (unsigned long long)plan.first_lba,
+	    (uint32_t)GTA4L_LOG_WINDOW_BLOCKS,
+	    (uint32_t)GTA4L_EMMC_STORE_RESERVE_BLOCKS);
+	(void)logFlushNow(false);
+	retain();
+	if (kernel_thread_start(&Gta4lEmmcBlock::logEntry, this,
+	    &logThread) != KERN_SUCCESS) {
+		release();
+		logThread = nullptr;
+		logArmed = false;
+		gta4l_log_owner = nullptr;
+		IOLog("GTA4L-LOG: thread start failed\n");
+		result = 0;
+	}
+	if (logThread != nullptr) {
+		thread_deallocate(logThread);
+		logThread = nullptr;
+	}
+out:
+	if (slots != nullptr) {
+		IOFreeAligned(slots, 2u * GTA4L_LOG_BLOCK_BYTES);
+	}
+	if (result == 0) {
+		logArmed = false;
+		if (gta4l_log_owner == this) {
+			gta4l_log_owner = nullptr;
+		}
+		if (logLock != nullptr) {
+			IOLockFree(logLock);
+			logLock = nullptr;
+		}
+		if (logBlock != nullptr) {
+			IOFreeAligned(logBlock, GTA4L_LOG_BLOCK_BYTES);
+			logBlock = nullptr;
+		}
+	}
+	return result;
+}
+
+void
+Gta4lEmmcBlock::logStopNow(void)
+{
+	logArmed = false;
+	if (gta4l_log_owner == this) {
+		gta4l_log_owner = nullptr;
+	}
+}
+
+void
+Gta4lEmmcBlock::logEntry(void *context, wait_result_t waitResult)
+{
+	Gta4lEmmcBlock *self = static_cast<Gta4lEmmcBlock *>(context);
+
+	(void)waitResult;
+	while ((self != nullptr) && self->logArmed) {
+		IOSleep(GTA4L_LOG_INTERVAL_MS);
+		if (!self->logArmed) {
+			break;
+		}
+		self->logFlushNow(true);
+	}
+	if (self != nullptr) {
+		self->release();
+	}
+	thread_terminate(current_thread());
+}
+
+extern "C" void
+native_gta4l_log_flush(void)
+{
+	Gta4lEmmcBlock *owner = gta4l_log_owner;
+
+	if (owner != nullptr) {
+		owner->logFlushNow(false);
+	}
 }
 
 extern volatile uint64_t native_ram_block_bytes;

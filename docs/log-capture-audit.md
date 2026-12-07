@@ -1,6 +1,6 @@
 # gta4l log-capture audit
 
-Status: host-only, read-only audit of `gta4l` firmware/kernel/recovery logging against the UniXNU log-capture contract (`UniXNU/docs/porting/log-capture.md`) `[S]`. Live `adb` probing of a connected tablet was not run here (`adb` was unavailable in the audit shell), so runtime-only checks such as `ramoops` persistence across Samsung ABL warm reset and reboot-reason writes remain `[U]`.
+Status: host-only, read-only audit of `gta4l` firmware/kernel/recovery logging against the UniXNU log-capture contract (`UniXNU/docs/porting/log-capture.md`) `[S]`. Live `adb` probing of a connected tablet was not run here (`adb` was unavailable in the audit shell), so runtime-only checks such as `ramoops` persistence across Samsung ABL warm reset and reboot-reason writes remain `[U]`. The §5.2 recommendation is implemented behind `gta4l-log=1`; its host gates pass and the one hardware boot is pending (see §8).
 
 Markers: `[S]` read directly in a checked-in source file, script, firmware config, or DT/GPT capture; `[C]` conclusion derived directly from `[S]`; `[H]` confirmed in prior on-device boots; `[U]` unresolved pending hardware test.
 
@@ -127,3 +127,19 @@ adb shell rm -rf /tmp/unixnu-log
 1. **Implement a `16 MiB` raw eMMC log window in `userdata`'s `1,024 MiB` tail reserve + TWRP `dd` pull + host decoder:** delivers full XNU `msgbuf` (`dmesg`) and crash/hang traces with zero UART hardware and without modifying `SHNGROOT` or `SHNGDATA`.
 2. **Keep `AdvancedLogDxe` (`§3`) optional:** add it to `gta4l.dsc`/`gta4l.fdf` (with Clang `22.1.8`) only when diagnosing UEFI DXE or DarwinBoot handoff failures.
 3. **Test `ramoops@71300000` retention (`[U]`) only if early pre-eMMC logs are needed:** check in TWRP whether `0x71300000` survives a warm reset cleanly before relying on it.
+
+---
+
+## 8. Implemented Window (`[S]`, hardware `[U]`)
+
+Step 1 of §7 is implemented on `log/emmc-ring` behind `gta4l-log=1` (off by default).
+
+**Layout.** The window is the last `4096` 4 KiB blocks (`16 MiB`) of `userdata`, inside the store's `1,024 MiB` tail reserve. Blocks `0` and `1` are header slots carrying a generation, the window first LBA and a CRC32; the boot picks the newest valid generation and writes the next one to the other slot. Blocks `2..4095` are data blocks with a 32-byte header (generation, sequence, `msgbuf` offset, length, flags, payload CRC32) and `4,064` payload bytes. The plan refuses a window that leaves the reserve, reaches the padded root image plus its guard, or crosses the partition end; a write also passes an independent sector bound check immediately before the command.
+
+**Writer.** `Gta4lLogRing.c` is pure policy and codec code. `Gta4lEmmcBlock` starts the window after the verified windows are published, requires both GPT copies and a cache-disabled card, writes the first header, dumps the retained `msgbuf` and then flushes only new bytes every `2 s` through the same gate-protected ADMA2 4 KiB slot path as the Data store. When `msgbuf` wraps past the window capacity it keeps the newest bytes ending at `msg_bufx`, never the oldest prefix. A log write failure latches the window closed without touching the Data store's write latch. The `gta4l-deadline=` thread calls `native_gta4l_log_flush()` once before it panics; a real panic cannot flush because media I/O in panic context is not qualified, so the final panic line remains screen-only. This last point is the deliberate v1 limit.
+
+**Reader.** `scripts/pull-gta4l-log.sh` verifies `gta4l` and `*gta4lunix`, unmounts Data, `dd`s the window to `/tmp` and pulls it; it never writes a block device. `scripts/decode-gta4l-log.py` picks the newest valid header, keeps that generation's blocks, verifies every payload CRC, prints the text in sequence order and records holes, torn blocks, truncation and the window hash in JSON. A blank window or a missing valid header is an error, not an empty success.
+
+**Evidence.** `scripts/test-gta4l-log-ring.py` checks the reference plan (`first_block=5,729,403`, LBA `61,038,552..61,071,319`), the refusals, the wrap arithmetic, the text start, both codecs, five source mutations, and a synthetic `16 MiB` window that the Python decoder must reproduce with one hole and one torn block. `scripts/check-gta4l-log-window.py` pins the kernel symbols, the deadline hook, the opt-in release arguments and the shared geometry. `docs/storage.md` and `docs/boot-arguments.md` document the run path.
+
+**Open `[U]`.** The diagnostic boot (`gta4l-log=1 gta4l-deadline=480`), the first live window pull, the decode, and the protected-region close-out have not run on hardware. The step-0 read-only check of the window range in TWRP is also pending because no tablet was attached to the audit host.

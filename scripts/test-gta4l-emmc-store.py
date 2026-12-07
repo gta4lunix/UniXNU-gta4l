@@ -19,6 +19,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 STORE = ROOT / 'package' / 'Gta4lEmmcStore.c'
+RING = ROOT / 'package' / 'Gta4lLogRing.c'
 HEADER = ROOT / 'package' / 'Gta4lEmmcStore.h'
 HARNESS = ROOT / 'scripts' / 'sim-gta4l-emmc-store' / 'harness.c'
 AUDIT = ROOT / 'scripts' / 'audit-gta4l-emmc-data-store.py'
@@ -501,7 +502,7 @@ def owner_handshake(temp):
     common = ['-std=c11', '-Wall', '-Wextra', '-Werror',
               '-DGTA4L_EMMC_BLOCK_HOST_TEST', '-I', str(ROOT / 'package')]
     objects = []
-    for source in (policy, core, STORE):
+    for source in (policy, core, STORE, RING):
         target = temp / (source.stem + '-owner.o')
         built = subprocess.run([gcc] + common + ['-c', str(source), '-o',
                                str(target)], text=True, capture_output=True)
