@@ -563,6 +563,12 @@ with 992,366 cumulative sequence advances (+26,756) and record SHA-256
 `94a99019`; p69, the chunked SHNGROOT, the canary and every protected region
 matched. The image has no timing ring, so there is no `rk` to check.
 
+The 2026-12-07 rebuild from `main` (after the log-window merge, window off and
+no deadline) produced kernel `d608d7c9`, payload `ddaafe20` and BOOT
+`8a83e00c` (85,696,512 bytes, 936-byte command line), passed the exact-kernel
+QEMU storage audit `d608d7c9` (190 slots, 181 bindings) and the 37-gate
+release preflight. Host-qualified, not flashed.
+
 A clean-path rebuild from fresh public clones under `/tmp/release-neutral`
 (UniXNU `f250dae`, device `b67bb4e`, `gta4lunix/Mu-Silicium` `4a6084d`) also
 passed `verify`: kernel `cd588e7c`, payload `64c2fec3`, BOOT `a825c37c`

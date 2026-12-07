@@ -1284,8 +1284,11 @@ before the panic; the panic line itself stays screen-only because media I/O
 in panic context is not qualified.
 
 A cache-enabled card or a failing GPT check refuses the window, matching the
-store's media contract. The `GTA4L-LOG:` lines in the log report the
-generation, slot, first LBA and every failure.
+store's media contract. The window inherits the store's fixed SM-T505N
+`userdata` bounds; `storeVerifyGpt()` refuses a different partition layout
+(the SM-T500 case), so the window cannot be placed by accident. The
+`GTA4L-LOG:` lines in the log report the generation, slot, first LBA and
+every failure.
 
 Read it from TWRP (read-only; the script verifies `gta4l` and `*gta4lunix`,
 unmounts Data, dd's the window to `/tmp` and pulls it):
