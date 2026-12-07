@@ -218,7 +218,7 @@ evidence = [
 id = "input"
 status = "device-verified"
 components = ["QcomGeniSpi", "ShengHidInput"]
-paths = ["package/*Himax*", "package/Gta4lHidProbe.cpp", "package/Gta4lHandoffAudit*", "package/NativeHidInput.cpp", "patches/xnu/gta4l-himax-touch.patch", "patches/xnu/gta4l-handoff-audit.patch", "scripts/*himax*", "scripts/*hid*", "scripts/*handoff-audit*", "scripts/sim-gta4l-himax/*"]
+paths = ["package/*Himax*", "package/Gta4lHidProbe.cpp", "package/Gta4lHandoffAudit*", "package/NativeHidInput.cpp", "patches/xnu/gta4l-himax-touch.patch", "patches/xnu/gta4l-handoff-audit.patch", "scripts/*himax*", "scripts/*hid*", "scripts/*handoff-audit*", "scripts/sim-gta4l-himax/*", "package/Gta4lNovatek*", "scripts/*novatek*"]
 inputs = ["Himax HX83102E (DJ-JDI, CID 0x3307, panel 0x34, firmware 0x8403) on QUP SE0 SPI 0x04a80000, 10 MHz, mode 3; IRQ TLMM GPIO 80; reset GPIO 31.", "Zero-flash firmware Himax_firmware_djn_jdi.bin from the stock vendor partition: 131,072 bytes, SHA-256 bb4ae5973d32dfffa26506aac0f415e457a4daa3a21eb49da7f6339e9975d286, kept outside every repository.", "ShengHidInput 71a40e76 NativeHidInput (vendored unchanged) and IOHIDFamily-2031.120.4 (207 slots, 56 original methods)."]
 configuration = ["gta4l-touch=1, gta4l-touch-spimode=3, gta4l-touch-poll=1, gta4l-touch-reset=1, gta4l-touch-hid=1, sheng-touch-hid=1, dk=0; board.toml keeps gta4l-touch-hid=0 in the release arguments."]
 procedure = ["Vote the QUP clocks, configure the pins, initialize GENI SPI, identify the chip (no reset, software reset, then GPIO 31), parse and upload the firmware with the hardware CRC, read the firmware back, poll events and publish them through the HID digitizer (docs/touch.md)."]
