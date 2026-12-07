@@ -72,6 +72,7 @@ and omits the eMMC/store block above.
 | `gta4l-store-verify=1` | Read every 4 KiB CMD23+CMD25 page slot back and compare it before its record commit; a mismatch latches all writes closed |
 | `gta4l-emmc-scratch=1` | Retired. The legacy scratch LBA lies inside the 6 GiB store; the argument is logged and ignored |
 | `gta4l-log=1` | Keep the full `msgbuf` (`dmesg`) in a raw 16 MiB window at the end of `userdata` and flush it every second. Off by default; see [storage.md](storage.md) |
+| `gta4l-emmc-gpt=1` | With `gta4l-emmc-windows=1`: stop after reading the verified GPT and panic with `GTA4L-EMMC GPT: userdata=<first>+<blocks> valid=<0|1> st=<step>`. Needs the disk, not an installed `userdata` image |[storage.md](storage.md#log-window) |
 
 `board.toml` carries the p8 daily list, so HID and the persistent store are
 enabled in the release payload as well as in the `emmc-block-3-root-data`

@@ -118,6 +118,6 @@ Three independent faults present on the audited run explain why `f0` (zero frame
 ## 6. Recommended SM-T500 Bring-Up Sequence
 
 1. **Rebase onto `main` (`6e23724`)** and drop local selector-79 / `GopFramebuffer` modifications so `offline-key-events=1`, `aks=1`, `sheng-pmgr=2`, `sheng-vsync-fixed=1`, DDR52/ADMA2, FairGate, and PR #11 display fixes are all active.
-2. **`userdata` geometry (`[S]`, no per-model image):** `Gta4lEmmcBlock::discoverUserdata()` resolves the live partition from the verified GPT by name, so the SM-T500 needs no build-time LBA override. Keep the SM-T505N values in `board.toml` as the host-build reference; a 64 GB table is still unverified.
+2. **`userdata` geometry (`[S]`, no per-model image):** `Gta4lEmmcBlock::discoverUserdata()` resolves the live partition from the verified GPT by name, so the SM-T500 needs no build-time LBA override. Keep the SM-T505N values in `board.toml` as the host-build reference; a 64 GB table is still unverified. A probe image with `gta4l-emmc-gpt=1` reports the discovered bounds from the panic screen and needs no installed iPadOS `userdata`, so the tester can qualify a wiped or Android unit.
 3. **Qualify headless first frame:** boot with `gta4l-touch=0 gta4l-touch-hid=0` and **no** 210 s deadline (use release args or `>=480 s`) to verify first frame, DDR52, buttons, and NT36523 backlight/lock-wake.
 4. **Bring up Novatek NT36523 touch separately:** verify chip ID/CRC with `gta4l-touch-nt=1` before adding HID contact reporting.

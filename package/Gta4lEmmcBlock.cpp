@@ -1561,6 +1561,8 @@ private:
 	uint64_t userdataFirstLba = 0;
 	uint64_t userdataBlocks = 0;
 	bool userdataValid = false;
+	/* Last failing step of discoverUserdata(), for gta4l-emmc-gpt=1. */
+	uint32_t userdataStage = 0;
 	bool chunkedMode = false;
 	volatile bool online = false;
 	volatile bool reportCancel = false;
@@ -12169,6 +12171,9 @@ Gta4lEmmcBlock::discoverUserdata(void)
 	bool result = false;
 
 	userdataValid = false;
+	userdataFirstLba = 0;
+	userdataBlocks = 0;
+	userdataStage = 0;
 #ifdef GTA4L_EMMC_BLOCK_HOST_TEST
 	if (gta4l_test_userdata_override != 0) {
 		userdataFirstLba = gta4l_test_userdata_first_lba;
@@ -12180,6 +12185,7 @@ Gta4lEmmcBlock::discoverUserdata(void)
 	if ((gate == nullptr) || (capacityBlocks == 0u)) {
 		return false;
 	}
+	userdataStage = 1;
 	if ((gta4l_emmc_read_block(&host, 0u, pmbr) != GTA4L_EMMC_OK) ||
 	    (gta4l_emmc_read_block(&host, 1u, header) != GTA4L_EMMC_OK)) {
 		return false;
@@ -12263,6 +12269,7 @@ Gta4lEmmcBlock::discoverUserdata(void)
 	}
 	userdataFirstLba = match.base / GTA4L_EMMC_BLOCK_BYTES;
 	userdataBlocks = blocks;
+	userdataStage = 0;
 	userdataValid = true;
 	IOLog("GTA4L-EMMC GPT: userdata=%llu+%llu slots=%u used=%u\n",
 	    (unsigned long long)userdataFirstLba,
@@ -12294,11 +12301,16 @@ Gta4lEmmcBlock::waitUserdataMedia(uint32_t *count, uint32_t *waitedMs,
 	uint32_t waited = 0;
 	uint32_t partWaited = 0;
 	uint32_t writable;
+	uint32_t gptProbeValue = 0u;
+	bool gptProbe;
+	bool discovered;
 	uint64_t wholeSize;
 
 	*count = 0;
 	*waitedMs = 0;
 	*reason = GTA4L_EMMC_BLOCK_WINDOWS_REASON_NONE;
+	gptProbe = PE_parse_boot_argn("gta4l-emmc-gpt", &gptProbeValue,
+	    sizeof(gptProbeValue)) && (gptProbeValue == 1u);
 	if (gate == nullptr) {
 		*reason = GTA4L_EMMC_BLOCK_WINDOWS_REASON_MEDIA;
 		return nullptr;
@@ -12365,13 +12377,23 @@ Gta4lEmmcBlock::waitUserdataMedia(uint32_t *count, uint32_t *waitedMs,
 	 * compiled-in LBA. The scheme probes the same table through the same
 	 * gate, so this read cannot interleave with its transfer. */
 	IOLockLock(gate);
-	if (!discoverUserdata()) {
-		IOLockUnlock(gate);
+	discovered = discoverUserdata();
+	IOLockUnlock(gate);
+	if (gptProbe) {
+		/* Stop on the GPT alone: a wiped or Android userdata still has
+		 * the partition, and this personality must not need an
+		 * installed iPadOS image. */
+		panic("GTA4L-EMMC GPT: userdata=%llu+%llu valid=%u st=%u\n",
+		    (unsigned long long)userdataFirstLba,
+		    (unsigned long long)userdataBlocks,
+		    userdataValid ? 1u : 0u, userdataStage);
+		return nullptr;
+	}
+	if (!discovered) {
 		*reason = GTA4L_EMMC_BLOCK_WINDOWS_REASON_MEDIA;
 		*waitedMs = waited;
 		return nullptr;
 	}
-	IOLockUnlock(gate);
 	while (partWaited < GTA4L_EMMC_BLOCK_WINDOWS_PART_WAIT_MS) {
 		if (reportCancel) {
 			*reason = GTA4L_EMMC_BLOCK_WINDOWS_REASON_CANCEL;

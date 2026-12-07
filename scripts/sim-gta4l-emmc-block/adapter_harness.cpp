@@ -16509,6 +16509,22 @@ scenario_windows_media_absent(void)
 }
 
 static int
+scenario_gpt_probe(void)
+{
+	CHECK(begin_with("gta4l-emmc-block=3 gta4l-emmc-windows=1 "
+	    "gta4l-emmc-gpt=1", speed_fixture) == 0);
+	CHECK(g_started);
+	widthhold_setup(true, true);
+	windows_hook_reset();
+	windows_media_setup();
+	CHECK(invoke_thread(1) == 1);
+	CHECK(strstr(gta4l_test.panic,
+	    "GTA4L-EMMC GPT: userdata=15203328+45867999 valid=1 st=0") !=
+	    0);
+	return 0;
+}
+
+static int
 scenario_windows_whole_absent(void)
 {
 	CHECK(begin_with("gta4l-emmc-block=3 gta4l-emmc-windows=1",
@@ -17681,6 +17697,7 @@ static const struct scenario_entry scenarios[] = {
 	{ "windows-read", scenario_windows_read },
 	{ "windows-apfs", scenario_windows_apfs },
 	{ "windows-media-absent", scenario_windows_media_absent },
+	{ "gpt-probe", scenario_gpt_probe },
 	{ "windows-whole-absent", scenario_windows_whole_absent },
 	{ "windows-late-media", scenario_windows_late_media },
 	{ "windows-late-partition", scenario_windows_late_partition },

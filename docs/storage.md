@@ -1326,6 +1326,12 @@ bounds, and the partition ending on the GPT's last usable sector; anything
 else fails closed instead of writing at a guessed LBA. The `GTA4L-LOG:`
 lines in the log report the generation, slot, first LBA and every failure.
 
+`gta4l-emmc-gpt=1` together with `gta4l-emmc-windows=1` stops right after
+that check and panics with
+`GTA4L-EMMC GPT: userdata=<first>+<blocks> valid=<0|1> st=<step>`. It reads
+only the disk, so a wiped or Android `userdata` is enough to qualify a new
+model; the panic screen carries the discovered bounds.
+
 Read it from TWRP (read-only; the script verifies `gta4l` and `*gta4lunix`,
 unmounts Data, dd's the window to `/tmp` and pulls it):
 
