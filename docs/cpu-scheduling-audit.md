@@ -91,13 +91,13 @@ Enabling `MAX_CPU_CLUSTERS = 2` (`__ARM_AMP__` / `CONFIG_SCHED_EDGE`) without fi
 
 ---
 
-### Finding 3 (High): Boot-Time Low-Clock Starvation (`1305/300 MHz` Until `load_init_program()`)
+### Finding 3 (High): Boot-Time Low-Clock Starvation (`1305/300 MHz` Until IOKit Autoconf)
 
-- `[S]` `patches/xnu/gta4l-s5z35-cpufreq.patch:177` hooks `gta4l_cpufreq_init()` into `bsd/kern/kern_exec.c:10993` at the start of `load_init_program()`.
+- `[S]` `patches/xnu/gta4l-s5z35-cpufreq.patch` now calls `gta4l_cpufreq_init()` after `bsd_autoconf()` in `bsd/kern/bsd_init.c`, before the root-mount loop. The eMMC delay guard in `Gta4lEmmcPlatform.c` detects a non-changing counter instead of a fixed iteration budget.
 - `[H]` `porting.toml:50` records that the bootloader leaves the Cortex-A73 cluster (`cpu4..7`) at `300 MHz`, whereas `gta4l-cpufreq=1` raises clusters to `1804.8 MHz` / `2016 MHz` and reduces time-to-first-frame from `453 s` to `348 s`.
-- `[C]` The call is the first statement of `load_init_program()`, so kernel bootstrap, SMP secondary bring-up, IOKit probe, eMMC initialization, VerifiedRoot SHA-256 verification and the APFS mounts all run before the clock write. At `initCPU` the A53s are at 1305 MHz and the A73s at 300 MHz `[H]`; the A53s carry most early work (Finding 1), so the 300 MHz penalty applies to spill and to A73-bound work, not to the whole boot. The old "`6.72x`" figure assumed all early work ran on A73 and is withdrawn.
-- `[C]` Moving cluster clock initialization earlier in kernel/platform bring-up (as soon as IOMFB/RPMh/APCS MMIO is mappable, before IOKit storage + VerifiedRoot hashing) would eliminate `300 MHz` A73 execution across early boot, but the first attempt failed on hardware.
-- `[H]` Rung 1 attempt (2026-12-06): moving the call to the top of `bsd_init` stalled the architectural counter; the eMMC probe panicked at `Gta4lEmmcPlatform.c:196` with "generic counter stalled". Moving it after `sheng_pmgr` and the eMMC probe still stalled the counter. The move was reverted; the call stays at `load_init_program` and the low-clock window remains open.
+- `[C]` Kernel bootstrap, SMP secondary bring-up, the IOKit probe, eMMC initialization and the VerifiedRoot SHA-256 verification still run before the write; the root mount and launchd run after it. At `initCPU` the A53s are at 1305 MHz and the A73s at 300 MHz `[H]`; the A53s carry most early work (Finding 1). The old "`6.72x`" figure assumed all early work ran on A73 and is withdrawn.
+- `[H]` Rung 1 attempt (2026-12-06): the pre-autoconf placement (`8d26014f`) hit a false "generic counter stalled" panic. The guard counted loop iterations, so the faster post-write cores exhausted the fixed budget before the 10 ms counter interval. Fixing the guard to watch for a non-changing counter let the image boot, but it left the A73 EPSS domain disabled (`cf=7/2995,-3/0`), kept the A73s at 300 MHz and raised `ready=` to 250.
+- `[H]` Final placement (`c8974b2`, image `4693fd07`): after `bsd_autoconf()`, both domains are enabled (`cf=7/2995,8/2995`), `mhz2=1804/1804/1804/1804/2015/2015/2015/2015` and `ready=107` versus the 111-130 baseline. `cp=` stayed 87 ms in Zoomed mode. The A73 300 MHz window is closed for the root mount and launchd; the earlier phases still start low because their drivers are not up yet.
 
 ---
 
@@ -169,7 +169,7 @@ Enabling `MAX_CPU_CLUSTERS = 2` (`__ARM_AMP__` / `CONFIG_SCHED_EDGE`) without fi
 1. **Rung 1 — Immediate Zero-Risk Kernel Hygiene (No topology ABI change):**
    - Stop `Gta4lHandoffAudit.c:261–266` `thread_t` leak (`thread_deallocate(thread)`); delete the dead `Gta4lBacklight` timer and release its one `OSNumber` at `:166`.
    - Add `[adt.defaults] sleep-disabled = 1` in board DT/config.
-   - Move `gta4l_cpufreq_init()` ahead of IOKit storage / VerifiedRoot hashing / APFS mount so both clusters run at their top OPPs during early boot: A53 1305 -> 1804 MHz and A73 300 -> 2016 MHz (Finding 3).
+   - Move `gta4l_cpufreq_init()` after IOKit autoconf and before the root mount so both clusters run at their top OPPs for APFS and launchd (done: `c8974b2`, `ready=107`, A53 1804/A73 2015). The earlier phases still start low because their drivers are not up yet.
    - Fix `ArmCpu.cpp` non-functional contention/races: replace `OSDynamicCast(ArmCpu, target)` with indexed peer lookup, pad/align per-CPU timer/SGI counters to 64-byte cache lines, move GICD RMWs under `gSpiIpiLock`, and either delete the dead `armcpu_ipi_selftest()` or fix its MPIDR extraction before adding a caller.
 
 2. **Rung 2 — Eliminate Background `225 Hz` Polling and the SDHCI Spin Wait (Finding 4):**
