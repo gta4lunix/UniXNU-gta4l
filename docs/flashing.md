@@ -94,3 +94,10 @@ after power-on.
 
 TWRP remains on RECOVERY. Returning to Android is a separate owner-approved
 recovery operation; do not reuse a consumed diagnostic image.
+
+If the image carried `gta4l-log=1`, the kernel kept its full `msgbuf` in the
+16 MiB window at the end of `userdata`. Pull and decode it in the same TWRP
+session with `scripts/pull-gta4l-log.sh`; windows are kept under
+`out/logs/<UTC>/` (`out/` is ignored). The first captured window is
+`out/logs/2026-12-07-first-boot/`; see
+[storage.md](storage.md#log-window) for the layout and the early-boot limit.

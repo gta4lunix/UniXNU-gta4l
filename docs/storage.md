@@ -1299,12 +1299,24 @@ The decoder writes `log.log` (text, in sequence order) and `log.json`
 `log.bin`, and prints the window SHA-256. A blank window or a missing valid
 header is an error, never an empty success.
 
+Captured windows live under `out/logs/<UTC>/` (`out/` is ignored, so raw
+`dmesg` stays out of the tree): `log.bin`, `log.sha256`, `log.log` and
+`log.json`. The first diagnostic boot is
+`out/logs/2026-12-07-first-boot/`, window SHA-256
+`9ca3e1e676f7178b42cfa0548a751e0188eac3c4911c11c23a095148f2667365`,
+generation 1, 212 blocks.
+
+The first dump is bounded by XNU's 128 KiB `msgbuf`: on the first boot the
+text starts at 25.9 s, so anything logged before the driver started had
+already been rotated out of the kernel ring. The window preserves everything
+from driver start onward; it is not a replacement for a larger `msgbuf` or a
+firmware-stage log.
+
 The release payload does not set `gta4l-log=1`; add it with `--kernel-arg` to
 one diagnostic payload build when a boot needs a persistent log. The first
-diagnostic boot (kernel `6584abf1`, BOOT `1a34e7e6`) wrote generation 1:
-212 blocks, 233,528 bytes, no holes or torn blocks, carrying `dmesg` from
-25.9 s to 513.0 s; the decoder, the manifest, both vroots and every protected
-partition matched afterwards.
+diagnostic boot (kernel `6584abf1`, BOOT `1a34e7e6`) wrote 233,528 bytes of
+`dmesg` from 25.9 s to 513.0 s, no holes or torn blocks; the decoder, the
+manifest, both vroots and every protected partition matched afterwards.
 
 ## TWRP APFS access
 
