@@ -12333,9 +12333,7 @@ Gta4lEmmcBlock::waitUserdataMedia(uint32_t *count, uint32_t *waitedMs,
 	uint32_t partWaited = 0;
 	uint32_t writable;
 	uint32_t gptProbeValue = 0u;
-	uint32_t gptLineValue = 0u;
 	bool gptProbe;
-	bool gptLine;
 	bool discovered;
 	uint64_t wholeSize;
 
@@ -12344,8 +12342,6 @@ Gta4lEmmcBlock::waitUserdataMedia(uint32_t *count, uint32_t *waitedMs,
 	*reason = GTA4L_EMMC_BLOCK_WINDOWS_REASON_NONE;
 	gptProbe = PE_parse_boot_argn("gta4l-emmc-gpt", &gptProbeValue,
 	    sizeof(gptProbeValue)) && (gptProbeValue == 1u);
-	gptLine = PE_parse_boot_argn("gta4l-emmc-gpt-line", &gptLineValue,
-	    sizeof(gptLineValue)) && (gptLineValue == 1u);
 	if (gate == nullptr) {
 		*reason = GTA4L_EMMC_BLOCK_WINDOWS_REASON_MEDIA;
 		return nullptr;
@@ -12414,13 +12410,6 @@ Gta4lEmmcBlock::waitUserdataMedia(uint32_t *count, uint32_t *waitedMs,
 	IOLockLock(gate);
 	discovered = discoverUserdata();
 	IOLockUnlock(gate);
-	if (gptLine) {
-		/* Discovery only: a later diagnostic reports the bounds. */
-		gptLineExit = true;
-		*reason = GTA4L_EMMC_BLOCK_WINDOWS_REASON_NONE;
-		*waitedMs = waited;
-		return nullptr;
-	}
 	if (gptProbe) {
 		/* Stop on the GPT alone: a wiped or Android userdata still has
 		 * the partition, and this personality must not need an
@@ -12605,6 +12594,26 @@ Gta4lEmmcBlock::runWindows()
 	 * S4 pre-write boot (2026-11-15) looked them up once here and
 	 * reported reason=15 with reads=0, before the scheme had probed the
 	 * GPT. Wait with the bulk rung's bounded discovery budget. */
+	{
+		uint32_t gptLineValue = 0u;
+
+		if ((PE_parse_boot_argn("gta4l-emmc-gpt-line",
+		    &gptLineValue, sizeof(gptLineValue)) != 0) &&
+		    (gptLineValue == 1u)) {
+			/* Discovery does not need the IOMedia stack: read the
+			 * GPT directly so a unit whose storage driver has not
+			 * published yet cannot stall this path. */
+			bool found;
+
+			IOLockLock(gate);
+			found = discoverUserdata();
+			IOLockUnlock(gate);
+			(void)found;
+			gptLineExit = true;
+			partWaited = 0u;
+			goto done;
+		}
+	}
 	media = waitUserdataMedia(&count, &partWaited, &reason);
 	windowsUserdata = media;
 	IOLockLock(reportLock);
@@ -12920,6 +12929,11 @@ done:
 		return false;
 	}
 	if (gptLineExit) {
+		/* A clean exit must also stand the 30 s watchdog down, or it
+		 * fires before a later diagnostic can report. */
+		IOLockLock(reportLock);
+		reportDone = true;
+		IOLockUnlock(reportLock);
 		return false;
 	}
 	panicWithReport();
