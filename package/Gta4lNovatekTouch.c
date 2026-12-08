@@ -94,6 +94,9 @@ extern void IOLog(const char *format, ...);
 #define NT_DLM_DES_ADDR 0x3f12cu
 #define NT_DLM_LEN_ADDR 0x3f130u
 #define NT_DLM_CRC_ADDR 0x3f104u
+#define NT_ILM_CRC_RESULT_ADDR 0x3f120u
+#define NT_DLM_CRC_RESULT_ADDR 0x3f124u
+#define NT_TX_COPY_STATUS_ADDR 0x3f7e8u
 
 #define NT_EVENT_BUF_ADDR 0x2fe00u
 #define NT_EVENT_RESET_COMPLETE 0x60u
@@ -136,12 +139,18 @@ struct nt_state {
 	uint32_t contacts;
 	uint32_t max_x;
 	uint32_t max_y;
-	uint32_t reset_state;
+	uint32_t reset_state[5];
 	uint32_t wait_ms;
 	uint32_t crc_flag;
 	uint32_t ilm_actual;
 	uint32_t dlm_actual;
-	uint32_t write_ok;
+	uint32_t fw_ok;
+	uint32_t wb_ilm_expected;
+	uint32_t wb_ilm_actual;
+	uint32_t wb_dlm_expected;
+	uint32_t wb_dlm_actual;
+	uint32_t tx_dma;
+	uint32_t tx_copy;
 	struct nt_bin bin[NT_FW_MAX_PARTITIONS];
 	uint32_t cascade;
 };
@@ -698,13 +707,17 @@ nt_boot(const uint8_t *data)
 		uint8_t state[5];
 		uint32_t tries;
 
-		nt.reset_state = 0u;
+		bzero(nt.reset_state, sizeof(nt.reset_state));
 		nt.wait_ms = 0u;
 		for (tries = 0u; tries < 50u; tries++) {
 			if (nt_read_addr(NT_EVENT_BUF_ADDR |
 			    NT_EVENT_RESET_COMPLETE, state,
 			    sizeof(state)) == 0) {
-				nt.reset_state = state[0];
+				uint32_t at;
+
+				for (at = 0u; at < sizeof(state); at++) {
+					nt.reset_state[at] = state[at];
+				}
 				if ((state[0] >= NT_RESET_STATE_INIT) &&
 				    (state[0] <= NT_RESET_STATE_MAX)) {
 					break;
@@ -721,40 +734,49 @@ nt_boot(const uint8_t *data)
 		if (nt_read_addr_u8(NT_BLD_CRC_FLAG_ADDR, &value) == 0) {
 			nt.crc_flag = value;
 		}
-		if (nt_read_addr(NT_ILM_CRC_ADDR, crc, sizeof(crc)) == 0) {
+		/* R_*_CHECKSUM holds the controller's computed result. */
+		if (nt_read_addr(NT_ILM_CRC_RESULT_ADDR, crc,
+		    sizeof(crc)) == 0) {
 			nt.ilm_actual = nt_le32(crc);
 		}
-		if (nt_read_addr(NT_DLM_CRC_ADDR, crc, sizeof(crc)) == 0) {
+		if (nt_read_addr(NT_DLM_CRC_RESULT_ADDR, crc,
+		    sizeof(crc)) == 0) {
 			nt.dlm_actual = nt_le32(crc);
 		}
 	}
 	{
-		uint8_t back[16];
-		uint32_t ok = 1u;
+		uint8_t value;
+		uint8_t fw[2];
 
-		if ((nt.bin[0].size >= sizeof(back)) &&
-		    (nt_read_addr(nt.bin[0].sram, back, sizeof(back)) == 0) &&
-		    (memcmp(back, data + nt.bin[0].bin,
-		    sizeof(back)) != 0)) {
-			ok = 0u;
+		if (nt_read_addr_u8(NT_TX_COPY_STATUS_ADDR, &value) == 0) {
+			nt.tx_copy = value;
 		}
-		if ((nt.bin[0].size >= sizeof(back)) &&
-		    (nt_read_addr(nt.bin[0].sram + nt.bin[0].size / 2u,
-		    back, sizeof(back)) == 0) &&
-		    (memcmp(back, data + nt.bin[0].bin +
-		    nt.bin[0].size / 2u, sizeof(back)) != 0)) {
-			ok = 0u;
+		if (nt_read_addr_u8(NT_SPI_DMA_TX_ADDR, &value) == 0) {
+			nt.tx_dma = value;
 		}
-		if ((nt.bin[1].size >= sizeof(back)) &&
-		    (nt_read_addr(nt.bin[1].sram, back, sizeof(back)) == 0) &&
-		    (memcmp(back, data + nt.bin[1].bin,
-		    sizeof(back)) != 0)) {
-			ok = 0u;
+		if ((nt_read_addr(NT_EVENT_BUF_ADDR | NT_EVENT_FWINFO,
+		    fw, sizeof(fw)) == 0) &&
+		    ((uint8_t)(fw[0] + fw[1]) == 0xffu)) {
+			nt.fw_ok = 1u;
+			nt.fw_ver = fw[0];
 		}
-		nt.write_ok = ok;
 	}
-	if ((nt.reset_state < NT_RESET_STATE_INIT) ||
-	    (nt.reset_state > NT_RESET_STATE_MAX)) {
+	{
+		uint8_t back;
+
+		if ((nt.bin[0].size != 0u) &&
+		    (nt_read_addr(nt.bin[0].sram, &back, 1u) == 0)) {
+			nt.wb_ilm_expected = data[nt.bin[0].bin];
+			nt.wb_ilm_actual = back;
+		}
+		if ((nt.bin[1].size != 0u) &&
+		    (nt_read_addr(nt.bin[1].sram, &back, 1u) == 0)) {
+			nt.wb_dlm_expected = data[nt.bin[1].bin];
+			nt.wb_dlm_actual = back;
+		}
+	}
+	if ((nt.reset_state[0] < NT_RESET_STATE_INIT) ||
+	    (nt.reset_state[0] > NT_RESET_STATE_MAX)) {
 		return -1;
 	}
 	/* Baseline calibration is not fatal; give it time if it reports. */
@@ -1046,13 +1068,18 @@ gta4l_novatek_probe_line(char *out, unsigned int size)
 	out[used++] = (char)('0' + (frame & 1u));
 	memcpy(out + used, " rs=", 4);
 	used += 4u;
-	used = nt_line_hex(out, used, nt.reset_state, 2u);
+	for (i = 0u; i < 5u; i++) {
+		used = nt_line_hex(out, used, nt.reset_state[i], 2u);
+	}
 	memcpy(out + used, " ms=", 4);
 	used += 4u;
 	used = nt_line_dec(out, used, nt.wait_ms);
 	memcpy(out + used, " crc=", 5);
 	used += 5u;
 	used = nt_line_hex(out, used, nt.crc_flag, 2u);
+	memcpy(out + used, " fi=", 4);
+	used += 4u;
+	out[used++] = nt.fw_ok ? '1' : '0';
 	memcpy(out + used, " ilm=", 5);
 	used += 5u;
 	used = nt_line_hex(out, used, nt.bin[0].crc, 8u);
@@ -1063,9 +1090,20 @@ gta4l_novatek_probe_line(char *out, unsigned int size)
 	used = nt_line_hex(out, used, nt.bin[1].crc, 8u);
 	out[used++] = '/';
 	used = nt_line_hex(out, used, nt.dlm_actual, 8u);
-	memcpy(out + used, " wr=", 4);
+	memcpy(out + used, " wb=", 4);
 	used += 4u;
-	out[used++] = nt.write_ok ? '1' : '0';
+	used = nt_line_hex(out, used, nt.wb_ilm_expected, 2u);
+	out[used++] = '/';
+	used = nt_line_hex(out, used, nt.wb_ilm_actual, 2u);
+	out[used++] = ' ';
+	used = nt_line_hex(out, used, nt.wb_dlm_expected, 2u);
+	out[used++] = '/';
+	used = nt_line_hex(out, used, nt.wb_dlm_actual, 2u);
+	memcpy(out + used, " tx=", 4);
+	used += 4u;
+	used = nt_line_hex(out, used, nt.tx_dma, 2u);
+	out[used++] = '/';
+	used = nt_line_hex(out, used, nt.tx_copy, 2u);
 	{
 		uint64_t first_lba = 0u;
 		uint64_t blocks = 0u;
