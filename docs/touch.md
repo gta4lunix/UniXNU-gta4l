@@ -81,7 +81,10 @@ gta4l t1: st=<stage>/<error> id=<4 bytes> r=<reset path>/<panel default>
 Samsung fitted the SM-T500 family with 15 display panels, from three touch
 controllers. The bootloader names the fitted panel as
 `qcom,mdss_dsi_<panel>_video`; the driver matches that name against the
-vendor list and loads the matching firmware.
+vendor list and loads the matching firmware. On the audited SM-T500 the live
+command line names `nt36523_hlt_auo` and selects DTBO entry 9, so the
+`hlt_auo` firmware and the `gta4l-touch-nt-panel=hlt_auo` token are the right
+pair for that unit.
 
 | Bootloader panel | Controller | Firmware |
 | --- | --- | --- |

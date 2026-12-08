@@ -63,6 +63,20 @@ The `up=214` SM-T500 deadline-panic screen photo establishes that all core SoC, 
 - The SM-T500 report observed Clang `23.1.5` inflating the Mu-Silicium inner FV (`10,711,040` B vs `8,335,360` B under `22.1.8`) and hitting a DXE allocation failure at `ShmBridgeDxeLA` (`Mu-Silicium/Platforms/Samsung/gta4lPkg/Library/MemoryMapLib/MemoryMapLib.c:14` reserves `40 MiB` for `DXE Heap`; `Include/DXE.inc:93` loads `ShmBridgeDxeLA` last).
 - This is a host toolchain regression rather than an SM-T500 hardware difference: commit `b3abae9` (`docs/firmware-build-recipe.md`) already pins the known-good Mu-Silicium build to Clang `22.1.8`.
 
+
+### 3.5 Live bootloader command line (`/proc/cmdline` in TWRP) `[H]`
+
+The audited 32 GB SM-T500 reports these bootloader values (device-unique
+serial, unique-number and DID fields removed):
+
+| Field | Value | Consequence |
+| --- | --- | --- |
+| `androidboot.em.model` | `SM-T500` | The model exists at the bootloader level; it does not reach XNU because UniXNU bakes its own command line |
+| `msm_drm.dsi_display0` | `qcom,mdss_dsi_nt36523_hlt_auo_video` | The panel is `nt36523_hlt_auo`; the `hlt_auo` firmware and `gta4l-touch-nt-panel=hlt_auo` are the matching pair |
+| `androidboot.dtbo_idx` | `9` | The T500 selects DTBO entry 9, not the T505N `djn_jdi` entry 13 |
+| `androidboot.dram_info` | `…,3G` | This unit is the 3 GB SKU; the 4 GB question stays open |
+| `androidboot.baseband` | `msm` | Present on the Wi-Fi model, so it is not a cellular discriminator |
+
 ---
 
 ## 4. False Positives and Red Herrings Ruled Out
@@ -108,7 +122,7 @@ Three independent faults present on the audited run explain why `f0` (zero frame
 | First frame on current `main` (`6e23724`) | Tester ran stale `c7488f9` with 210 s deadline | Re-test `main` with `gta4l-touch=0 gta4l-touch-hid=0`, T500 `userdata` LBAs, and no 210 s deadline (or `>=480 s`) `[U]` |
 | Linux `go-apfs-v2` 2 GiB Data seed | `docs/building.md:32` flags `go-apfs-v2` as untested through first frame | If a `main` boot stalls past `aks=3/0`, A/B test against a known-good seed `[U]` |
 | DDR52 + ADMA2 on SM-T500 eMMC | Audited photo ran `bw=8/8/0/1/0/20` (pre-DDR52 SDR) | Boot `main` (`gta4l-emmc-ddr52=2`) and verify eMMC vendor compatibility + readback `[U]` |
-| 64 GB eMMC & 4 GB RAM SKUs | Only 32 GB / 3 GiB SM-T500 tested | Read GPT `last_lba` and EFI memory map / `BIG RUN` on 64 GB / 4 GB units (`board.toml` assumes 3 GiB banks + `owned_memory_size = 0x7c000000`) `[U]` |
+| 64 GB eMMC & 4 GB RAM SKUs | Only 32 GB / 3 GiB SM-T500 tested; the live command line confirms this unit is 3 GB (`dram_info=…,3G`) | Read GPT `last_lba` and EFI memory map / `BIG RUN` on 64 GB / 4 GB units (`board.toml` assumes 3 GiB banks + `owned_memory_size = 0x7c000000`) `[U]` |
 | SM-T500 `BOOT` partition size | `board.toml:294` assumes `100,663,296` B (`96 MiB`) | Verify raw GPT `boot` entry size from SM-T500 `[U]` |
 | SM-T500 buttons & NT36523 backlight | Never exercised past first frame | Test `gta4l-buttons-hid=1`, `gta4l-backlight=1`, `gta4l-panel-power=1` on `main` `[U]` |
 | Novatek NT36523 & FocalTech touch | Only Himax `djn_jdi` has an HID touch driver | Run `gta4l-touch-nt=1` probe, then implement full NT36523 / FT8201AB touch driver `[U]` |
