@@ -1185,7 +1185,7 @@ gta4l_himax_run(void)
 	int result;
 
 	{
-		char nt_line[160];
+		char nt_line[256];
 		uint32_t nt_enabled = 0u;
 		uint32_t nt_hid = 0u;
 

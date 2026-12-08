@@ -136,6 +136,12 @@ struct nt_state {
 	uint32_t contacts;
 	uint32_t max_x;
 	uint32_t max_y;
+	uint32_t reset_state;
+	uint32_t wait_ms;
+	uint32_t crc_flag;
+	uint32_t ilm_actual;
+	uint32_t dlm_actual;
+	uint32_t write_ok;
 	struct nt_bin bin[NT_FW_MAX_PARTITIONS];
 	uint32_t cascade;
 };
@@ -688,7 +694,67 @@ nt_boot(const uint8_t *data)
 	}
 	IOSleep(6u);
 	nt.error = -34;
-	if (nt_wait_state(NT_RESET_STATE_INIT, 10u) != 0) {
+	{
+		uint8_t state[5];
+		uint32_t tries;
+
+		nt.reset_state = 0u;
+		nt.wait_ms = 0u;
+		for (tries = 0u; tries < 50u; tries++) {
+			if (nt_read_addr(NT_EVENT_BUF_ADDR |
+			    NT_EVENT_RESET_COMPLETE, state,
+			    sizeof(state)) == 0) {
+				nt.reset_state = state[0];
+				if ((state[0] >= NT_RESET_STATE_INIT) &&
+				    (state[0] <= NT_RESET_STATE_MAX)) {
+					break;
+				}
+			}
+			IOSleep(10u);
+			nt.wait_ms += 10u;
+		}
+	}
+	{
+		uint8_t value;
+		uint8_t crc[4];
+
+		if (nt_read_addr_u8(NT_BLD_CRC_FLAG_ADDR, &value) == 0) {
+			nt.crc_flag = value;
+		}
+		if (nt_read_addr(NT_ILM_CRC_ADDR, crc, sizeof(crc)) == 0) {
+			nt.ilm_actual = nt_le32(crc);
+		}
+		if (nt_read_addr(NT_DLM_CRC_ADDR, crc, sizeof(crc)) == 0) {
+			nt.dlm_actual = nt_le32(crc);
+		}
+	}
+	{
+		uint8_t back[16];
+		uint32_t ok = 1u;
+
+		if ((nt.bin[0].size >= sizeof(back)) &&
+		    (nt_read_addr(nt.bin[0].sram, back, sizeof(back)) == 0) &&
+		    (memcmp(back, data + nt.bin[0].bin,
+		    sizeof(back)) != 0)) {
+			ok = 0u;
+		}
+		if ((nt.bin[0].size >= sizeof(back)) &&
+		    (nt_read_addr(nt.bin[0].sram + nt.bin[0].size / 2u,
+		    back, sizeof(back)) == 0) &&
+		    (memcmp(back, data + nt.bin[0].bin +
+		    nt.bin[0].size / 2u, sizeof(back)) != 0)) {
+			ok = 0u;
+		}
+		if ((nt.bin[1].size >= sizeof(back)) &&
+		    (nt_read_addr(nt.bin[1].sram, back, sizeof(back)) == 0) &&
+		    (memcmp(back, data + nt.bin[1].bin,
+		    sizeof(back)) != 0)) {
+			ok = 0u;
+		}
+		nt.write_ok = ok;
+	}
+	if ((nt.reset_state < NT_RESET_STATE_INIT) ||
+	    (nt.reset_state > NT_RESET_STATE_MAX)) {
 		return -1;
 	}
 	/* Baseline calibration is not fatal; give it time if it reports. */
@@ -884,6 +950,34 @@ gta4l_novatek_run(void)
 	return 0;
 }
 
+static unsigned int
+nt_line_hex(char *out, unsigned int used, uint32_t value, uint32_t digits)
+{
+	static const char hex[] = "0123456789abcdef";
+	uint32_t at;
+
+	for (at = 0u; at < digits; at++) {
+		out[used++] = hex[(value >> ((digits - 1u - at) * 4u)) & 0xfu];
+	}
+	return used;
+}
+
+static unsigned int
+nt_line_dec(char *out, unsigned int used, uint64_t value)
+{
+	char digits[21];
+	uint32_t at = 0u;
+
+	do {
+		digits[at++] = (char)('0' + (value % 10u));
+		value /= 10u;
+	} while ((value != 0u) && (at < sizeof(digits)));
+	while (at > 0u) {
+		out[used++] = digits[--at];
+	}
+	return used;
+}
+
 int
 gta4l_novatek_probe_line(char *out, unsigned int size)
 {
@@ -928,19 +1022,8 @@ gta4l_novatek_probe_line(char *out, unsigned int size)
 	out[used++] = (char)('0' + (nt.stage % 10u));
 	out[used++] = '/';
 	out[used++] = (nt.error < 0) ? '-' : '+';
-	{
-		unsigned int magnitude = (nt.error < 0) ?
-		    (unsigned int)(-nt.error) : (unsigned int)nt.error;
-		if (magnitude >= 100u) {
-			out[used++] = (char)('0' + (magnitude / 100u));
-			magnitude %= 100u;
-		}
-		if (magnitude >= 10u) {
-			out[used++] = (char)('0' + (magnitude / 10u));
-			magnitude %= 10u;
-		}
-		out[used++] = (char)('0' + magnitude);
-	}
+	used = nt_line_dec(out, used, (nt.error < 0) ?
+	    (uint64_t)(-nt.error) : (uint64_t)nt.error);
 	memcpy(out + used, " id=", 4);
 	used += 4u;
 	for (i = 0u; i < NT_CHIP_ID_LEN; i++) {
@@ -961,40 +1044,39 @@ gta4l_novatek_probe_line(char *out, unsigned int size)
 	memcpy(out + used, " frame=", 7);
 	used += 7u;
 	out[used++] = (char)('0' + (frame & 1u));
+	memcpy(out + used, " rs=", 4);
+	used += 4u;
+	used = nt_line_hex(out, used, nt.reset_state, 2u);
+	memcpy(out + used, " ms=", 4);
+	used += 4u;
+	used = nt_line_dec(out, used, nt.wait_ms);
+	memcpy(out + used, " crc=", 5);
+	used += 5u;
+	used = nt_line_hex(out, used, nt.crc_flag, 2u);
+	memcpy(out + used, " ilm=", 5);
+	used += 5u;
+	used = nt_line_hex(out, used, nt.bin[0].crc, 8u);
+	out[used++] = '/';
+	used = nt_line_hex(out, used, nt.ilm_actual, 8u);
+	memcpy(out + used, " dlm=", 5);
+	used += 5u;
+	used = nt_line_hex(out, used, nt.bin[1].crc, 8u);
+	out[used++] = '/';
+	used = nt_line_hex(out, used, nt.dlm_actual, 8u);
+	memcpy(out + used, " wr=", 4);
+	used += 4u;
+	out[used++] = nt.write_ok ? '1' : '0';
 	{
 		uint64_t first_lba = 0u;
 		uint64_t blocks = 0u;
 		uint32_t valid = 0u;
-		char digits[21];
-		uint32_t at = 0u;
 
 		gta4l_emmc_userdata_bounds(&first_lba, &blocks, &valid);
 		memcpy(out + used, " gpt=", 5);
 		used += 5u;
-		if (first_lba == 0u) {
-			out[used++] = '0';
-		} else {
-			while ((first_lba != 0u) && (at < sizeof(digits))) {
-				digits[at++] = (char)('0' + (first_lba % 10u));
-				first_lba /= 10u;
-			}
-			while (at > 0u) {
-				out[used++] = digits[--at];
-			}
-		}
+		used = nt_line_dec(out, used, first_lba);
 		out[used++] = '+';
-		at = 0u;
-		if (blocks == 0u) {
-			out[used++] = '0';
-		} else {
-			while ((blocks != 0u) && (at < sizeof(digits))) {
-				digits[at++] = (char)('0' + (blocks % 10u));
-				blocks /= 10u;
-			}
-			while (at > 0u) {
-				out[used++] = digits[--at];
-			}
-		}
+		used = nt_line_dec(out, used, blocks);
 		memcpy(out + used, " v=", 3);
 		used += 3u;
 		out[used++] = (char)('0' + (valid & 1u));
