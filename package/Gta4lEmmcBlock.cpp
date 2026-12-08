@@ -12160,6 +12160,9 @@ static volatile uint64_t g_userdata_first_lba;
 static volatile uint64_t g_userdata_blocks;
 static volatile uint32_t g_userdata_valid;
 
+extern "C" int gta4l_novatek_probe_line(char *out,
+    unsigned int size);
+
 extern "C" void
 gta4l_emmc_userdata_bounds(uint64_t *first_lba, uint64_t *blocks,
     uint32_t *valid)
@@ -12605,10 +12608,19 @@ Gta4lEmmcBlock::runWindows()
 			 * published yet cannot stall this path. */
 			bool found;
 
+			char nt_line[160];
+
 			IOLockLock(gate);
 			found = discoverUserdata();
 			IOLockUnlock(gate);
 			(void)found;
+			/* The Novatek probe runs here, before root mount: a boot
+			 * with no published root would panic at IOKitBSDInit
+			 * before the 60 s touch thread. */
+			if (gta4l_novatek_probe_line(nt_line,
+			    sizeof(nt_line)) != 0) {
+				panic("%s", nt_line);
+			}
 			gptLineExit = true;
 			partWaited = 0u;
 			goto done;
