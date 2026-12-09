@@ -164,6 +164,8 @@ struct nt_state {
 	uint32_t count0;
 	uint32_t count1;
 	uint32_t irq_edges;
+	uint32_t rs_end;
+	uint32_t fi_end;
 	uint32_t wb_ilm_expected;
 	uint32_t wb_ilm_actual;
 	uint32_t wb_dlm_expected;
@@ -1138,6 +1140,22 @@ gta4l_novatek_probe_line(char *out, unsigned int size)
 					IOSleep(100u);
 				}
 				nt.frame_ok = frame;
+				{
+					uint8_t state[5];
+					uint8_t fw[2];
+
+					if (nt_read_addr(NT_EVENT_BUF_ADDR |
+					    NT_EVENT_RESET_COMPLETE, state,
+					    sizeof(state)) == 0) {
+						nt.rs_end = state[0];
+					}
+					if ((nt_read_addr(NT_EVENT_BUF_ADDR |
+					    NT_EVENT_FWINFO, fw,
+					    sizeof(fw)) == 0) &&
+					    ((uint8_t)(fw[0] + fw[1]) == 0xffu)) {
+						nt.fi_end = 1u;
+					}
+				}
 			}
 		} else {
 			nt.error = -41;
@@ -1185,6 +1203,12 @@ gta4l_novatek_probe_line(char *out, unsigned int size)
 	memcpy(out + used, " irq=", 5);
 	used += 5u;
 	used = nt_line_dec(out, used, nt.irq_edges);
+	memcpy(out + used, " rs2=", 5);
+	used += 5u;
+	used = nt_line_hex(out, used, nt.rs_end, 2u);
+	memcpy(out + used, " fi2=", 5);
+	used += 5u;
+	out[used++] = nt.fi_end ? '1' : '0';
 	memcpy(out + used, " rs=", 4);
 	used += 4u;
 	for (i = 0u; i < 5u; i++) {
