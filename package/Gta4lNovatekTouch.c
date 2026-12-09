@@ -75,7 +75,7 @@ extern void IOLog(const char *format, ...);
 #define NT_SPI_READ_MASK 0x7fu
 #define NT_SPI_DUMMY_BYTES 1u
 #define NT_XFER_MAX 4096u
-#define NT_PAGE_CHUNK 128u
+#define NT_PAGE_CHUNK 4096u
 
 /* NT36523 register facts (vendor and tested Linux driver). */
 #define NT_ENG_RST_ADDR 0x7fff80u
@@ -322,10 +322,12 @@ nt_spi_init(void)
 	return geni_spi_set_clock(&nt_spi, NT_SPI_HZ, NT_SCLK_HZ, 0);
 }
 
+static uint8_t nt_tx_frame[1u + NT_PAGE_CHUNK];
+
 static int
 nt_spi_write(uint8_t command, const uint8_t *data, uint32_t len)
 {
-	uint8_t frame[1u + NT_PAGE_CHUNK];
+	uint8_t *frame = nt_tx_frame;
 
 	if (len > NT_PAGE_CHUNK) {
 		return -1;
@@ -565,21 +567,19 @@ nt_write_sram(const struct nt_bin *part, const uint8_t *data)
 {
 	uint32_t offset = 0u;
 
-	/* The vendor writes one byte past each partition; the write pads it. */
+	/* The vendor writes one byte past each partition and that byte comes
+	 * from the image, so the bootloader CRC over size+1 matches. */
 	while (offset <= part->size) {
-		uint8_t chunk[NT_PAGE_CHUNK + 1u];
+		static uint8_t chunk[NT_PAGE_CHUNK + 1u];
 		uint32_t left = part->size + 1u - offset;
 		uint32_t take = (left > NT_PAGE_CHUNK) ? NT_PAGE_CHUNK : left;
+		uint32_t copy = left;
 
-		memset(chunk, 0, sizeof(chunk));
-		if (offset < part->size) {
-			uint32_t copy = part->size - offset;
-
-			if (copy > take) {
-				copy = take;
-			}
-			memcpy(chunk, data + part->bin + offset, copy);
+		if (copy > take) {
+			copy = take;
 		}
+		memset(chunk, 0, sizeof(chunk));
+		memcpy(chunk, data + part->bin + offset, copy);
 		if (nt_write_addr(part->sram + offset, chunk, take) != 0) {
 			return -1;
 		}
