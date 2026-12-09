@@ -1035,14 +1035,16 @@ gta4l_novatek_run(void)
 	}
 	for (;;) {
 		if (nt_read_frame(frame) == 0) {
-			if (gta4l_novatek_frame_checksum(frame) != 0) {
-				count = gta4l_novatek_frame_decode(frame,
-				    contacts, GTA4L_NOVATEK_MAX_FINGERS,
-				    (uint16_t)nt.max_x, (uint16_t)nt.max_y);
-				nt.frame_ok++;
-				nt.contacts += count;
-				nt_publish(contacts, count);
-			}
+			/* The trailing byte is not a reliable checksum on this
+			 * firmware (a hardware frame with a valid contact does
+			 * not match the two's complement rule). The id, status
+			 * and coordinate checks reject garbage instead. */
+			count = gta4l_novatek_frame_decode(frame,
+			    contacts, GTA4L_NOVATEK_MAX_FINGERS,
+			    (uint16_t)nt.max_x, (uint16_t)nt.max_y);
+			nt.frame_ok++;
+			nt.contacts += count;
+			nt_publish(contacts, count);
 		}
 		IOSleep(NT_POLL_MS);
 	}
