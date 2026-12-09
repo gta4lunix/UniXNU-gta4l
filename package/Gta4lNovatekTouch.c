@@ -145,6 +145,7 @@ struct nt_state {
 	uint32_t ilm_actual;
 	uint32_t dlm_actual;
 	uint32_t fw_ok;
+	uint32_t frame_tries;
 	uint32_t wb_ilm_expected;
 	uint32_t wb_ilm_actual;
 	uint32_t wb_dlm_expected;
@@ -1023,14 +1024,24 @@ gta4l_novatek_probe_line(char *out, unsigned int size)
 			nt.stage = 7u;
 			if (nt_boot(panel->blob) == 0) {
 				uint8_t data[GTA4L_NOVATEK_FRAME_BYTES];
+				uint32_t tries;
 
 				nt.stage = 8u;
 				nt.downloaded = 1u;
-				if (nt_read_frame(data) == 0) {
-					frame =
-					    gta4l_novatek_frame_checksum(data);
-					nt.frame_ok = frame;
+				/* A report exists only while a finger is down;
+				 * wait up to 10 s so the owner can hold one. */
+				for (tries = 0u; tries < 100u; tries++) {
+					if (nt_read_frame(data) == 0) {
+						nt.frame_tries++;
+						frame = gta4l_novatek_frame_checksum(
+						    data);
+						if (frame != 0u) {
+							break;
+						}
+					}
+					IOSleep(100u);
 				}
+				nt.frame_ok = frame;
 			}
 		} else {
 			nt.error = -41;
@@ -1066,6 +1077,9 @@ gta4l_novatek_probe_line(char *out, unsigned int size)
 	memcpy(out + used, " frame=", 7);
 	used += 7u;
 	out[used++] = (char)('0' + (frame & 1u));
+	memcpy(out + used, " ft=", 4);
+	used += 4u;
+	used = nt_line_dec(out, used, nt.frame_tries);
 	memcpy(out + used, " rs=", 4);
 	used += 4u;
 	for (i = 0u; i < 5u; i++) {
