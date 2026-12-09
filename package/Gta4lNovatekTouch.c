@@ -62,7 +62,18 @@ extern void IOLog(const char *format, ...);
 
 #define NT_TLMM_CTL(pin) (0x1000u * (pin))
 #define NT_TLMM_CTL_MUX_QUP0 0x004u
+#define NT_TLMM_CTL_MUX_GPIO 0x000u
 #define NT_TLMM_CTL_PULL_UP 0x003u
+#define NT_TLMM_IO(pin) ((0x1000u * (pin)) + 0x4u)
+#define NT_TLMM_INTR_CFG(pin) ((0x1000u * (pin)) + 0x8u)
+#define NT_TLMM_INTR_STATUS(pin) ((0x1000u * (pin)) + 0xCu)
+#define NT_TLMM_INTR_RAW_STATUS (1u << 4)
+#define NT_TLMM_INTR_POLARITY_HIGH (1u << 1)
+#define NT_TLMM_INTR_DETECT_FALLING (2u << 2)
+#define NT_TLMM_INTR_TARGET_KPSS (3u << 5)
+#define NT_TLMM_INTR_EDGE_FALLING \
+	(NT_TLMM_INTR_RAW_STATUS | NT_TLMM_INTR_DETECT_FALLING | \
+	NT_TLMM_INTR_POLARITY_HIGH | NT_TLMM_INTR_TARGET_KPSS)
 
 #define NT_SPI_HZ 10000000u
 #define NT_SCLK_HZ 19200000u
@@ -152,6 +163,7 @@ struct nt_state {
 	uint32_t frame[NT_FRAME_READ];
 	uint32_t count0;
 	uint32_t count1;
+	uint32_t irq_edges;
 	uint32_t wb_ilm_expected;
 	uint32_t wb_ilm_actual;
 	uint32_t wb_dlm_expected;
@@ -292,7 +304,27 @@ nt_pins_init(void)
 		nt_write32(nt_tlmm, NT_TLMM_CTL(pin),
 		    NT_TLMM_CTL_MUX_QUP0 | NT_TLMM_CTL_PULL_UP);
 	}
-	/* Leave GPIO 31 (panel reset) and GPIO 80 (IRQ) untouched. */
+	/* GPIO 80 is the controller's IRQ line: input, pull-up, and latch
+	 * falling edges without forwarding them to the GIC. */
+	nt_write32(nt_tlmm, NT_TLMM_CTL(NT_IRQ_GPIO),
+	    NT_TLMM_CTL_MUX_GPIO | NT_TLMM_CTL_PULL_UP);
+	nt_write32(nt_tlmm, NT_TLMM_INTR_CFG(NT_IRQ_GPIO),
+	    NT_TLMM_INTR_EDGE_FALLING);
+	nt_write32(nt_tlmm, NT_TLMM_INTR_STATUS(NT_IRQ_GPIO), 0u);
+	/* Leave GPIO 31 (panel reset) untouched. */
+}
+
+static int
+nt_irq_take(void)
+{
+	uint32_t status = nt_read32(nt_tlmm,
+	    NT_TLMM_INTR_STATUS(NT_IRQ_GPIO));
+
+	if ((status & 1u) == 0u) {
+		return 0;
+	}
+	nt_write32(nt_tlmm, NT_TLMM_INTR_STATUS(NT_IRQ_GPIO), 0u);
+	return 1;
 }
 
 static int
@@ -1079,6 +1111,10 @@ gta4l_novatek_probe_line(char *out, unsigned int size)
 						uint32_t fx = 0u;
 						uint32_t fy = 0u;
 
+						if (nt_irq_take() != 0) {
+							nt.irq_edges++;
+						}
+
 						nt.frame_tries++;
 						for (at = 0u;
 						    at < NT_FRAME_READ; at++) {
@@ -1146,6 +1182,9 @@ gta4l_novatek_probe_line(char *out, unsigned int size)
 	memcpy(out + used, " c1=", 4);
 	used += 4u;
 	used = nt_line_dec(out, used, nt.count1);
+	memcpy(out + used, " irq=", 5);
+	used += 5u;
+	used = nt_line_dec(out, used, nt.irq_edges);
 	memcpy(out + used, " rs=", 4);
 	used += 4u;
 	for (i = 0u; i < 5u; i++) {
