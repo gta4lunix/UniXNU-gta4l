@@ -148,6 +148,7 @@ struct nt_state {
 	uint32_t frame_tries;
 	uint32_t frame_first[8];
 	uint32_t frame_ck;
+	uint32_t frame[GTA4L_NOVATEK_FRAME_BYTES];
 	uint32_t wb_ilm_expected;
 	uint32_t wb_ilm_actual;
 	uint32_t wb_dlm_expected;
@@ -1037,9 +1038,14 @@ gta4l_novatek_probe_line(char *out, unsigned int size)
 						uint32_t at;
 
 						nt.frame_tries++;
-						for (at = 0u; at < 8u; at++) {
-							nt.frame_first[at] =
-							    data[at];
+						for (at = 0u;
+						    at < GTA4L_NOVATEK_FRAME_BYTES;
+						    at++) {
+							nt.frame[at] = data[at];
+							if (at < 8u) {
+								nt.frame_first[at] =
+								    data[at];
+							}
 						}
 						nt.frame_ck = data[
 						    GTA4L_NOVATEK_FRAME_BYTES - 1u];
@@ -1149,6 +1155,13 @@ gta4l_novatek_probe_line(char *out, unsigned int size)
 		memcpy(out + used, " v=", 3);
 		used += 3u;
 		out[used++] = (char)('0' + (valid & 1u));
+	}
+	out[used] = '\n';
+	used++;
+	memcpy(out + used, "frame=", 6);
+	used += 6u;
+	for (i = 0u; i < GTA4L_NOVATEK_FRAME_BYTES; i++) {
+		used = nt_line_hex(out, used, nt.frame[i], 2u);
 	}
 	out[used] = 0;
 	return 1;

@@ -12608,7 +12608,7 @@ Gta4lEmmcBlock::runWindows()
 			 * published yet cannot stall this path. */
 			bool found;
 
-			char nt_line[256];
+			char nt_line[512];
 
 			IOLockLock(gate);
 			found = discoverUserdata();
