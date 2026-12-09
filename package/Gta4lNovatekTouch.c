@@ -112,6 +112,7 @@ extern void IOLog(const char *format, ...);
 #define NT_FW_HEADER_MIN 0x30u
 #define NT_FW_MAX_PARTITIONS 64u
 #define NT_POLL_MS 16u
+#define NT_FRAME_READ (GTA4L_NOVATEK_FRAME_BYTES + 1u)
 
 static const uint8_t kChipId[NT_CHIP_ID_LEN] =
     { 0xff, 0xff, 0xff, 0x23, 0x65, 0x03 };
@@ -148,7 +149,9 @@ struct nt_state {
 	uint32_t frame_tries;
 	uint32_t frame_first[8];
 	uint32_t frame_ck;
-	uint32_t frame[GTA4L_NOVATEK_FRAME_BYTES];
+	uint32_t frame[NT_FRAME_READ];
+	uint32_t count0;
+	uint32_t count1;
 	uint32_t wb_ilm_expected;
 	uint32_t wb_ilm_actual;
 	uint32_t wb_dlm_expected;
@@ -819,7 +822,43 @@ nt_boot(const uint8_t *data)
 static int
 nt_read_frame(uint8_t *data)
 {
-	return nt_spi_read(0x00u, data, GTA4L_NOVATEK_FRAME_BYTES);
+	return nt_spi_read(0x00u, data, NT_FRAME_READ);
+}
+
+/* Count plausible contacts; no checksum filter. */
+static uint32_t
+nt_count_contacts(const uint8_t *data, uint32_t offset, uint32_t *first_x,
+    uint32_t *first_y)
+{
+	uint32_t count = 0u;
+	uint32_t at;
+
+	for (at = 0u; at < GTA4L_NOVATEK_MAX_FINGERS; at++) {
+		const uint8_t *p = data + offset +
+		    at * GTA4L_NOVATEK_FINGER_BYTES;
+		uint32_t id = p[0] >> 3;
+		uint32_t status = p[0] & 0x07u;
+		uint32_t x;
+		uint32_t y;
+
+		if ((id == 0u) || (id > GTA4L_NOVATEK_MAX_FINGERS)) {
+			continue;
+		}
+		if ((status != 0x01u) && (status != 0x02u)) {
+			continue;
+		}
+		x = ((uint32_t)p[1] << 4) | (p[3] >> 4);
+		y = ((uint32_t)p[2] << 4) | (p[3] & 0x0fu);
+		if ((x >= 1200u) || (y >= 2000u)) {
+			continue;
+		}
+		if (count == 0u) {
+			*first_x = x;
+			*first_y = y;
+		}
+		count++;
+	}
+	return count;
 }
 
 static void
@@ -1026,7 +1065,7 @@ gta4l_novatek_probe_line(char *out, unsigned int size)
 			 * one frame; there is no separate download token. */
 			nt.stage = 7u;
 			if (nt_boot(panel->blob) == 0) {
-				uint8_t data[GTA4L_NOVATEK_FRAME_BYTES];
+				uint8_t data[NT_FRAME_READ];
 				uint32_t tries;
 
 				nt.stage = 8u;
@@ -1037,20 +1076,25 @@ gta4l_novatek_probe_line(char *out, unsigned int size)
 					if (nt_read_frame(data) == 0) {
 						uint32_t at;
 
+						uint32_t fx = 0u;
+						uint32_t fy = 0u;
+
 						nt.frame_tries++;
 						for (at = 0u;
-						    at < GTA4L_NOVATEK_FRAME_BYTES;
-						    at++) {
+						    at < NT_FRAME_READ; at++) {
 							nt.frame[at] = data[at];
 							if (at < 8u) {
 								nt.frame_first[at] =
 								    data[at];
 							}
 						}
-						nt.frame_ck = data[
-						    GTA4L_NOVATEK_FRAME_BYTES - 1u];
-						frame = gta4l_novatek_frame_checksum(
-						    data);
+						nt.frame_ck = 0u;
+						nt.count0 = nt_count_contacts(
+						    data, 0u, &fx, &fy);
+						nt.count1 = nt_count_contacts(
+						    data, 1u, &fx, &fy);
+						frame = (nt.count0 != 0u) ||
+						    (nt.count1 != 0u) ? 1u : 0u;
 						if (frame != 0u) {
 							break;
 						}
@@ -1096,13 +1140,12 @@ gta4l_novatek_probe_line(char *out, unsigned int size)
 	memcpy(out + used, " ft=", 4);
 	used += 4u;
 	used = nt_line_dec(out, used, nt.frame_tries);
-	memcpy(out + used, " fp=", 4);
+	memcpy(out + used, " c0=", 4);
 	used += 4u;
-	for (i = 0u; i < 8u; i++) {
-		used = nt_line_hex(out, used, nt.frame_first[i], 2u);
-	}
-	out[used++] = '/';
-	used = nt_line_hex(out, used, nt.frame_ck, 2u);
+	used = nt_line_dec(out, used, nt.count0);
+	memcpy(out + used, " c1=", 4);
+	used += 4u;
+	used = nt_line_dec(out, used, nt.count1);
 	memcpy(out + used, " rs=", 4);
 	used += 4u;
 	for (i = 0u; i < 5u; i++) {
@@ -1160,7 +1203,7 @@ gta4l_novatek_probe_line(char *out, unsigned int size)
 	used++;
 	memcpy(out + used, "frame=", 6);
 	used += 6u;
-	for (i = 0u; i < GTA4L_NOVATEK_FRAME_BYTES; i++) {
+	for (i = 0u; i < NT_FRAME_READ; i++) {
 		used = nt_line_hex(out, used, nt.frame[i], 2u);
 	}
 	out[used] = 0;
