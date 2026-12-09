@@ -350,11 +350,11 @@ nt_spi_write(uint8_t command, const uint8_t *data, uint32_t len)
 static int
 nt_spi_read(uint8_t command, uint8_t *data, uint32_t len)
 {
-	uint8_t frame[1u + NT_SPI_DUMMY_BYTES + GTA4L_NOVATEK_FRAME_BYTES];
-	uint8_t reply[1u + NT_SPI_DUMMY_BYTES + GTA4L_NOVATEK_FRAME_BYTES];
+	uint8_t frame[1u + NT_SPI_DUMMY_BYTES + NT_FRAME_READ];
+	uint8_t reply[1u + NT_SPI_DUMMY_BYTES + NT_FRAME_READ];
 	uint32_t at;
 
-	if (len > GTA4L_NOVATEK_FRAME_BYTES) {
+	if (len > NT_FRAME_READ) {
 		return -1;
 	}
 	memset(frame, 0, sizeof(frame));
