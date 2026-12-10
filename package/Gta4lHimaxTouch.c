@@ -20,6 +20,7 @@
 #include "Gta4lHimaxPanels.h"
 
 int gta4l_novatek_probe_line(char *out, unsigned int size);
+int gta4l_novatek_run(void);
 
 struct gta4l_himax_state gta4l_himax;
 
@@ -128,6 +129,7 @@ static struct geni_spi gta4l_spi;
 static struct himax_bus gta4l_bus;
 static struct himax_upload_result gta4l_upload;
 static const struct gta4l_panel *gta4l_panel;
+static struct gta4l_panel gta4l_panel_active;
 static uint8_t gta4l_cfg[HIMAX_CFG_MAX];
 /* One chip-select window for every write: function, register, optional AHB
  * address and payload. Only the probe/upload thread writes, so one frame is
@@ -194,8 +196,21 @@ gta4l_himax_notify(void)
 	}
 }
 
+/* The Novatek path publishes through the same weak ring; it only needs the
+ * out-of-lock notification. */
+void
+gta4l_touch_notify(void)
+{
+	gta4l_touch_pending = 1u;
+	gta4l_himax_notify();
+}
+
 /* Board HID probe state (Gta4lHidProbe.cpp). */
 extern void gta4l_hid_start(void);
+/* Board copy of the touch-firmware container (Gta4lEmmcBlock.cpp). */
+extern int gta4l_emmc_touch_firmware(const char *name,
+    const uint8_t **blob, uint32_t *bytes);
+extern int gta4l_emmc_touch_firmware_panel(char *out, size_t size);
 extern volatile int gta4l_hid_state[8];
 extern volatile uint32_t gta4l_hid_driver;
 extern volatile uint32_t native_hid_input_events[8];
@@ -1144,7 +1159,14 @@ gta4l_himax_start(void)
 	kern_return_t started;
 
 	if (gta4l_touch_enabled == 0u) {
-		return;
+		uint32_t nt = 0u;
+
+		if (!((PE_parse_boot_argn("gta4l-touch-nt", &nt,
+		    sizeof(nt)) != 0) && (nt != 0u)) &&
+		    !((PE_parse_boot_argn("gta4l-touch-nt-hid", &nt,
+		    sizeof(nt)) != 0) && (nt != 0u))) {
+			return;
+		}
 	}
 	started = kernel_thread_start(gta4l_himax_thread, NULL, &thread);
 	if (started != KERN_SUCCESS) {
@@ -1168,11 +1190,49 @@ gta4l_himax_run(void)
 	int result;
 
 	{
-		char nt_line[160];
+		char nt_line[512];
 		uint32_t nt_enabled = 0u;
+		uint32_t nt_hid = 0u;
 
-		/* Diagnostic-only Novatek first stage; it reports and panics
-		 * before the Himax path so one payload can probe either. */
+		/* The Novatek driver owns SE0 and never returns from its poll
+		 * loop, so it runs before the Himax path. The diagnostic token
+		 * keeps the one-line panic report. */
+		/* The installer's container names the fitted panel with its
+		 * controller prefix, so one BOOT image covers both chips. An
+		 * explicit argument still wins, and the diagnostic token above
+		 * keeps its one-line report. */
+		if ((PE_parse_boot_argn("gta4l-touch-nt-hid", &nt_hid,
+		    sizeof(nt_hid)) != 0) && (nt_hid != 0u)) {
+			(void)gta4l_novatek_run();
+			return;
+		}
+		if ((PE_parse_boot_argn("gta4l-touch-nt", &nt_enabled,
+		    sizeof(nt_enabled)) == 0) || (nt_enabled == 0u)) {
+			char panel[32] = { 0 };
+			char injected[32] = { 0 };
+			const char *token;
+
+			(void)PE_parse_boot_argn("gta4l-touch-nt-panel",
+			    injected, sizeof(injected));
+			(void)gta4l_emmc_touch_firmware_panel(panel,
+			    sizeof(panel));
+			IOLog("GTA4L-TOUCH: arg='%s' container='%s'\n",
+			    injected, panel);
+			/* The bootloader's live token wins; the container is
+			 * the fallback. Neither may send another controller's
+			 * panel into the Himax probe. */
+			token = (injected[0] != '\0') ? injected : panel;
+			if (strncmp(token, "nt36523_", 8) == 0) {
+				(void)gta4l_novatek_run();
+				return;
+			}
+			if ((token[0] != '\0') &&
+			    (strncmp(token, "hx83102", 7) != 0)) {
+				IOLog("GTA4L-TOUCH: no driver for panel %s\n",
+				    token);
+				return;
+			}
+		}
 		if ((PE_parse_boot_argn("gta4l-touch-nt", &nt_enabled,
 		    sizeof(nt_enabled)) != 0) && (nt_enabled != 0u) &&
 		    (gta4l_novatek_probe_line(nt_line,
@@ -1194,6 +1254,20 @@ gta4l_himax_run(void)
 		return;
 	}
 	gta4l_panel = &gta4l_panels[index];
+	/* The installer's container wins over the embedded blob; it holds the
+	 * blob this tablet's own vendor partition shipped. */
+	if (gta4l_panel->firmware != NULL) {
+		const uint8_t *blob = NULL;
+		uint32_t bytes = 0u;
+
+		if (gta4l_emmc_touch_firmware(gta4l_panel->firmware, &blob,
+		    &bytes) != 0) {
+			gta4l_panel_active = *gta4l_panel;
+			gta4l_panel_active.blob = blob;
+			gta4l_panel_active.size = bytes;
+			gta4l_panel = &gta4l_panel_active;
+		}
+	}
 	if ((gta4l_panel->blob == NULL) || (gta4l_panel->size == 0u)) {
 		gta4l_himax.error = HIMAX_ERR_BLOB;
 		return;

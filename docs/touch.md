@@ -52,6 +52,60 @@ contacts, keeping the slot number as the contact ID. Coordinates are scaled to
 0..30479 × 0..20319 and the consumer is notified after the hardware lock is
 released. Arguments are listed in [boot-arguments.md](boot-arguments.md).
 
+Two rules the Novatek HID path has to keep:
+
+- The trailing frame byte is not a usable checksum on this firmware, so
+  `gta4l_novatek_frame_decode()` does not inspect it; the id, status and
+  coordinate checks reject garbage. A checksum gate there decodes every
+  hardware frame as zero contacts, which is how touch stayed dead on the
+  SM-T500 on 2026-12-10.
+- `gta4l-touch-nt-hid=1` makes the glue return before the Himax stages, so
+  that path never calls `gta4l_hid_start()` itself. `gta4l_novatek_run()`
+  must start the HID device, because its start is what installs the sink
+  `gta4l_touch_notify()` calls.
+
+With `gta4l-log=1` the poll loop writes `GTA4L-NT: frames= contacts= rep=`
+with the HID row every 10 s, so a dead touch can be read from the log window
+without a panic boot.
+
+## Firmware from the tablet
+
+Boot images no longer redistribute Samsung's panel firmware. The installer
+(`scripts/install-gta4l-touch-firmware.py`, in TWRP) copies the blobs from the
+tablet's own vendor partition into a container in the first 4 MiB of
+userdata's reserve, names the fitted panel from `/proc/cmdline`, and verifies
+the readback. The kernel
+(`package/Gta4lEmmcBlock.cpp`, `package/Gta4lTouchFirmware.c`) reads that
+window once at root publish, and the touch drivers take the selected blob from
+it:
+
+- A blob is accepted only when its SHA-256 matches the pinned list in
+  `package/Gta4lTouchFirmware.c`. A container cannot introduce firmware this
+  build never verified.
+- The reader looks in the tablet's own `vendor` filesystem first: GPT finds
+  `super`, the dynamic-partition metadata maps `vendor`, and a read-only ext4
+  walk opens `/firmware/<name>.bin`. On the SM-T505N that path alone brings
+  touch up on a stock tablet with no installer and an empty userdata
+  container (3:00 to the lock screen). The userdata container is the fallback
+  for a unit without a readable `super`.
+- The container stores the bootloader's full panel token
+  (`nt36523_hlt_auo`, `hx83102e_djn_jdi`). Its controller prefix selects the
+  driver, so one boot image serves both chips; `gta4l-touch-nt-panel=` is an
+  override and the vendor file name drops the prefix.
+- The Himax path keeps its panel table for identity and geometry, but the
+  blob comes from the container. `GTA4L_NOVATEK_EMBED=1` and
+  `GTA4L_HIMAX_EMBED=1` restore embedded blobs for development builds; release
+  images carry no firmware at all.
+- The container is version 2: the CRC covers the whole 4 KiB header including
+  the entry table, the window size is recorded, every blob size must be a
+  multiple of 4 KiB, and the installer writes the payload range before the
+  header block so a power cut leaves no valid header.
+
+The window starts where the Data store ends and ends far below the log
+window; `scripts/test-gta4l-touch-firmware.py` proves the three regions cannot
+overlap on either GPT layout and on a larger disk, and that the Python builder
+and the C parser agree byte for byte.
+
 ## Diagnostic line
 
 When a diagnostic deadline or fault panics, the screen includes:
@@ -81,7 +135,10 @@ gta4l t1: st=<stage>/<error> id=<4 bytes> r=<reset path>/<panel default>
 Samsung fitted the SM-T500 family with 15 display panels, from three touch
 controllers. The bootloader names the fitted panel as
 `qcom,mdss_dsi_<panel>_video`; the driver matches that name against the
-vendor list and loads the matching firmware.
+vendor list and loads the matching firmware. On the audited SM-T500 the live
+command line names `nt36523_hlt_auo` and selects DTBO entry 9, so the
+`hlt_auo` firmware and the `gta4l-touch-nt-panel=hlt_auo` token are the right
+pair for that unit.
 
 | Bootloader panel | Controller | Firmware |
 | --- | --- | --- |
@@ -132,11 +189,25 @@ It runs only with `gta4l-touch-nt=1` and panics with that line, so a
 diagnostic image can report it without a serial console. The line also carries
 `parts=` and `crc=` from the firmware stage.
 
-With `gta4l-touch-nt-dl=1` as well, it parses the embedded NT36523 image,
-writes the ILM and DLM partitions to SRAM, loads the bootloader CRC banks and
-enables the CRC check, then reports the CRC-done flag. It does **not** start
-the firmware, read frames or publish contacts, and it has never run on
-hardware. The start sequence and the frame layout are still unknown. A firmware blob can be
+It then parses the embedded image, writes every
+partition, enables the bootloader CRC, sets Boot Ready and waits for the
+firmware to report its reset state. The event buffer, boot sequence and
+65-byte frame layout follow the tested Linux nt36523 SPI driver for the same
+tablet; the driver still needs a hardware run.
+
+`gta4l-touch-nt-hid=1` runs the full driver instead of the panic report:
+identify, download the selected panel image, boot, then poll the event buffer
+every 16 ms and publish contacts through the same HID ring as the Himax glue.
+It is built from `package/Gta4lNovatekTouch.c` and the pure decoder in
+`package/Gta4lNovatekFrame.h`; `scripts/test-gta4l-novatek-touch.py` pins the
+frame decode and the controller sequence on the host. The controller path is
+hardware-verified on an SM-T500 (`hlt_auo`): firmware boot to NORMAL_RUN, one
+IRQ edge and a held finger at (752, 920) in the offset-0, 6-byte-record layout.
+The HID publication itself still needs a Novatek unit booting iPadOS, and each
+panel image must be collected first. With
+`gta4l-emmc-gpt-line=1` the eMMC path stops after GPT discovery instead of
+panicking, and the diagnostic line appends `gpt=<first>+<blocks> v=<0|1>`, so
+one boot reports both the userdata bounds and the touch result. A firmware blob can be
 validated on the host before any image:
 
 ```sh

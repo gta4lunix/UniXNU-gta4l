@@ -801,6 +801,14 @@ typedef void (*gta4l_test_windows_media_fn)(IOService *window,
     const char *label);
 extern gta4l_test_windows_media_fn gta4l_test_windows_media_hook;
 
+/* Live userdata bounds for the host adapter. The scenarios carry a synthetic
+ * partition list, not a disk image, so storeVerifyGpt() takes the bounds from
+ * here instead of reading the GPT. The real parser is covered by the fixture
+ * scenario that builds both GPT copies. */
+extern int gta4l_test_userdata_override;
+extern uint64_t gta4l_test_userdata_first_lba;
+extern uint64_t gta4l_test_userdata_blocks;
+
 /* S4 window-read seam. Fires after the window range check and before the
  * owner read, with the translated absolute block. */
 typedef void (*gta4l_test_windows_read_fn)(IOService *window,

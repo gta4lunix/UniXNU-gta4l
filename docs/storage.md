@@ -2,6 +2,12 @@
 
 The port reads iPadOS from the tablet's eMMC with a native SDHCI v5 driver.
 The default block device is read-only and Data lives in a RAM seed. Persistent
+The boot chain leaves reliable write enabled for every partition with a
+one-sector unit (`EXT_CSD` WR_REL_SET 31). A CMD6 write of zero is refused by
+this card with an R1 error (`GTA4L_EMMC_ERR_CARD_STATUS`, measured 2026-12-10),
+so the store keeps the boot chain's setting. Boot time is not write-bound: with
+`gta4l-cpufreq=1` restored the SM-T505N boots in 3:15.
+
 Data is opt-in: `gta4l-data-persist=3` resumes a private overlay store inside
 userdata, and only the store backend may write. The port never issues CMD25,
 never discards and never switches partitions. The store is hardware-qualified
@@ -1318,11 +1324,19 @@ before the panic; the panic line itself stays screen-only because media I/O
 in panic context is not qualified.
 
 A cache-enabled card or a failing GPT check refuses the window, matching the
-store's media contract. The window inherits the store's fixed SM-T505N
-`userdata` bounds; `storeVerifyGpt()` refuses a different partition layout
-(the SM-T500 case), so the window cannot be placed by accident. The
-`GTA4L-LOG:` lines in the log report the generation, slot, first LBA and
-every failure.
+store's media contract. `userdata` is found at boot by its GPT name, so the
+same kernel serves the SM-T505N (`userdata` at LBA `0xe7fc00`) and the
+SM-T500 (`0xe74000`) and larger eMMC parts. The check requires both GPT
+copies to agree, exactly one partition named `userdata`, whole-sector
+bounds, and the partition ending on the GPT's last usable sector; anything
+else fails closed instead of writing at a guessed LBA. The `GTA4L-LOG:`
+lines in the log report the generation, slot, first LBA and every failure.
+
+`gta4l-emmc-gpt=1` together with `gta4l-emmc-windows=1` stops right after
+that check and panics with
+`GTA4L-EMMC GPT: userdata=<first>+<blocks> valid=<0|1> st=<step>`. It reads
+only the disk, so a wiped or Android `userdata` is enough to qualify a new
+model; the panic screen carries the discovered bounds.
 
 Read it from TWRP (read-only; the script verifies `gta4l` and `*gta4lunix`,
 unmounts Data, dd's the window to `/tmp` and pulls it):
@@ -1342,6 +1356,14 @@ Captured windows live under `out/logs/<UTC>/` (`out/` is ignored, so raw
 `out/logs/2026-12-07-first-boot/`, window SHA-256
 `9ca3e1e676f7178b42cfa0548a751e0188eac3c4911c11c23a095148f2667365`,
 generation 1, 212 blocks.
+
+The `userdata`-by-GPT discovery boot is
+`out/logs/2026-12-07-gpt-userdata/`, window SHA-256
+`34ef9b10e4a44565bb5317ae29b6bb37e805e4d3ce08cedd940f6f002297085f`,
+generation 2, 183 blocks. It logged
+`GTA4L-EMMC GPT: userdata=15203328+45867999 slots=84 used=80`, so the driver
+read the live table instead of a compiled-in LBA, and the window plan landed
+on the same last 4096 full blocks.
 
 The captured text starts at XNU's first line (`vm_cache_geometry_colors`,
 `kprintf initialized`, `initialize_screen`); the first timestamp, `25.969`,

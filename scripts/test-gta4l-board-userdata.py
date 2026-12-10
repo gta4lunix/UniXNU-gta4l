@@ -2,12 +2,13 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Check board.toml [userdata] against the captured device GPT.
 
-The board configuration names the `userdata` window that the host-build
-userdata image and the driver's publication bounds depend on. The captured
-GPT header and entry array in `device-dump/private/` are the authoritative
-device values. This host-only check compares first_lba, last_lba and
-lba_bytes with the captured `userdata` entry, validates both GPT CRCs, and
-never prints partition GUIDs.
+The board configuration names the SM-T505N `userdata` window the host build
+lays out against. The driver no longer reads these values: it discovers the
+live partition by GPT name, so the same kernel serves the SM-T500 layout and
+larger eMMC parts. The captured GPT header and entry array in
+`device-dump/private/` are the authoritative device values. This host-only
+check compares first_lba, last_lba and lba_bytes with the captured `userdata`
+entry, validates both GPT CRCs, and never prints partition GUIDs.
 
 When the private capture is absent the check prints SKIP and exits 0, so a
 clean checkout without the device dump still passes. Use --gpt to point at
@@ -170,6 +171,11 @@ def self_test():
         assert check({key: value for key, value in board.items()
                       if key != 'first_lba'}, parsed)
         assert check(board, parsed[1:]), 'a missing userdata entry was accepted'
+        t500 = [('userdata', 0xe74000, last), ('bota', 15110144, 15182847)]
+        t500_image = build_gpt(t500)
+        path.write_bytes(t500_image)
+        assert check(board, parse_gpt(path)), \
+            'the T500 layout must not satisfy the T505N board values'
         changed = bytearray(image)
         changed[1024] ^= 0xff
         path.write_bytes(changed)

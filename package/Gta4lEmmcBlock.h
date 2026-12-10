@@ -1016,11 +1016,15 @@ struct gta4l_emmc_block_part {
 #define GTA4L_EMMC_BLOCK_VERIFY_BUDGET_MS 12000u
 #define GTA4L_EMMC_BLOCK_VERIFY_LINE_BYTES 355u
 
-/* S4 userdata placement from board.toml [userdata]: LBA 15,203,328 to
- * 61,071,326, 23,484,415,488 bytes. The driver finds the partition media
- * by this exact base/size. */
+/* The SM-T505N reference placement from board.toml [userdata]: LBA
+ * 15,203,328 to 61,071,326, 23,484,415,488 bytes. The driver does not use
+ * these for geometry: it finds the live partition by its GPT name, so the
+ * same kernel serves SM-T505N, SM-T500 and any later userdata size. The
+ * values remain the fixture the host tests and the simulator build their
+ * media from. */
 #define GTA4L_EMMC_BLOCK_USERDATA_BASE_LBA 15203328u
 #define GTA4L_EMMC_BLOCK_USERDATA_BLOCKS 45867999u
+#define GTA4L_EMMC_BLOCK_USERDATA_NAME "userdata"
 #define GTA4L_EMMC_BLOCK_USERDATA_BASE_BYTES \
 	((uint64_t)GTA4L_EMMC_BLOCK_USERDATA_BASE_LBA * \
 	GTA4L_EMMC_BLOCK_BYTES)
@@ -2087,12 +2091,12 @@ uint32_t gta4l_emmc_block_verify_request_bytes(uint64_t object_bytes,
     uint64_t offset);
 
 /* Return the absolute media LBA of a verify table chunk. The object
- * offset is relative to the userdata image, which starts at
- * GTA4L_EMMC_BLOCK_USERDATA_BASE_BYTES. The manifest parser requires
- * 4 KiB objects and the loader uses 512-byte-multiple chunks, so the
+ * offset is relative to the userdata image, which starts at the live
+ * userdata partition base passed as userdata_base_bytes. The manifest parser
+ * requires 4 KiB objects and the loader uses 512-byte-multiple chunks, so the
  * result is exact. */
-uint64_t gta4l_emmc_block_verify_lba(uint64_t object_offset,
-    uint64_t offset);
+uint64_t gta4l_emmc_block_verify_lba(uint64_t userdata_base_bytes,
+    uint64_t object_offset, uint64_t offset);
 
 /* One verified 4096-byte span of a window. The final span of an image
  * whose size is not a 4096 multiple is shorter (the OS window ends 1,536
@@ -2515,9 +2519,14 @@ int gta4l_emmc_block_sweep_validate(
 #define GTA4L_EMMC_BLOCK_PARTMAP_READ_SHORT 3u
 #define GTA4L_EMMC_BLOCK_PARTMAP_READ_FULL 4u
 
+#define GTA4L_EMMC_BLOCK_PARTMAP_NAME_BYTES 36u
+
 struct gta4l_emmc_block_partmap_media {
 	uint64_t base;
 	uint64_t size;
+	/* GPT entry name, UTF-16 to ASCII, NUL terminated. Empty when the
+	 * entry carries no name. */
+	char name[GTA4L_EMMC_BLOCK_PARTMAP_NAME_BYTES];
 };
 
 struct gta4l_emmc_block_gpt {
@@ -2570,6 +2579,13 @@ int gta4l_emmc_block_gpt_backup(const uint8_t *header,
  * inside the whole media. Returns 0 when valid. */
 int gta4l_emmc_block_partmap_media_check(uint64_t base, uint64_t size,
     uint64_t whole_size);
+
+/* Find the single validated GPT entry called `name`. Returns 1 and fills
+ * `match` when exactly one entry matches; returns 0 when none or more than
+ * one do. The caller applies the geometry and position rules. */
+int gta4l_emmc_block_gpt_find_named(
+    const struct gta4l_emmc_block_gpt *gpt, const char *name,
+    struct gta4l_emmc_block_partmap_media *match, uint32_t *count);
 
 /* Sort the media tuples by (base, size) and compare them with the sorted
  * validated GPT set as exact multisets. Returns 1 on equality. missing and
