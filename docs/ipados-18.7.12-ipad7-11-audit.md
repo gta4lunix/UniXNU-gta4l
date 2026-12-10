@@ -1,6 +1,6 @@
 # iPadOS 18.7.12 (`22H390`) / `iPad7,11` (`J171AP`) Upgrade Audit for `gta4l`
 
-Dated snapshot: 2026-12-03.  
+Dated snapshot: 2026-12-11 (refreshed from 2026-12-09 against `UniXNU-gta4l` `t500/gpt-userdata` `cce8716`, local `UniXNU` `226f822`, upstream `UniXNU/UniXNU` `7b12379`, and Mu-Silicium `gta4l` branch `6ae0956d`).  
 Status: **Read-only reference audit** (`ipados-17.7.11-21H461` remains the active build and device baseline; zero code changes made; zero iPadOS 18.7.12 host builds or device boots performed).
 
 Evidence tags used throughout this document:
@@ -26,12 +26,12 @@ Evidence tags used throughout this document:
 
 | Subsystem | Transfers Unchanged? | Summary of Impact |
 | --- | --- | --- |
-| Mu-Silicium UEFI (`gta4lPkg`), BootShim, `boot.dtb` | Yes `[C]` | Bootloader/GOP/DTB handoff is OS-agnostic; only the payload volume content changes. |
-| SM6115 CPU, GICv3, PPI 19 timer, SPI-IPI 536, `qcom,cpufreq-hw`, Himax SPI protocol & firmware | Mostly yes `[C]` | Hardware descriptions (`dts/gta4l.dts`), `ArmCpu` flags, SDHCI v5 transport (`Gta4lEmmc.c`), and `Himax_firmware_djn_jdi.bin` stay valid; only XNU patch context (`start.s`, `bsd_init.c`) and target deployment flags change. |
+| Mu-Silicium UEFI (`gta4lPkg`), BootShim, `boot.dtb` | Yes `[C]` | Bootloader/GOP/DTB handoff is OS-agnostic; only the payload volume content changes. The `gta4l` branch (`6ae0956d`) also forwards the bootloader's panel token into the XNU boot arguments. |
+| SM6115 CPU, GICv3, PPI 19 timer, SPI-IPI 536, `qcom,cpufreq-hw`, Himax/Novatek SPI, PM6125 buttons & DSI6G | Mostly yes `[C]` | Hardware descriptions (`dts/gta4l.dts`), `ArmCpu` flags, SDHCI v5 transport (`Gta4lEmmc.c`), dynamic GPT `userdata` discovery + `Gta4lLogRing` codec (`t500/gpt-userdata`, `gta4l-log=1`), both touch drivers (`Gta4lHimaxTouch.c`, `Gta4lNovatekTouch.c`), PM6125 SPMI button polling (`Gta4lHandoffAudit.c`), and DSI6G brightness/sleep (`Gta4lDsiBrightness.c`) stay valid; only XNU patch context (`start.s`, `bsd_init.c`, `<sys/msgbuf.h>`) and target deployment flags change. `gta4l-cpufreq=1` is now known to be mandatory from the first boot: without it the `21H461` baseline took 5:30+ instead of 3:15 on both tablets. |
 | Format-2 multi-OS config structure | Yes `[S]` | `UniXNU/scripts/unixnu/profiles.py` supports `[os_overrides."<profile>"]` and `[package.defconfig]`, allowing `18.7.12` to coexist beside `17.7.11`. |
-| **OS profile & IPSW ingest** | **No `[S]`** | Local `UniXNU` has no `ipados-18.*` profile; iPadOS 18 rootfs/cryptex DMGs use **AEA (`.dmg.aea`) encryption**, which `UniXNU` can decrypt only on macOS (`platform.system() == 'Darwin'`). |
-| **XNU kernel & patches** | **No `[S]`** | Moves from `xnu-10063.141.1` (Darwin 23.6.0) to `xnu-11417.*` (Darwin 24.6.0); all 56 `arm64` XNU patches and relevant board patches must be ported/curated; `linux_env()` hardcodes `17.0`. |
-| **Kernelcache prelink & all 5 binary ABI archives** | **No `[S]`** | Prelink (`early_security_init`), PMGR bridge, eMMC block (`IOStorageFamily`), Legacy display (`IOMobileGraphicsFamily`), Touch HID (`IOHIDFamily`), and `AppleKeyStoreState` are binary-pinned to `21H461` addresses, sizes, and vtables. |
+| **OS profile & IPSW ingest** | **No `[S]`** | Local `UniXNU` (`226f822`) and upstream `UniXNU/UniXNU` (`7b12379`) still have no `ipados-18.*` profile; iPadOS 18 rootfs/cryptex DMGs use **AEA (`.dmg.aea`) encryption**, which `UniXNU` can decrypt only on macOS (`platform.system() == 'Darwin'`). |
+| **XNU kernel & patches** | **No `[S]`** | Moves from `xnu-10063.141.1` (Darwin 23.6.0) to `xnu-11417.*` (Darwin 24.6.0); all 56 `arm64` XNU patches and relevant board patches must be ported/curated (plus adopting upstream `UniXNU` VM/memory/cache patches); `linux_env()` hardcodes `17.0`. |
+| **Kernelcache prelink & all 6 binary ABI archives** | **No `[S]`** | Prelink (`early_security_init`), PMGR bridge, eMMC block (`IOStorageFamily` + `msgbufp` for `gta4l-log=1`), Legacy display (`IOMobileGraphicsFamily` + selector-12 panel power hook), Backlight (`Gta4lBacklight` `AppleARMBacklight` impersonation), Touch HID (`IOHIDFamily`), and `AppleKeyStoreState` are binary-pinned to `21H461` addresses, sizes, and vtables. |
 | **Entry probe, `text_fixups`, TrustCache, VerifiedRoot, Data seed** | **No `[S]`** | Kernel VAs, dyld shared cache offsets, trust caches, `OS`/`SystemOS` UUIDs + `.vroot` policies, and the Skip-Setup Data seed are completely `21H461`-specific. |
 
 ---
@@ -63,7 +63,7 @@ Evidence tags used throughout this document:
   - `artwork-device-idiom = "pad"`, `artwork-scale-factor = 2` `[S]`/`[C]`.
   - `artwork-display-gamut`: `"sRGB"` (`iPad7,11` uses sRGB rather than `iPad7,1`'s `"P3"`) `[S]`/`[C]`; check exact `DeviceTree` property (`[U]`).
   - `artwork-device-subtype`, `compatible-device-fallback`, `product-id` (20-byte MobileGestalt SHA-1 hash looked up by `MGGetProductType()`), and `[adt.product.audio]` properties: **`[U]` must be extracted verbatim from the `22H390` `DeviceTree.j171ap.im4p` (or `libMobileGestalt` table)**; do not guess.
-- **Display Zoom / `validateSwap` interaction `[S]`/`[C]`:** `porting.toml` (L5/Display Zoom finding) records that `NativeLegacyDisplay::validateSwap` on `gta4l` accepts only full-screen `1200x2000` swaps, and a Display Zoom `canvas_width=1536, canvas_height=2048` preference in `com.apple.iokit.IOMobileGraphicsFamily.plist` silently dropped 14,895 swaps. When changing the OS identity to `iPad7,11` (2160×1620 native UI backing vs `iPad7,1`'s 2732×2048), test with `offline-legacy-unit-scale=1` and a clean fresh Data seed containing no stale Display Zoom plist.
+- **Display Zoom & `GopFramebuffer` `5d28aff` interaction `[S]`/`[H]`/`[C]`:** PR #11 replaced the earlier unscaled GOP path with Copyback/write-combined fast copy and full-frame Display Zoom scaling (`UniXNU/drivers/GopFramebuffer` `5d28aff`), while `board.toml:167-180` patches `21H461`'s `artwork-device-subtype=2732` MobileGestalt tables and `IOMobileFramebuffer` height setter (5 Phase E/E6 `text_fixups` producing `1200×2000` Standard and `900×1500` Zoomed canvases). None of those `21H461` subtype/dyld-cache offsets transfer to `iPad7,11` (`2160×1620`). Test `22H390` initially with `offline-legacy-unit-scale=1`, an empty `text_fixups` list, and a fresh Data seed with no stale Display Zoom plist, then re-evaluate `iPad7,11`'s `artwork-device-subtype` tables.
 
 ---
 
@@ -97,20 +97,38 @@ Evidence tags used throughout this document:
 
 ## 4. UniXNU Profile Layer, XNU Source (`10063` → `11417`), and Patch Series
 
-### 4.1 Upstream `UniXNU` State & Toolchain Versioning
+### 4.1 Upstream `UniXNU` Sync, Feature Parity & Toolchain Versioning
 
-1. **Missing OS profile locally `[S]`:** `UniXNU/profiles/os/` contains `ipados-17.7.11-21H461`, `ipados-26.5.2-23F84`, `ipados-27.0.1-24A446`, and `macos-27.3-26C5035r`. Furthermore, `porting.toml:19` notes `gta4lunix/UniXNU` is 63 commits behind upstream `UniXNU/UniXNU main`. Check upstream `UniXNU/UniXNU` before authoring a greenfield `ipados-18.7.12-22H390` profile.
-2. **CLI selector (`--os`) `[S]`:** `UniXNU/scripts/unixnu/profiles.py:19-35` resolves `--os 18` cleanly once `profiles/os/ipados-18.7.12-22H390/profile.toml` exists.
-3. **Hardcoded iOS 17.0 in Linux build environment `[S]`:**
+1. **Missing OS profile in both trees `[S]`:** Neither local `UniXNU/profiles/os/` nor upstream `UniXNU/UniXNU` (`7b12379`, 2026-12-11) carries an `ipados-18.*` profile; both contain only `ipados-17.7.11-21H461`, `ipados-26.5.2-23F84`, `ipados-27.0.1-24A446`, and `macos-27.3-26C5035r`.
+2. **Fork divergence `[S]`:** `gta4l-sync-20261121` is now at `226f822`, which adds the extra-boot-args protocol (a board driver appends the live panel token) on top of `46dfb8c`. Upstream `UniXNU/UniXNU main` is `7b12379` (two docs-only commits since `0ae5817`). `46dfb8c` carries essential `gta4l` infrastructure commits (`devicetree.py` `AAPL,phandle` rename `65b923b`, Linux `unifdef`/`strlcat` fixes `ca244da`/`a19ca4e`, idempotent `bootimg.py` `24593a9`, bootstrap archive hashing `f250dae`, board `entry_probe_script` `36f8339`) plus `gta4lunix` component pins (`ArmCpu` `7912f68`, `DarwinBoot` `3f2f304`, `GopFramebuffer` `5d28aff`, `RamBlock` `33ed000`).
+3. **CLI selector (`--os`) `[S]`:** `UniXNU/scripts/unixnu/profiles.py:19-35` resolves `--os 18` cleanly once `profiles/os/ipados-18.7.12-22H390/profile.toml` exists.
+4. **Hardcoded iOS 17.0 in Linux build environment `[S]`:**
    - `UniXNU/scripts/unixnu/kernel.py:54-55` exports `UNIXNU_IOS_VERSION` when `os.ios_version` is set in `profile.toml`.
    - `UniXNU/scripts/build-xnu-4k-baseline.sh:17` reads `IOS_VERSION=${UNIXNU_IOS_VERSION:-17.0}` and `scripts/kernel_target.py:10-13` constructs `TRIPLE` and `DEPLOYMENT` from `UNIXNU_IOS_VERSION`.
    - **Gap:** `UniXNU/scripts/unixnu/kernel.py:105-107` (`linux_env()`) currently hardcodes `'UNIXNU_SDK_VERSION': '17.0'` and `'DARWIN_TRIPLE': 'arm64-apple-ios17.0'`, ignoring `os.ios_version`! If the 18.7.12 profile sets `ios_version = "18.0"`, `linux_env()` must read `UNIXNU_IOS_VERSION` (just as the comment on lines 89-90 warns).
-4. **Hardcoded `0x110000` (`iOS 17.0`) in `gta4l` archive builders `[S]`:** Four board scripts hardcode `LC_BUILD_VERSION == (2, 0x110000)` or `--target=arm64-apple-ios17.0` instead of reading `kernel_target.py` (`DEPLOYMENT` / `TRIPLE`):
+5. **Hardcoded `0x110000` (`iOS 17.0`) in `gta4l` archive builders `[S]`:** Seven board scripts hardcode `LC_BUILD_VERSION == (2, 0x110000)`, `--target=arm64-apple-ios17.0`, or `-miphoneos-version-min=17.0` instead of reading `kernel_target.py` (`DEPLOYMENT` / `TRIPLE`):
    - `scripts/build-platform-power.py:43,114,162` (`[(2, 0x110000)]` + `-miphoneos-version-min=17.0`)
+   - `scripts/build-gta4l-backlight.py:46` (bootstrap stub `-miphoneos-version-min=17.0`)
+   - `scripts/build-gta4l-handoff-audit.py:52` (bootstrap stub `-miphoneos-version-min=17.0`)
    - `scripts/build-gta4l-hid-input.py:125,173` (`[(2, 0x110000)]` + `-target arm64-apple-ios17.0`)
    - `scripts/build-gta4l-emmc-block.py:418` (`--target=arm64-apple-ios17.0`)
    - `scripts/build-gta4l-legacy-display.py:487` (`--target=arm64-apple-ios17.0`)
    - `scripts/build-gta4l-key-store.py:139` (`--target=arm64-apple-ios17.0`)
+
+#### 4.1.1 Upstream `UniXNU` Features to Match (`4765758..7b12379`, `[S]`/`[C]`)
+
+| Upstream Feature / Commit | Target in `18.7.12` (`arm64`) | Relevance & Action for `gta4l` |
+| --- | --- | --- |
+| `scripts/unixnu/feeds.py` (`a373ed9`, `c8045e7`) | **Adopt directly `[S]`** | Skips `git submodule update` in populated linked worktrees so primary `.git/modules/*/config` is not mutated. |
+| `scripts/unixnu/devicetree.py` (`c5e4924`) | **Reconcile carefully `[S]`** | Raises `owned_memory_size` ceiling to 16 GiB; **must preserve** `gta4l`'s `AAPL,phandle` rename (`65b923b`) when syncing, because upstream dropped it (`devicetree.py:219`). |
+| Driver/kit pin updates (`6328f02`, `5ab47f0`, `74afade`) | **Reconcile / adopt selectively `[S]`/`[C]`** | Upstream bumped `ArmCpu` (`7620b651`), `DarwinBoot` (`59fcf5d4`), `GopFramebuffer` (`2bb3503f`), `RamBlock` (`00a6e5dd`), `SoftwareAES` (`e060206f`), `AppleKeyStoreState` (`309cf585`, multi-OS ABI), `XnuPrelink` (`34c80648`), and `VerifiedRoot` (`974f043d`). Merge `gta4lunix` board fixes with upstream `ArmCpu`/`DarwinBoot`/`GopFramebuffer`/`RamBlock` rather than overwriting; adopt upstream `XnuPrelink`, `AppleKeyStoreState`, `SoftwareAES`, and `VerifiedRoot` once `22H390` ABIs are verified. |
+| `window-outside-memory-adoption.patch` (`c5e4924`) | **Adopt (high priority `[C]`)** | Adopts free DRAM outside `darwinboot-memory-size` (`darwinboot-memory-outside` + safe `ml_memory_probe` external-abort guard). Lets `gta4l` reclaim the fragmented lower bank (`0x46200000..0x7e580000`, `>500 MiB` across non-reserved runs) beyond DarwinBoot's `1,984 MiB` (`0x7c000000`) contiguous window. |
+| `switch-dyld-shared-region-lazy-cow.patch` (`400dbbb`) | **Adopt (high priority `[C]`)** | Defers `VM_PROT_COPY` unnesting on `__DATA_CONST` shared-region submaps until write fault (`21H461` `gta4l-log=1` `dmesg` already shows `InputUI`/`kbd` unnesting shared-region ranges); avoids ~100+ MiB COW duplication per process on 3 GiB / 4 KiB-page iPadOS 18. |
+| `arm64-memorystatus-idle-warn.patch` (`06e5e42`) & `switch-memorystatus-clean-warn.patch` (`400dbbb`) | **Adopt `[C]`** | Issues one-shot `PROC_LIMIT_WARN` at 80% of inactive limit on dirty->clean transitions so daemons release idle pools early under 3 GiB jetsam pressure. |
+| `arm64-ui-critical-tg-ageout.patch` (`06e5e42`) | **Adopt `[C]`** | Exempts UI-critical thread groups (`SpringBoard`/`backboardd`) from priority ageout; complements `gta4l-pcore-preference.patch`. |
+| `arm64-pmap-remove-batch.patch` (`1a28bc3`) & `arm64-hotpath-cache-idle.patch` (`06e5e42`) | **Adopt `[C]`** | Enables 128-leaf `pmap_remove_options` batching on `arm64`, runtime `CTR_EL0` PIPT I-cache fast path, non-cacheable WIMG (`IO`/`WCOMB`/`RT`) flush skip (helps WC GOP scanout), and `flush_core_tlb()` on idle. |
+| `host-vm-stats-count-ratelimit.patch` (`c5e4924`) | **Adopt `[C]`** | Rate-limits oversized `host_statistics64()` log spam to keep `gta4l-log=1` `msgbuf` readable. |
+| `arm64e-workloop-active-eventsource.patch`, `rust-pac-rewrite.py`, `xnuconfig-macos-{idle-compressor,pageout-balance}.patch`, `arm64-ccidx-cache-info.patch`, `Adreno740`/`AdrenoMetal`/`ShengUfs` | **Skip (`N/A`) `[S]`** | `arm64e` PAC-only, `XNU_TARGET_OS_OSX`-only, ARMv8.3 FEAT_CCIDX-only (harmless no-op on ARMv8.0 SM6115), or SM8550 GPU/UFS-specific. |
 
 ### 4.2 Apple Open-Source Reference Pins (`xnu-11417`)
 
@@ -137,9 +155,9 @@ Evidence tags used throughout this document:
    - `native-arm-pan.patch` remains disabled for SM6115 via `CONFIG_XNU_NATIVE_PAN=n` `[S]`.
    - `devicetree.py:313-314` already provides a 256-byte `random-seed` (needed for newer XNU; older kernels read the first 64 bytes) `[S]`.
 2. **SoC patch series (`UniXNU-sm6115-common/patches/xnu/series`) `[S]`:** Empty (`0` patches), zero SoC rebase debt.
-3. **Board patch series (`UniXNU-gta4l/patches/xnu/series`) `[S]`:** Contains 44 patches:
-   - **7 functional/carrier patches** that must be ported to `xnu-11417`: `sheng-platform-power.patch`, `gta4l-sdhci-snapshot.patch`, `gta4l-sdhci-handoff-audit.patch`, `gta4l-emmc-probe.patch`, `gta4l-emmc-block.patch`, `gta4l-s5z25-console-base.patch` (masks bit 0 from `PE_state.video.v_baseAddr`), `gta4l-s5z32-smp-secondary.patch` (`MAX_CPUS=8` + `MPIDR_EL1` `0xFFFF` mask in `start.s`), `gta4l-s5z35-cpufreq.patch`, `gta4l-himax-touch.patch`, `gta4l-data-canary.patch`.
-   - **~34 bring-up diagnostic patches (`gta4l-owner-root-panic*`, `gta4l-legacy-display-panic`, `gta4l-s5z3`..`gta4l-s5z26`, `gta4l-s5z34`, `gta4l-s5z36`, `gta4l-s5z37-readahead`)**: Touch volatile XNU internals (`bsd_init.c`, `kern_exec.c`, `kern_exit.c`, `turnstile.c`, `sleh.c`, `ubc_subr.c`). Keeping all S5z historical debug patches in the initial 18.7.12 bring-up patch series will multiply rebase conflicts without aiding 18.7.12 bring-up `[C]`.
+3. **Board patch series (`UniXNU-gta4l/patches/xnu/series`) `[S]`:** Contains 48 non-comment patches:
+   - **Functional/carrier patches** that must be ported to `xnu-11417`: `sheng-platform-power.patch`, `gta4l-sdhci-snapshot.patch`, `gta4l-sdhci-handoff-audit.patch`, `gta4l-emmc-probe.patch`, `gta4l-emmc-block.patch`, `gta4l-s5z25-console-base.patch` (masks bit 0 from `PE_state.video.v_baseAddr`), `gta4l-s5z32-smp-secondary.patch` (`MAX_CPUS=8` + `MPIDR_EL1` `0xFFFF` mask in `start.s`), `gta4l-s5z35-cpufreq.patch`, `gta4l-pcore-preference.patch` (`0xF0` A73 mask via non-Edge perfcontrol stub), `gta4l-himax-touch.patch`, `gta4l-backlight-report.patch`, `gta4l-handoff-audit.patch`, `gta4l-data-canary.patch`. Note that the PR #13 `gta4l-log=1` ring (`Gta4lLogRing.{c,h}` + `Gta4lEmmcBlock.cpp`) adds zero extra kernel patches. Also preserve `board.toml:310-311` (`[adt.defaults.u32] sleep-disabled = 1`).
+   - **Bring-up diagnostic patches (`gta4l-owner-root-panic*`, `gta4l-legacy-display-panic`, `gta4l-s5z3`..`gta4l-s5z26`, `gta4l-s5z34`, `gta4l-s5z36`, `gta4l-s5z37-readahead`)**: Touch volatile XNU internals (`bsd_init.c`, `kern_exec.c`, `kern_exit.c`, `turnstile.c`, `sleh.c`, `ubc_subr.c`). Keeping all S5z historical debug patches in the initial 18.7.12 bring-up patch series will multiply rebase conflicts without aiding 18.7.12 bring-up `[C]`.
 
 ---
 
@@ -152,26 +170,32 @@ Every native driver archive in `UniXNU-gta4l` that subclasses or calls into Appl
 | **Kernelcache Prelink** | `UniXNU/kits/XnuPrelink/emit_prelink.py`, `ipados-.../profile.toml` | `kernelcache_sha256` (`f18b4df8...`), `early_security_init` (`com.apple.driver.AppleMobileFileIntegrity=0xfffffff005ab4ae0`), `slide = "-0x1000000"`, `roots` list (31 kexts). | Decompress `22H390` KernelCache; determine static coalesced vs fileset layout `[U]`; extract new AMFI entry VA & `roots`; verify `native_prelink.py` against `22H390` Mach-O. |
 | **Entry Probe & Panic Screen** | `scripts/patch-gta4l-entry-probe.py`, `scripts/test-gta4l-probe-output.py` | 6 hardcoded VAs from 17.7.11 XNU (`ENTRY_VA = 0xFFFFFFF00B9D0488`, `START_FIRST_CPU`, `MMU_ENABLE_VA`, `AFTER_MMU_VA`, `PANIC_VA`, `VINFO_VA`) + `CAVES` / `PANIC_CAVE_END`. | Refuse-on-mismatch by design; recompute VAs/caves from `xnu-11417` Mach-O (or convert script to symbol-lookup). |
 | **PMGR Bridge** (`ShengPlatformPower`) | `scripts/build-platform-power.py` | `ORIGINAL_KERNELCACHE_SHA256 = 'f18b4df8...'`; `sizeof(ApplePMGR) == 0x4b8a8`; 340 vtable slots (`readAon`=320, `writeAon`=321); 6 exact VAs (`ApplePMGR` ctor/dtor/meta + vtable + 3 `sheng_original_pmgr_nub_*` helpers); `0x110000` check. | Re-audit `ApplePMGR` in `22H390` kernelcache (`sizeof`, slots, VAs, `IOPMGR` base) + run `audit-amfi-pmgr-contract.py`. |
-| **eMMC Block Adapter** (`Gta4lEmmcBlock`) | `scripts/build-gta4l-emmc-block.py`, `scripts/audit-gta4l-storage-interface.py` | `PROFILE = "ipados-17.7.11-21H461"`, `21H461` kernelcache SHA-256, `SLOT_COUNT = 190`, `PROBE_IMPORTS = 187`, `--target=arm64-apple-ios17.0`. | Prepare `xnu-11417` `IOStorageFamily` headers (`prepare-storage-headers.py`); run two-pass QEMU storage-ABI audit on 18.7.12 kernel to re-measure `IOBlockStorageDevice` slots & VAs. Note: `Gta4lEmmc.c` SDHCI transport itself is OS-independent `[C]`. |
-| **Legacy Display** (`NativeLegacyDisplay`) | `scripts/build-gta4l-legacy-display.py`, `scripts/check-gta4l-legacy-display.py` | `FAMILY_TEXT_SHA = '2e044ee6...'`, `SLOTS = 358`, `OWNED = [0, 1, 7, 14, 84, 86, 87, 141, 155, 184, 188, 288, 290, 296, 301]`, `out/gta4l/legacy-class-reference/` (`gdb-stop.json` + candidate), `--target=arm64-apple-ios17.0`. | Boot 18.7.12 board kernel under QEMU TCG with metaclass stop to capture new `legacy-class-reference`, verify `IOMobileFramebufferLegacy` & `IOSurfaceRoot` slot layout, re-run `check-gta4l-legacy-display.py`. |
-| **Touch HID** (`NativeHidInput` / `Gta4lHidProbe`) | `scripts/gta4l_hid_abi.py`, `scripts/build-gta4l-hid-input.py`, `scripts/check-gta4l-hid-abi.py` | Pinned to `IOHIDFamily-2031.120.4`: `sizeof(IOHIDDevice) == 0xd0`, `SLOTS = 207`, `VPTR`, 4 `BINDINGS`, 56 `KEXT_SLOTS`, 3 exact instruction hex snippets `CODE`, `0x110000` check. Also `NativeHidInput` / `IOHIDEventDriver` edge-gesture assumptions (see `UniXNU/docs/porting/migration.md:501-502`). | Re-audit `IOHIDFamily` (and `IOHIDEventDriver`) in `22H390` kernelcache (`sizeof(IOHIDDevice)`, vtable slots, prologue bytes); update `gta4l_hid_abi.py`. `build-gta4l-himax-touch.py` (Himax SPI protocol + `Himax_firmware_djn_jdi.bin`) does not link against `IOHIDFamily` and transfers unchanged `[C]`. |
+| **eMMC Block Adapter & Log Ring** (`Gta4lEmmcBlock` / `Gta4lLogRing`) | `scripts/build-gta4l-emmc-block.py`, `scripts/audit-gta4l-storage-interface.py`, `scripts/check-gta4l-log-window.py` | `PROFILE = "ipados-17.7.11-21H461"`, `21H461` kernelcache SHA-256, `SLOT_COUNT = 190`, `PROBE_IMPORTS = 187`, `--target=arm64-apple-ios17.0`, plus `<sys/msgbuf.h>` `msgbufp` struct fields used by `gta4l-log=1`. | Prepare `xnu-11417` `IOStorageFamily` headers (`prepare-storage-headers.py`); verify `<sys/msgbuf.h>` layout; run two-pass QEMU storage-ABI audit on 18.7.12 kernel to re-measure `IOBlockStorageDevice` slots & VAs. Note: `Gta4lEmmc.c` SDHCI transport and `t500/gpt-userdata` GPT `userdata` discovery itself are OS-independent `[C]`. |
+| **Legacy Display** (`NativeLegacyDisplay`) | `scripts/build-gta4l-legacy-display.py`, `scripts/check-gta4l-legacy-display.py` | `FAMILY_TEXT_SHA = '2e044ee6...'`, `SLOTS = 358`, `OWNED = [0, 1, 7, 14, 84, 86, 87, 141, 155, 184, 188, 288, 290, 296, 301]`, `out/gta4l/legacy-class-reference/` (`gdb-stop.json` + candidate), `--target=arm64-apple-ios17.0`, plus selector-12 `RequestPowerChange` wrapper (`package/Gta4lLegacyDisplayProbe.cpp:489-496`). | Boot 18.7.12 board kernel under QEMU TCG with metaclass stop to capture new `legacy-class-reference`, verify `IOMobileFramebufferLegacy` (including selector 12) & `IOSurfaceRoot` slot layout, re-run `check-gta4l-legacy-display.py`. |
+| **Backlight Service** (`Gta4lBacklight`) | `scripts/build-gta4l-backlight.py`, `package/Gta4lBacklight.cpp` | Impersonates `AppleARMBacklight` metaclass (`320`-slot vtable copy, `kGetMetaClass = 7`), bootstrap `-miphoneos-version-min=17.0`. | Confirm `AppleARMBacklight` metaclass & `getMetaClass` slot index (`7`) on `22H390`, update bootstrap deployment target. `Gta4lDsiBrightness.c` DSI6G path transfers unchanged `[C]`. |
+| **Touch HID** (`NativeHidInput` / `Gta4lHidProbe`) | `scripts/gta4l_hid_abi.py`, `scripts/build-gta4l-hid-input.py`, `scripts/check-gta4l-hid-abi.py` | Pinned to `IOHIDFamily-2031.120.4`: `sizeof(IOHIDDevice) == 0xd0`, `SLOTS = 207`, `VPTR`, 4 `BINDINGS`, 56 `KEXT_SLOTS`, 3 exact instruction hex snippets `CODE`, `0x110000` check. Also `NativeHidInput` / `IOHIDEventDriver` edge-gesture assumptions (see `UniXNU/docs/porting/migration.md:501-502`). | Re-audit `IOHIDFamily` (and `IOHIDEventDriver`) in `22H390` kernelcache (`sizeof(IOHIDDevice)`, vtable slots, prologue bytes); update `gta4l_hid_abi.py`. The transport side is now OS-independent: builds carry no panel firmware, the bootloader's panel token (forwarded by Mu-Silicium) selects Himax or Novatek, and the kernel reads `/firmware/<name>.bin` from the tablet's own `vendor` partition at boot (`docs/touch.md`). Rung 4 therefore tests both panel families and no longer needs a per-panel boot argument. |
 | **KeyStore State** (`AppleKeyStoreState`) | `scripts/build-gta4l-key-store.py`, `scripts/check-gta4l-key-store-abi.py`, `docs/s5t-key-store-abi.md` | Checker hardcodes `21H461` `MobileKeyBag` SHA-256 (`9ce9a943...`) & `AppleKeyStore` SHA-256 (`2fb0c01d...`), 5 instruction VAs + 10 DER key VAs (`ss`, `sls`, `sb`, `sfa`, `sgs`, `sas`, `sgpe`, `srcd`, `sms`, `bh`), selectors `7, 14, 17, 35`; builder stub uses `--target=arm64-apple-ios17.0`. | Extract `MobileKeyBag` & `AppleKeyStore` from `22H390` `SystemOS` dyld shared cache on macOS (`dsc_extractor.bundle`); re-verify selectors, DER key schema, bit masks, and refusal list (`0xe00002c7`). |
 
 ---
 
 ## 6. Userland `text_fixups`, Trust Caches, VerifiedRoot, Data Seed & Script Inventory
 
-### 6.1 `text_fixups` (`board.toml:152-158` & `scripts/check-gta4l-text-fixups.py`)
+### 6.1 `text_fixups` (`board.toml:158-181` & `scripts/check-gta4l-text-fixups.py`)
 
-`[S]` `board.toml:152-158` overrides the OS profile's `text_fixups` list with five `21H461` entries:
+`[S]` `board.toml:158-181` overrides the OS profile's `text_fixups` list with ten `21H461` entries:
 1. `dyld_shared_cache_arm64.15,421e8bc,28ad1bb0008544f9,c0035fd6008544f9`
 2. `dyld_shared_cache_arm64.13,1b05bec,44008052,24008052`
 3. `dyld_shared_cache_arm64.13,1b05b08,44008052,24008052`
 4. `BTAudioHALPlugin,38bec,ffc300d1f44f01a9,000080d2c0035fd6`
 5. `dyld_shared_cache_arm64.03,f91bd4,970000b4,04000014` (S5z22 CoreServices save UAF bypass)
+6. `dyld_shared_cache_arm64.11,587944,...` (Phase E `artwork-device-subtype=2732` Standard `1200×2000`)
+7. `dyld_shared_cache_arm64.11,587954,...` (Phase E `artwork-device-subtype=2732` Zoomed `900×1500`)
+8. `dyld_shared_cache_arm64.17,2b5fc7c,...` (Phase E6 `IOMobileFramebuffer` setter height branch)
+9. `dyld_shared_cache_arm64.17,2b5b840,...` (Phase E6 `w8 = w9*5/3` cave)
+10. `dyld_shared_cache_arm64.17,2b5b850,...` (Phase E6 cave return jump)
 
-`[S]` XNU (`native-text-fixup.patch`) applies a fixup only when original bytes at that file offset match verbatim, and `check-gta4l-text-fixups.py:77-108` refuses anything other than this exact 5-entry `21H461` list.  
-`[C]` On `22H390` (`iPad7,11`), every file offset and split dyld cache slice number is invalid `[U]`. During bring-up, determine which underlying issues remain in iPadOS 18.7.12 (for instance, whether the `BTAudioHALPlugin` stub or CoreServices save UAF bypass still apply or were fixed by Apple) and decouple `check-gta4l-text-fixups.py` per OS profile.
+`[S]` XNU (`native-text-fixup.patch`) applies a fixup only when original bytes at that file offset match verbatim, and `scripts/check-gta4l-text-fixups.py:28-43,88` (`fixup-list-is-ten`) refuses anything other than this exact 10-entry `21H461` list.  
+`[C]` On `22H390` (`iPad7,11`), every file offset and split dyld cache slice number is invalid `[U]`, and the `2732` subtype entries belong to `iPad7,1`. During bring-up, start with `text_fixups = []`, determine which underlying issues remain in iPadOS 18.7.12 (for instance `BTAudioHALPlugin`, CoreServices save UAF, or `iPad7,11` Display Zoom tables), and decouple `check-gta4l-text-fixups.py` per OS profile.
 
 ### 6.2 Trust Caches & VerifiedRoot Windows
 
@@ -187,9 +211,9 @@ Every native driver archive in `UniXNU-gta4l` that subclasses or calls into Appl
 ### 6.4 Hardcoded `21H461` / `17.7.11` Script Inventory in `UniXNU-gta4l`
 
 `[S]` A repository scan found hardcoded `17.7.11` / `21H461` / `iPad7,1` / `ios17` pins in `board.toml` plus the following `scripts/` files (list excludes historical `test-gta4l-s5z*` regression scripts that inspect a built tree path):
-- Core builders/checkers: `build-platform-power.py`, `build-gta4l-emmc-block.py`, `build-gta4l-legacy-display.py`, `build-gta4l-hid-input.py`, `gta4l_hid_abi.py`, `build-gta4l-key-store.py`, `check-gta4l-key-store-abi.py`, `check-gta4l-legacy-display.py`, `check-gta4l-hid-abi.py`, `check-gta4l-text-fixups.py`, `check-gta4l-exit-hook.py`, `check-gta4l-format.py`, `check-gta4l-preflash.py`.
+- Core builders/checkers: `build-platform-power.py`, `build-gta4l-backlight.py`, `build-gta4l-handoff-audit.py`, `build-gta4l-emmc-block.py`, `build-gta4l-legacy-display.py`, `build-gta4l-hid-input.py`, `build-gta4l-himax-touch.py`, `gta4l_hid_abi.py`, `build-gta4l-key-store.py`, `check-gta4l-key-store-abi.py`, `check-gta4l-legacy-display.py`, `check-gta4l-hid-abi.py`, `check-gta4l-text-fixups.py`, `check-gta4l-exit-hook.py`, `check-gta4l-log-window.py`, `check-gta4l-format.py`, `check-gta4l-preflash.py`.
 - Trust / policy / seed / payload / packaging: `fetch-gta4l-trust-inputs.py`, `build-gta4l-original-trust.py`, `build-gta4l-window-policies.py`, `seed-data-skip-setup.py`, `build-gta4l-diagnostic-payload.py`, `make-gta4l-adt.py`, `patch-gta4l-entry-probe.py`, `audit-gta4l-storage-interface.py`, `qemu-smoke.py`.
-- Workflow/packaging unit tests: `test-gta4l-packaging.py`, `test-gta4l-workflow.py`, `test-gta4l-probe-output.py`, `test-gta4l-panic-bound.py`.
+- Workflow/packaging unit tests: `test-gta4l-packaging.py`, `test-gta4l-workflow.py`, `test-gta4l-probe-output.py`, `test-gta4l-panic-bound.py`, `test-gta4l-pcore-preference.py`.
 
 ---
 
@@ -198,22 +222,25 @@ Every native driver archive in `UniXNU-gta4l` that subclasses or calls into Appl
 ### 7.1 `userdata` Partition Capacity (Primary Storage Risk)
 
 - **`userdata` capacity `[S]`/`[H]`:** `23,484,415,488` bytes (~21.87 GiB / 23.48 GB; LBA `0xe7fc00..0x3a3dfde` at 512 B/sector; `porting.toml` storage findings).
-- **`17.7.11` layout `[H]`:** Padded `SHNGROOT` (`OS` + `SystemOS` + `.vroot` tables) is ~9.5 GB (~8.85 GiB). The hardware-qualified 6 GiB v2 double-buffered persistent Data store consumes ~12.05 GiB (`526,337`+ pages × 2 slots + records + 1024 MiB tail reserve + 4 MiB guard), bringing combined usage near ~21.5 GB (~20.0+ GiB).
-- **`22H390` projection `[S]`/`[C]`/`[U]`:** The `22H390` IPSW is ~7.35 GB compressed (~7.89 GB reported container). Decompressed/raw `OS` + `Cryptex1,SystemOS` APFS volumes (`[U]`) will almost certainly exceed 9.5 GB (likely ~10–13 GiB combined `[C]`).
+- **`17.7.11` layout `[H]`:** Padded `SHNGROOT` (`OS` + `SystemOS` + `.vroot` tables) is ~9.5 GB (~8.85 GiB). The hardware-qualified 6 GiB v2 double-buffered persistent Data store consumes ~12.05 GiB (`526,337`+ pages × 2 slots + records + 1024 MiB tail reserve + 4 MiB guard), bringing combined usage near ~21.5 GB (~20.0+ GiB). Note that PR #13's `gta4l-log=1` window occupies only the final `16 MiB` (`4,096` blocks) inside the already-allocated `1,024 MiB` tail reserve (`docs/log-capture-audit.md`), adding zero extra `userdata` footprint.
+- **Existing 6 GiB store on both tablets `[S]`/`[H]`:** The store starts at userdata-relative 4 KiB block `2,319,354` (absolute LBA `0x2025FD0`) and the `21H461` root ends at block `2,309,605`, so the root may grow by only ~9.5 GiB before colliding. An 18.7.12 root larger than that overwrites the store start; the install therefore requires backing up and removing the store on both units (see the plan's Phase 4).
+- **`22H390` projection `[S]`/`[C]`/`[U]`:** The `22H390` IPSW is 7.89 GB. The only signed build for `iPad7,11`; public URL `https://updates.cdn-apple.com/2026WinterFCS/97c69315-c496-45a3-9112-dca545d5188f/iPad_10.2_18.7.12_22H390_Restore.ipsw` (re-check before fetching). Decompressed/raw `OS` + `Cryptex1,SystemOS` APFS volumes (`[U]`) will almost certainly exceed 9.5 GB (likely ~10–13 GiB combined `[C]`).
 - **Budget verdict:**
   - `22H390` `SHNGROOT` **with a volatile RAM Data seed** (`gta4l-data-persist=0`) has >8 GiB margin `[C]`.
   - `22H390` `SHNGROOT` **cannot safely coexist with a 12.05 GiB (6 GiB v2) persistent Data store** if raw `OS + SystemOS` grows above ~10.8 GiB `[C]`. Any future persistent Data store on 18.7.12 must be sized *after* exact `22H390` `userdata-root.img` bytes are measured (likely 1–4 GiB APFS seed rather than 6 GiB).
 
 ### 7.2 `BOOT` Partition Capacity (`100,663,296` bytes)
 
-- **Hard limit `[S]`:** `board.toml:248` enforces `boot_partition_bytes = 100663296` (~96.0 MiB).
-- **`17.7.11` baseline `[H]`:** Diagnostic T3a `boot.img` is `85,688,320` bytes (~81.7 MiB, leaving ~14.3 MiB headroom), achieved using an 80 MiB FAT payload (`--payload-size-mib 80`) and UEFI compression; the default 192 MiB template payload intentionally fails `verify`.
+- **Hard limit `[S]`:** `board.toml:297` enforces `boot_partition_bytes = 100663296` (~96.0 MiB).
+- **`17.7.11` baseline `[H]`:** Release/diagnostic `boot.img` is `85,688,320`–`85,696,512` bytes (~81.7 MiB, leaving ~14.27 MiB headroom), achieved using an 80 MiB FAT payload (`board.toml:149`, `size_mib = 80`) and UEFI compression; the default 192 MiB template payload intentionally fails `verify`.
 - **`22H390` risk `[C]`/`[U]`:** If the `xnu-11417` prelinked kernel + `22H390` trust caches + `22H390` `1 GiB` Data seed grow beyond the ~14 MiB `BOOT` headroom (e.g., larger dyld/prelinked kexts or larger `private/var` files inside the seed), `boot.img` will fail preflash size checks unless UEFI payload compression is kept enabled and/or the volatile Data seed contents are kept minimal.
 
-### 7.3 DRAM & Jetsam (`2046 MiB` DarwinBoot Window)
+### 7.3 DRAM & Jetsam (`1984 MiB` / `2046 MiB` DarwinBoot Window + Outside Adoption)
 
-- **`gta4l` constraint `[S]`/`[H]`:** Physical DRAM is 3 GiB (`0x40000000..0x100000000`), fragmented by stock/UEFI reserved-memory regions (`docs/memory-map.md`). The largest contiguous free bank is `0x80000000..0x100000000`, so `board.toml:236` sets `owned_memory_size = "0x7fe00000"` (2046 MiB), and persistent-root boots used `0x7c000000` (1984 MiB).
-- **`22H390` impact `[C]`:** Moving from `iPad7,1` (4 GiB) to `iPad7,11` (3 GiB) aligns Apple's target jetsam/memory budget more closely with `gta4l`'s 3 GiB physical RAM. However, iPadOS 18's larger `dyld` shared cache, kernel footprint, and daemons still run inside the ~2046 MiB contiguous window (and share it with the volatile packed Data RAM disk when persistence is off). Note that `UniXNU/scripts/unixnu/devicetree.py:331-359` already supports `owned_memory_excluded_ranges` and `owned_memory_outside_ranges` if future `xnu-11417` work reclaims the lower `0x40000000..0x7e580000` bank, which is a separate major memory-map task.
+- **`gta4l` constraint `[S]`/`[H]`:** Physical DRAM is 3 GiB (`0x40000000..0x100000000`), fragmented by stock/UEFI reserved-memory regions (`docs/memory-map.md`). The largest contiguous free bank is `0x80000000..0x100000000`, so the release config sets `owned_memory_size = "0x7c000000"` (`1984 MiB`, `board.toml:286`; volatile T3a used `0x7fe00000` / `2046 MiB`).
+- **`22H390` impact & upstream VM match `[S]`/`[C]`:** Moving from `iPad7,1` (4 GiB) to `iPad7,11` (3 GiB) aligns Apple's target jetsam/memory budget more closely with `gta4l`'s 3 GiB physical RAM. However, iPadOS 18's larger `dyld` shared cache, kernel footprint, and daemons still run inside the ~1984–2046 MiB contiguous window (sharing it with the volatile packed Data RAM disk when persistence is off). Matching two upstream `UniXNU` features (`4765758..f383c9f`) directly addresses both sides of this constraint:
+  1. Upstream `window-outside-memory-adoption.patch` (`c5e4924`) + `darwinboot-memory-outside` (`devicetree.py` + `DarwinBoot`) reclaims the lower `0x46200000..0x7e580000` non-reserved runs with synchronous external-abort protection (`ml_memory_probe`), adding >500 MiB of managed DRAM without breaking DarwinBoot's contiguous allocation.
+  2. Upstream `switch-dyld-shared-region-lazy-cow.patch` (`400dbbb`) + `arm64-memorystatus-idle-warn.patch` (`06e5e42`) + `switch-memorystatus-clean-warn.patch` (`400dbbb`) eliminate unnecessary `__DATA_CONST` COW unnesting and trigger early idle pool release under jetsam.
 
 ---
 
@@ -221,7 +248,7 @@ Every native driver archive in `UniXNU-gta4l` that subclasses or calls into Appl
 
 Every item below must be measured from the real `22H390` IPSW / XNU tree / QEMU capture rather than assumed:
 
-1. **IPSW `BuildManifest.plist` (`22H390`, `j171ap`, `0x8010`, `0x1C`):** CDN URL, exact member paths and SHA-256 digests for `KernelCache`, `DeviceTree`, `StaticTrustCache`, `Cryptex1,SystemTrustCache`, `OS` `.dmg.aea`, and `Cryptex1,SystemOS` `.dmg.aea`.
+1. **IPSW `BuildManifest.plist` (`22H390`, `j171ap`, `0x8010`, `0x1C`):** Exact member paths and SHA-256 digests for `KernelCache`, `DeviceTree`, `StaticTrustCache`, `Cryptex1,SystemTrustCache`, `OS` `.dmg.aea`, and `Cryptex1,SystemOS` `.dmg.aea`.
 2. **Decrypted Disk Images:** Raw `OS` and `Cryptex1,SystemOS` APFS image sizes (`bytes`), APFS volume UUIDs (`os_volume_uuid`, `systemos_volume_uuid`), raw image SHA-256s, and combined `SHNGROOT` size vs. `23,484,415,488`-byte `userdata`.
 3. **Trust Caches:** Unwrapped version-2 module SHA-256s (`StaticTrustCache`, `Cryptex1,SystemTrustCache`), combined bundle SHA-256, and `22H390` `sbin/launchd` CDHash.
 4. **DeviceTree (`j171ap`):** Exact `product-name`, `product-description`, `artwork-device-subtype`, `artwork-display-gamut`, `compatible-device-fallback`, 20-byte `product-id`, `[adt.product.audio]`, and `[adt.chosen]` flags.
