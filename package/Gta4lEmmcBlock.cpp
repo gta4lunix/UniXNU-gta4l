@@ -13962,10 +13962,8 @@ Gta4lEmmcBlock::vendorFirmware(const char *name, const uint8_t **blob,
 	    GTA4L_TOUCH_VENDOR_EXT4_MAX_FILE_BYTES, &got, &reason)) {
 		IOFreeAligned(buffer, GTA4L_TOUCH_VENDOR_EXT4_MAX_FILE_BYTES);
 		IOFreeAligned(scratch, GTA4L_TOUCH_FW_BLOCK_BYTES);
-		if (reason != GTA4L_TOUCH_VENDOR_NOT_FOUND) {
-			IOLog("GTA4L-TOUCHFW: vendor %s: %s\n", name,
-			    gta4l_touch_vendor_reason_string(reason));
-		}
+		IOLog("GTA4L-TOUCHFW: vendor %s: %s\n", name,
+		    gta4l_touch_vendor_reason_string(reason));
 		return 0;
 	}
 	IOFreeAligned(scratch, GTA4L_TOUCH_FW_BLOCK_BYTES);

@@ -218,12 +218,53 @@ vopen(struct vendor_ext4 *fs, const struct gta4l_touch_vendor_io *io,
 }
 
 static int
-vwalk(const uint8_t *node, uint32_t node_bytes, struct extent_run *runs,
+vleaves(const uint8_t *node, uint32_t node_bytes, struct extent_run *runs,
     uint32_t capacity, uint32_t *count)
 {
 	uint16_t entries;
 	uint16_t max;
-	uint16_t tree_depth;
+	uint32_t index;
+
+	if ((node_bytes < 12u) ||
+	    (vget16(node) != GTA4L_TOUCH_VENDOR_EXT4_EXTENT_MAGIC) ||
+	    (vget16(node + 6u) != 0u)) {
+		return 0;
+	}
+	entries = vget16(node + 2u);
+	max = vget16(node + 4u);
+	if ((entries > max) || (entries > (node_bytes - 12u) / 12u)) {
+		return 0;
+	}
+	for (index = 0; index < entries; index++) {
+		const uint8_t *e = node + 12u + index * 12u;
+		uint64_t logical = vget32(e);
+		uint64_t length = vget16(e + 4u) & 0x7fffu;
+		uint64_t high = vget16(e + 6u);
+		uint64_t low = vget32(e + 8u);
+
+		if ((length == 0u) || (*count >= capacity)) {
+			return 0;
+		}
+		runs[*count].logical = logical;
+		runs[*count].physical = (high << 32) | low;
+		runs[*count].blocks = length;
+		(*count)++;
+	}
+	return 1;
+}
+
+/* Leaf nodes directly, or one index level. Deeper trees are not used by the
+ * firmware directories or files; following them would need a 4 KiB frame per
+ * level, which the kernel stack cannot spare. */
+static int
+vwalk(struct vendor_ext4 *fs, const uint8_t *node, uint32_t node_bytes,
+    struct extent_run *runs, uint32_t capacity, uint32_t *count)
+{
+	uint16_t entries;
+	uint16_t max;
+	uint16_t depth;
+	uint64_t children[8];
+	uint32_t child_count = 0u;
 	uint32_t index;
 
 	if ((node_bytes < 12u) ||
@@ -232,30 +273,27 @@ vwalk(const uint8_t *node, uint32_t node_bytes, struct extent_run *runs,
 	}
 	entries = vget16(node + 2u);
 	max = vget16(node + 4u);
-	tree_depth = vget16(node + 6u);
-	/* Only leaf nodes are followed: the firmware files and the two
-	 * directories on this image are depth 0, and a recursive walk would
-	 * need a separate 4 KiB frame per level. */
-	if ((tree_depth != 0u) || (entries > max) ||
-	    (entries > (node_bytes - 12u) / 12u)) {
+	depth = vget16(node + 6u);
+	if ((entries > max) || (entries > (node_bytes - 12u) / 12u)) {
+		return 0;
+	}
+	if (depth == 0u) {
+		return vleaves(node, node_bytes, runs, capacity, count);
+	}
+	if ((depth != 1u) || (entries > 8u)) {
 		return 0;
 	}
 	for (index = 0; index < entries; index++) {
 		const uint8_t *e = node + 12u + index * 12u;
 
-		if (tree_depth == 0u) {
-			uint64_t logical = vget32(e);
-			uint64_t length = vget16(e + 4u) & 0x7fffu;
-			uint64_t high = vget16(e + 6u);
-			uint64_t low = vget32(e + 8u);
-
-			if ((length == 0u) || (*count >= capacity)) {
-				return 0;
-			}
-			runs[*count].logical = logical;
-			runs[*count].physical = (high << 32) | low;
-			runs[*count].blocks = length;
-			(*count)++;
+		children[child_count++] = ((uint64_t)vget16(e + 8u) << 32) |
+		    vget32(e + 4u);
+	}
+	for (index = 0; index < child_count; index++) {
+		if (!vread_block(fs, children[index], fs->block) ||
+		    !vleaves(fs->block, fs->block_size, runs, capacity,
+		    count)) {
+			return 0;
 		}
 	}
 	return 1;
@@ -311,7 +349,7 @@ vlookup_block(const uint8_t *block, uint32_t bytes, const char *name)
 }
 
 static uint32_t
-vlookup(const struct vendor_ext4 *fs, const uint8_t *inode,
+vlookup(struct vendor_ext4 *fs, const uint8_t *inode,
     const char *name)
 {
 	struct extent_run runs[GTA4L_TOUCH_VENDOR_EXT4_MAX_EXTENTS];
@@ -321,7 +359,7 @@ vlookup(const struct vendor_ext4 *fs, const uint8_t *inode,
 	if ((vget16(inode) & 0xf000u) != 0x4000u) {
 		return 0u;
 	}
-	if (!vwalk(inode + 40u, 60u, runs,
+	if (!vwalk(fs, inode + 40u, 60u, runs,
 	    GTA4L_TOUCH_VENDOR_EXT4_MAX_EXTENTS, &count)) {
 		return 0u;
 	}
@@ -395,7 +433,7 @@ gta4l_touch_vendor_read_file(const struct gta4l_touch_vendor_io *io,
 		return vfail(reason, (size == 0u) ?
 		    GTA4L_TOUCH_VENDOR_EXT4_FILE : GTA4L_TOUCH_VENDOR_TOO_LARGE);
 	}
-	if (!vwalk(inode + 40u, 60u, runs,
+	if (!vwalk(&fs, inode + 40u, 60u, runs,
 	    GTA4L_TOUCH_VENDOR_EXT4_MAX_EXTENTS, &count)) {
 		return vfail(reason, GTA4L_TOUCH_VENDOR_EXT4_FILE);
 	}
