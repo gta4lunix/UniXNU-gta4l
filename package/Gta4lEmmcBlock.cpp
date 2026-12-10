@@ -12985,12 +12985,11 @@ done:
 		__atomic_store_n(&g_store_owner_us, gta4l_stats_now_us(),
 		    __ATOMIC_RELAXED);
 #endif
-		/* Publish only after the header is resident, so a touch reader
-		 * can never see the owner with no container loaded. */
-		if (touchFirmwareLoad()) {
-			__atomic_store_n(&gta4l_touchfw_owner, this,
-			    __ATOMIC_RELEASE);
-		}
+		/* The owner also serves the vendor reader, so it is published
+		 * even when there is no container; a reader checks
+		 * fwHeaderValid before it uses the container path. */
+		(void)touchFirmwareLoad();
+		__atomic_store_n(&gta4l_touchfw_owner, this, __ATOMIC_RELEASE);
 		(void)logStart();
 		return false;
 	}
