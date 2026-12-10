@@ -1208,10 +1208,16 @@ gta4l_himax_run(void)
 		}
 		if ((PE_parse_boot_argn("gta4l-touch-nt", &nt_enabled,
 		    sizeof(nt_enabled)) == 0) || (nt_enabled == 0u)) {
-			char panel[24];
+			char panel[24] = { 0 };
+			char injected[24] = { 0 };
 
-			if ((gta4l_emmc_touch_firmware_panel(panel,
-			    sizeof(panel)) != 0) &&
+			(void)PE_parse_boot_argn("gta4l-touch-nt-panel",
+			    injected, sizeof(injected));
+			(void)gta4l_emmc_touch_firmware_panel(panel,
+			    sizeof(panel));
+			IOLog("GTA4L-TOUCH: arg='%s' container='%s'\n",
+			    injected, panel);
+			if ((panel[0] != '\0') &&
 			    (strncmp(panel, "nt36523_", 8) == 0)) {
 				(void)gta4l_novatek_run();
 				return;
