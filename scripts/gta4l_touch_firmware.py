@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 
 MAGIC = 0x46543447
-VERSION = 1
+VERSION = 2
 BLOCK = 4096
 WINDOW_BLOCKS = 1024
 WINDOW_BYTES = WINDOW_BLOCKS * BLOCK
@@ -29,7 +29,8 @@ ENTRY_BYTES = NAME_BYTES + 4 + 4 + 32
 HEADER_BYTES = 64
 ENTRIES_OFF = 64
 MAX_ENTRIES = 32
-CRC_BYTES = 60
+CRC_BYTES = BLOCK - 4
+CRC_OFF = BLOCK - 4
 MAX_BLOB = WINDOW_BYTES - BLOCK
 
 # FocalTech has no driver yet; its blobs are not packed until one exists.
@@ -82,6 +83,8 @@ def build(panel, paths):
             raise ValueError(f'{name}: size {len(data)} is out of range')
         if len(data) % BLOCK:
             raise ValueError(f'{name}: size is not a multiple of {BLOCK}')
+        if offset % BLOCK:
+            raise ValueError(f'{name}: offset is not aligned')
         entries.append((name, offset, len(data), hashlib.sha256(data).digest(), data))
         offset += len(data)
         used = offset
@@ -90,13 +93,14 @@ def build(panel, paths):
     struct.pack_into('<IIII', header, 0, MAGIC, VERSION, HEADER_BYTES, len(entries))
     header[16:16 + PANEL_BYTES] = panel.encode().ljust(PANEL_BYTES, b'\0')
     struct.pack_into('<I', header, 40, used)
-    struct.pack_into('<I', header, 44, BLOCK)
-    struct.pack_into('<I', header, 60, crc32(bytes(header[:CRC_BYTES])))
+    struct.pack_into('<I', header, 44, WINDOW_BLOCKS)
     for index, (name, at, length, digest, _) in enumerate(entries):
         slot = ENTRIES_OFF + index * ENTRY_BYTES
         header[slot:slot + NAME_BYTES] = name.encode().ljust(NAME_BYTES, b'\0')
         struct.pack_into('<II', header, slot + NAME_BYTES, at, length)
         header[slot + NAME_BYTES + 8:slot + NAME_BYTES + 8 + 32] = digest
+    # The header block is written last, after the payload range is durable.
+    struct.pack_into('<I', header, CRC_OFF, crc32(bytes(header[:CRC_BYTES])))
 
     image = bytearray(used)
     image[:BLOCK] = header
@@ -113,9 +117,13 @@ def read(image):
     magic, version, header_bytes, count = struct.unpack_from('<IIII', block, 0)
     if magic != MAGIC or version != VERSION or header_bytes != HEADER_BYTES:
         raise ValueError('not a gta4l touch-firmware container')
-    if struct.unpack_from('<I', block, 60)[0] != crc32(block[:CRC_BYTES]):
+    if struct.unpack_from('<I', block, CRC_OFF)[0] != crc32(block[:CRC_BYTES]):
         raise ValueError('header CRC mismatch')
+    if struct.unpack_from('<I', block, 44)[0] != WINDOW_BLOCKS:
+        raise ValueError('unexpected window size')
     used = struct.unpack_from('<I', block, 40)[0]
+    if used % BLOCK or used < BLOCK or used > WINDOW_BLOCKS * BLOCK:
+        raise ValueError('used bytes out of range')
     panel = block[16:16 + PANEL_BYTES].split(b'\0', 1)[0].decode()
     entries = []
     for index in range(count):

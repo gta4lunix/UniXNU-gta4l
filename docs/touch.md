@@ -82,13 +82,18 @@ it:
 - A blob is accepted only when its SHA-256 matches the pinned list in
   `package/Gta4lTouchFirmware.c`. A container cannot introduce firmware this
   build never verified.
-- `gta4l-touch-nt-panel=` is an override. Without it the Novatek driver uses
-  the panel the container names, so one boot image serves every panel.
-- The Himax path keeps its embedded table for panel identity and the
-  `gta4l-touch-panel=` selection, but the blob itself comes from the container
-  when the container carries that panel's file.
-- `GTA4L_NOVATEK_EMBED=1` restores embedded Novatek blobs for development
-  builds. Release images carry none.
+- The container stores the bootloader's full panel token
+  (`nt36523_hlt_auo`, `hx83102e_djn_jdi`). Its controller prefix selects the
+  driver, so one boot image serves both chips; `gta4l-touch-nt-panel=` is an
+  override and the vendor file name drops the prefix.
+- The Himax path keeps its panel table for identity and geometry, but the
+  blob comes from the container. `GTA4L_NOVATEK_EMBED=1` and
+  `GTA4L_HIMAX_EMBED=1` restore embedded blobs for development builds; release
+  images carry no firmware at all.
+- The container is version 2: the CRC covers the whole 4 KiB header including
+  the entry table, the window size is recorded, every blob size must be a
+  multiple of 4 KiB, and the installer writes the payload range before the
+  header block so a power cut leaves no valid header.
 
 The window starts where the Data store ends and ends far below the log
 window; `scripts/test-gta4l-touch-firmware.py` proves the three regions cannot

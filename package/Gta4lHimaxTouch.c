@@ -210,6 +210,7 @@ extern void gta4l_hid_start(void);
 /* Board copy of the touch-firmware container (Gta4lEmmcBlock.cpp). */
 extern int gta4l_emmc_touch_firmware(const char *name,
     const uint8_t **blob, uint32_t *bytes);
+extern int gta4l_emmc_touch_firmware_panel(char *out, size_t size);
 extern volatile int gta4l_hid_state[8];
 extern volatile uint32_t gta4l_hid_driver;
 extern volatile uint32_t native_hid_input_events[8];
@@ -1196,10 +1197,25 @@ gta4l_himax_run(void)
 		/* The Novatek driver owns SE0 and never returns from its poll
 		 * loop, so it runs before the Himax path. The diagnostic token
 		 * keeps the one-line panic report. */
+		/* The installer's container names the fitted panel with its
+		 * controller prefix, so one BOOT image covers both chips. An
+		 * explicit argument still wins, and the diagnostic token above
+		 * keeps its one-line report. */
 		if ((PE_parse_boot_argn("gta4l-touch-nt-hid", &nt_hid,
 		    sizeof(nt_hid)) != 0) && (nt_hid != 0u)) {
 			(void)gta4l_novatek_run();
 			return;
+		}
+		if ((PE_parse_boot_argn("gta4l-touch-nt", &nt_enabled,
+		    sizeof(nt_enabled)) == 0) || (nt_enabled == 0u)) {
+			char panel[24];
+
+			if ((gta4l_emmc_touch_firmware_panel(panel,
+			    sizeof(panel)) != 0) &&
+			    (strncmp(panel, "nt36523_", 8) == 0)) {
+				(void)gta4l_novatek_run();
+				return;
+			}
 		}
 		if ((PE_parse_boot_argn("gta4l-touch-nt", &nt_enabled,
 		    sizeof(nt_enabled)) != 0) && (nt_enabled != 0u) &&

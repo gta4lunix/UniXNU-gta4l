@@ -11,6 +11,7 @@ disk.
 import argparse
 import hashlib
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -149,6 +150,7 @@ int main(int argc, char **argv)
     if (!gta4l_touch_fw_entry_get(image, bytes, 0u, &entry, &reason))
         return 13;
 
+    if (strcmp(header.panel, "hlt_auo") != 0) return 20;
     if (strcmp(argv[2], "synthetic") == 0) {
         if (gta4l_touch_fw_find(image, bytes, "novatek_ts_fw_test.bin",
             &entry, &reason) == 0) return 14;
@@ -218,7 +220,7 @@ def main():
             problems.append(f'synthetic container: harness returned {code}')
 
         mutated = bytearray(image)
-        mutated[60] ^= 0xff
+        mutated[container.CRC_OFF] ^= 0xff
         path = Path(tmp) / 'crc.img'
         path.write_bytes(mutated)
         code = run(binary, path, 'crc')
@@ -227,12 +229,27 @@ def main():
 
         mutated = bytearray(image)
         # offset is a u32 after the name; push its top byte past the window
+        # and repair the CRC so the bounds check itself is what refuses it
         mutated[container.ENTRIES_OFF + container.NAME_BYTES + 3] = 0xff
+        struct.pack_into('<I', mutated, container.CRC_OFF,
+                         container.crc32(bytes(mutated[:container.CRC_BYTES])))
         path = Path(tmp) / 'bounds.img'
         path.write_bytes(mutated)
         code = run(binary, path, 'bounds')
         if code:
             problems.append(f'out-of-window entry: harness returned {code}')
+
+        aligned = bytearray(image)
+        slot = container.ENTRIES_OFF + container.NAME_BYTES + 4
+        struct.pack_into('<I', aligned, slot,
+                         struct.unpack_from('<I', aligned, slot)[0] + 1)
+        struct.pack_into('<I', aligned, container.CRC_OFF,
+                         container.crc32(bytes(aligned[:container.CRC_BYTES])))
+        path = Path(tmp) / 'align.img'
+        path.write_bytes(aligned)
+        code = run(binary, path, 'bounds')
+        if code:
+            problems.append(f'unaligned blob size: harness returned {code}')
 
         real_dir = OUT / 'firmware-novatek'
         himax = OUT / 'firmware-hx83102e' / 'Himax_firmware_djn_jdi.bin'

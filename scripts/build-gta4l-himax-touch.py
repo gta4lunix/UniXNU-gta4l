@@ -15,6 +15,7 @@ It does not flash, boot or access a device.
 """
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -136,12 +137,19 @@ def write_generated_firmware():
         '#include <stdint.h>',
         '',
     ]
+    embed = os.environ.get('GTA4L_HIMAX_EMBED', '0') == '1'
     for token, sha, required in PANELS:
         path = FIRMWARE_DIR / f'Himax_firmware_{token}.bin'
-        if not path.is_file():
-            if required:
+        fw, cid, pv, customer, x, y = IDENTITY.get(token, (0, 0, 0, None, 0, 0))
+        cust = f'"{customer}"' if customer else '0'
+        if not embed or not path.is_file():
+            if embed and required:
                 raise SystemExit(f'{path}: required panel blob is missing')
-            print(f'himax: no blob for {token}; the panel is not embedded')
+            # Release builds name every panel and carry no firmware: the
+            # installer's container supplies the blob, matched by this name.
+            entries.append(f'    X("{token}", "Himax_firmware_{token}.bin", NULL, '
+                           f'0u, {x}u, {y}u, 0x{fw:04x}u, 0x{cid:04x}u, '
+                           f'0x{pv:02x}u, {cust})')
             continue
         data = path.read_bytes()
         if len(data) != FIRMWARE_BYTES:
@@ -159,8 +167,6 @@ def write_generated_firmware():
         lines.append(f'const unsigned int {symbol}_size = {len(data)};')
         lines.append('')
         arrays.append(symbol)
-        fw, cid, pv, customer, x, y = IDENTITY.get(token, (0, 0, 0, None, 0, 0))
-        cust = f'"{customer}"' if customer else '0'
         entries.append(f'    X("{token}", "Himax_firmware_{token}.bin", {symbol}, '
                        f'{len(data)}, {x}u, {y}u, 0x{fw:04x}u, 0x{cid:04x}u, '
                        f'0x{pv:02x}u, {cust})')

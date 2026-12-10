@@ -70,7 +70,8 @@ def preflight(device):
         'set -e; getprop ro.product.device; id -u; '
         f'readlink -f {PARTITION}; blockdev --getsize64 {PARTITION}'
     ).splitlines()
-    if len(checks) != 4 or checks[0] != 'gta4l' or checks[1] != '0':
+    if len(checks) != 4 or checks[0] not in ('gta4l', 'gta4lwifi') or \
+            checks[1] != '0':
         raise RuntimeError('device or root does not match')
     # The partition can end inside a 4 KiB block (the SM-T505N does); the
     # kernel uses floor(sectors / 8) as well.
@@ -177,10 +178,16 @@ def main():
             return 0
         remote = f'{REMOTE_DIR}/touch-fw.img'
         device.push(local, remote)
+        blocks = len(image) // BLOCK
+        # Payload first, header block last: a power cut before the header
+        # leaves the old container (or none), never a header for new bytes.
         device.shell(
             f'set -e; test "$(stat -c %s {remote})" = {len(image)}; '
-            f'dd if={remote} of={partition} bs=4096 seek={slot_block} '
-            f'count={len(image) // BLOCK} conv=fsync status=none; '
+            f'dd if={remote} of={partition} bs=4096 skip=1 '
+            f'seek={slot_block + 1} count={blocks - 1} conv=fsync '
+            f'status=none; sync; '
+            f'dd if={remote} of={partition} bs=4096 skip=0 '
+            f'seek={slot_block} count=1 conv=fsync status=none; '
             f'sync; rm -f {remote}')
         readback = device.shell(
             f'dd if={partition} bs=4096 skip={slot_block} '

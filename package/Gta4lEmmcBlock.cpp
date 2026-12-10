@@ -12962,8 +12962,12 @@ done:
 		__atomic_store_n(&g_store_owner_us, gta4l_stats_now_us(),
 		    __ATOMIC_RELAXED);
 #endif
-		gta4l_touchfw_owner = this;
-		(void)touchFirmwareLoad();
+		/* Publish only after the header is resident, so a touch reader
+		 * can never see the owner with no container loaded. */
+		if (touchFirmwareLoad()) {
+			__atomic_store_n(&gta4l_touchfw_owner, this,
+			    __ATOMIC_RELEASE);
+		}
 		(void)logStart();
 		return false;
 	}
@@ -13865,15 +13869,13 @@ Gta4lEmmcBlock::touchFirmwareLoad(void)
 	if (block == nullptr) {
 		return false;
 	}
-	for (index = 0u; index < GTA4L_TOUCH_FW_SECTORS_PER_BLOCK; index++) {
-		if (gta4l_emmc_read_block(&host, fwPlan.first_lba + index,
-		    block + index * GTA4L_TOUCH_FW_SECTOR_BYTES) !=
-		    GTA4L_EMMC_OK) {
-			IOLog("GTA4L-TOUCHFW: header read failed at lba %llu\n",
-			    (unsigned long long)(fwPlan.first_lba + index));
-			IOFreeAligned(block, GTA4L_TOUCH_FW_BLOCK_BYTES);
-			return false;
-		}
+	/* The verified-root and store readers can already be on the
+	 * controller here, so this read goes through the same gate. */
+	if (!firmwareRead(fwPlan.first_lba, 1u, block)) {
+		IOLog("GTA4L-TOUCHFW: header read failed at lba %llu\n",
+		    (unsigned long long)fwPlan.first_lba);
+		IOFreeAligned(block, GTA4L_TOUCH_FW_BLOCK_BYTES);
+		return false;
 	}
 	if (gta4l_touch_fw_header_parse(block, GTA4L_TOUCH_FW_BLOCK_BYTES,
 	    &header, &reason) == 0) {
@@ -13968,15 +13970,21 @@ extern "C" int
 gta4l_emmc_touch_firmware(const char *name, const uint8_t **blob,
     uint32_t *bytes)
 {
-	return (gta4l_touchfw_owner != nullptr) ?
-	    gta4l_touchfw_owner->touchFirmware(name, blob, bytes) : 0;
+	Gta4lEmmcBlock *owner =
+	    __atomic_load_n(&gta4l_touchfw_owner, __ATOMIC_ACQUIRE);
+
+	return (owner != nullptr) ?
+	    owner->touchFirmware(name, blob, bytes) : 0;
 }
 
 extern "C" int
 gta4l_emmc_touch_firmware_panel(char *out, size_t size)
 {
-	return (gta4l_touchfw_owner != nullptr) ?
-	    gta4l_touchfw_owner->touchFirmwarePanel(out, size) : 0;
+	Gta4lEmmcBlock *owner =
+	    __atomic_load_n(&gta4l_touchfw_owner, __ATOMIC_ACQUIRE);
+
+	return (owner != nullptr) ?
+	    owner->touchFirmwarePanel(out, size) : 0;
 }
 
 unsigned

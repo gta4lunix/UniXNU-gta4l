@@ -957,6 +957,7 @@ nt_panel_for_boot(void)
 {
 	char name[24];
 	char file[GTA4L_TOUCH_FW_NAME_BYTES];
+	const char *panel;
 	const uint8_t *blob = NULL;
 	uint32_t bytes = 0u;
 	uint32_t index;
@@ -966,9 +967,19 @@ nt_panel_for_boot(void)
 	if (!PE_parse_boot_argn(NT_PANEL_ARG, name, sizeof(name))) {
 		(void)gta4l_emmc_touch_firmware_panel(name, sizeof(name));
 	}
-	if (name[0] != '\0') {
+	/* The live token is the bootloader's full name, e.g. nt36523_hlt_auo;
+	 * the vendor file drops the controller prefix. Another controller's
+	 * token is not this driver's panel. */
+	panel = name;
+	if (strncmp(panel, "nt36523_", 8) == 0) {
+		panel += 8;
+	} else if ((strncmp(panel, "hx83102e_", 9) == 0) ||
+	    (strncmp(panel, "ft8201ab_", 9) == 0)) {
+		return NULL;
+	}
+	if (panel[0] != '\0') {
 		written = snprintf(file, sizeof(file), "novatek_ts_fw_%s.bin",
-		    name);
+		    panel);
 		if ((written > 0) && ((unsigned)written < sizeof(file)) &&
 		    (gta4l_emmc_touch_firmware(file, &blob, &bytes) != 0)) {
 			snprintf(nt_active_token, sizeof(nt_active_token), "%s",
@@ -980,7 +991,7 @@ nt_panel_for_boot(void)
 		}
 		for (index = 0u; index < NT_PANEL_COUNT; index++) {
 			if ((nt_panels[index].blob != NULL) &&
-			    (strcmp(nt_panels[index].token, name) == 0)) {
+			    (strcmp(nt_panels[index].token, panel) == 0)) {
 				return &nt_panels[index];
 			}
 		}

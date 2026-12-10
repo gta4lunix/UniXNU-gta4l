@@ -137,9 +137,10 @@ gta4l_touch_fw_header_parse(const uint8_t *block, uint32_t bytes,
 {
 	uint32_t entries;
 	uint32_t used;
+	uint32_t window;
 	uint32_t at;
 	uint32_t end;
-	char panel[GTA4L_TOUCH_FW_NAME_BYTES];
+	char panel[GTA4L_TOUCH_FW_PANEL_BYTES];
 
 	if (reason != 0) {
 		*reason = GTA4L_TOUCH_FW_OK;
@@ -154,6 +155,9 @@ gta4l_touch_fw_header_parse(const uint8_t *block, uint32_t bytes,
 	    (gta4l_touch_fw_get32(block + GTA4L_TOUCH_FW_HEADER_SLOT_VERSION) !=
 	    GTA4L_TOUCH_FW_VERSION)) {
 		return gta4l_touch_fw_fail(reason, GTA4L_TOUCH_FW_BAD_MAGIC);
+	}
+	if (bytes < GTA4L_TOUCH_FW_BLOCK_BYTES) {
+		return gta4l_touch_fw_fail(reason, GTA4L_TOUCH_FW_BOUNDS);
 	}
 	if ((gta4l_touch_fw_get32(block + GTA4L_TOUCH_FW_HEADER_SLOT_BYTES) !=
 	    GTA4L_TOUCH_FW_HEADER_BYTES) ||
@@ -173,14 +177,30 @@ gta4l_touch_fw_header_parse(const uint8_t *block, uint32_t bytes,
 	    (used > GTA4L_TOUCH_FW_WINDOW_BYTES)) {
 		return gta4l_touch_fw_fail(reason, GTA4L_TOUCH_FW_BOUNDS);
 	}
-	memcpy(panel, block + GTA4L_TOUCH_FW_HEADER_SLOT_PANEL,
-	    GTA4L_TOUCH_FW_NAME_BYTES);
-	panel[GTA4L_TOUCH_FW_NAME_BYTES - 1u] = '\0';
+	/* The panel slot is PANEL_BYTES long and is not required to fill it;
+	 * copy at most that many bytes and always terminate. */
+	for (at = 0u; at < GTA4L_TOUCH_FW_PANEL_BYTES - 1u; at++) {
+		panel[at] = (char)block[GTA4L_TOUCH_FW_HEADER_SLOT_PANEL + at];
+		if (panel[at] == '\0') {
+			break;
+		}
+	}
+	panel[at] = '\0';
 	for (at = 0u; at < GTA4L_TOUCH_FW_PANEL_BYTES; at++) {
 		header->panel[at] = panel[at];
 		if (panel[at] == '\0') {
 			break;
 		}
+	}
+	header->panel[GTA4L_TOUCH_FW_PANEL_BYTES - 1u] = '\0';
+	if (header->panel[0] == '\0') {
+		return gta4l_touch_fw_fail(reason, GTA4L_TOUCH_FW_NAME);
+	}
+	window = gta4l_touch_fw_get32(block +
+	    GTA4L_TOUCH_FW_HEADER_SLOT_WINDOW);
+	if (window != GTA4L_TOUCH_FW_WINDOW_BLOCKS ||
+	    (used % GTA4L_TOUCH_FW_BLOCK_BYTES) != 0u) {
+		return gta4l_touch_fw_fail(reason, GTA4L_TOUCH_FW_SIZE);
 	}
 	header->entries = entries;
 	header->used_bytes = used;
@@ -228,6 +248,7 @@ gta4l_touch_fw_entry_get(const uint8_t *block, uint32_t bytes,
 	length = gta4l_touch_fw_get32(slot +
 	    GTA4L_TOUCH_FW_ENTRY_SLOT_BYTES);
 	if ((length == 0u) || (length > GTA4L_TOUCH_FW_MAX_BLOB_BYTES) ||
+	    ((length % GTA4L_TOUCH_FW_BLOCK_BYTES) != 0u) ||
 	    ((offset % GTA4L_TOUCH_FW_BLOCK_BYTES) != 0u) ||
 	    (offset < GTA4L_TOUCH_FW_BLOCK_BYTES) ||
 	    (offset > GTA4L_TOUCH_FW_WINDOW_BYTES) ||
