@@ -84,7 +84,9 @@ it:
   build never verified.
 - The reader looks in the tablet's own `vendor` filesystem first: GPT finds
   `super`, the dynamic-partition metadata maps `vendor`, and a read-only ext4
-  walk opens `/firmware/<name>.bin`. The userdata container is the fallback
+  walk opens `/firmware/<name>.bin`. On the SM-T505N that path alone brings
+  touch up on a stock tablet with no installer and an empty userdata
+  container (3:00 to the lock screen). The userdata container is the fallback
   for a unit without a readable `super`.
 - The container stores the bootloader's full panel token
   (`nt36523_hlt_auo`, `hx83102e_djn_jdi`). Its controller prefix selects the
