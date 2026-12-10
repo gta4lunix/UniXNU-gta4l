@@ -2,6 +2,13 @@
 
 The port reads iPadOS from the tablet's eMMC with a native SDHCI v5 driver.
 The default block device is read-only and Data lives in a RAM seed. Persistent
+A write mode clears the eMMC's reliable-write setting (`EXT_CSD` WR_REL_SET) before
+the first commit. The boot chain leaves it enabled for every partition with a
+one-sector reliable unit, which turns each 4 KiB page slot into eight
+read-modify-writes; `gta4l-store-wrrel=1` keeps it on. The overlay's dual records
+and CRCs already cover a torn slot, which is the failure reliable write would
+protect against.
+
 Data is opt-in: `gta4l-data-persist=3` resumes a private overlay store inside
 userdata, and only the store backend may write. The port never issues CMD25,
 never discards and never switches partitions. The store is hardware-qualified

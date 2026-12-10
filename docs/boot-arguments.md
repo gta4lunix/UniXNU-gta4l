@@ -21,7 +21,7 @@ with another `--diagnostic` never inherits the store.
 | `armcpu-self-ipi=1` | ArmCpu | Each core sends itself SGI 0 in `initCPU` |
 | `armcpu-spi-ipi=1`, `armcpu-spi-ipi-base=536` | ArmCpu | IPIs are software-pended SPIs 536–543, above the board's highest real SPI and clamped to `GICD_TYPER` |
 | `armcpu-clock-probe=1` | ArmCpu | Measure each core's clock (`mhz`, `mhz2` in panic lines) |
-| `gta4l-cpufreq=1` | board | Request the top non-turbo row of both `qcom,cpufreq-hw` domains (1804/2016 MHz) |
+| `gta4l-cpufreq=1` | board | Request the top non-turbo row of both `qcom,cpufreq-hw` domains (1804/2016 MHz). Keep it in every image: dropping it to save command-line bytes stretched the boot from 3:15 to 5:30+ on both units, because the A73 cluster and the CPU rows never come up |
 | `sheng-pmgr=2` | board (`ShengPlatformPower`) | Original-PMGR bridge mode used by every boot |
 | `offline-key-events=1`, `aks=1` | AppleKeyStoreState | Offline key-store events and the software key store |
 | `-no_corpses` | XNU | Do not create crash corpses |
@@ -32,6 +32,7 @@ with another `--diagnostic` never inherits the store.
 | `gta4l-emmc-dma=1` | eMMC block | Use 32-bit ADMA2 for bulk reads and 4 KiB page-slot writes |
 | `gta4l-emmc-root=1` | eMMC block | Mount the verified OS window as root |
 | `gta4l-emmc-ddr52=2` | eMMC block | Switch to DDR52 at 100 MHz and keep it; `1` is the bounded test with revert |
+| `gta4l-store-wrrel=1` | Keep the boot chain's reliable-write setting on the eMMC (every partition, one-sector unit). Default off: the store clears EXT_CSD WR_REL_SET before writing because each 4 KiB commit otherwise becomes eight read-modify-writes |
 | `gta4l-data-persist=3` | RamBlock | Resume the existing fixed 6 GiB Data store; omit it and Data stays volatile (default `0`) |
 | `gta4l-data-canary=2` | board | Read and check the 4 KiB APFS canary after the Data mount |
 | `gta4l-store-verify=0` | board | Skip the per-slot readback; `1` compares every page slot before its record commit |

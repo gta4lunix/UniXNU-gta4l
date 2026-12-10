@@ -13292,6 +13292,32 @@ Gta4lEmmcBlock::storeOpen(uint64_t blocks, uint64_t *firstLba,
 		IOLockUnlock(gate);
 		return 0;
 	}
+	if (ramMode == 2u) {
+		uint32_t reliable = 0u;
+		uint8_t after = 0xffu;
+		int wrRel;
+
+		/* The boot chain leaves reliable write enabled for every
+		 * partition with a one-sector reliable unit: each 4 KiB page
+		 * commit becomes eight read-modify-writes and boot stretches
+		 * by minutes. The overlay protocol already survives a torn
+		 * page slot with dual records and CRCs. */
+		if (!PE_parse_boot_argn("gta4l-store-wrrel", &reliable,
+		    sizeof(reliable)) || (reliable == 0u)) {
+			unsigned before = ext_csd[
+			    GTA4L_EMMC_EXT_CSD_WR_REL_SET_OFF];
+
+			wrRel = gta4l_emmc_set_wr_rel(&host, 0u, &after);
+			if (wrRel == GTA4L_EMMC_OK) {
+				g_store_wr_rel_set = after;
+				IOLog("GTA4L-EMMC STORE: reliable write "
+				    "off (%u -> %u)\n", before, after);
+			} else {
+				IOLog("GTA4L-EMMC STORE: reliable write "
+				    "off failed (%d)\n", wrRel);
+			}
+		}
+	}
 	if (gta4l_emmc_store_pages(blocks, &pages) == 0) {
 		if (why != nullptr) {
 			*why = "size";

@@ -2579,6 +2579,31 @@ gta4l_emmc_width_cmd6(struct gta4l_emmc_host *host, uint32_t code,
 	    GTA4L_EMMC_EXT_CSD_BUS_WIDTH_OFF, code, switch_status);
 }
 
+int
+gta4l_emmc_set_wr_rel(struct gta4l_emmc_host *host, uint8_t value,
+    uint8_t *readback)
+{
+	uint8_t ext_csd[GTA4L_EMMC_EXT_CSD_BYTES];
+	int rc;
+
+	if (host == 0) {
+		return GTA4L_EMMC_ERR_ARG;
+	}
+	rc = gta4l_emmc_switch_byte(host,
+	    GTA4L_EMMC_EXT_CSD_WR_REL_SET_OFF, value, 0);
+	if (rc != GTA4L_EMMC_OK) {
+		return rc;
+	}
+	rc = gta4l_emmc_read_ext_csd(host, ext_csd);
+	if (rc != GTA4L_EMMC_OK) {
+		return rc;
+	}
+	if (readback != 0) {
+		*readback = ext_csd[GTA4L_EMMC_EXT_CSD_WR_REL_SET_OFF];
+	}
+	return GTA4L_EMMC_OK;
+}
+
 /* Restore the card and host after a failed width verification. The card may
  * or may not have accepted the CMD6, so try the restore command while the
  * host still drives the attempted width, then fall back to the previous host
