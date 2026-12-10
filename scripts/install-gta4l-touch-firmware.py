@@ -24,8 +24,12 @@ import sys
 import tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'scripts'))
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+# Standalone use (both files extracted from the zip) imports the sibling
+# module; in the repository it lives under scripts/.
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE / 'scripts'))
 
 import gta4l_touch_firmware as container  # noqa: E402
 
