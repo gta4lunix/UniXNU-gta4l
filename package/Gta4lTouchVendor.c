@@ -1,0 +1,460 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+//
+// Read-only walk from the Android dynamic-partition metadata to a file in
+// /firmware on the vendor filesystem. See Gta4lTouchVendor.h.
+
+#include "Gta4lTouchVendor.h"
+
+#include <string.h>
+
+struct vendor_ext4 {
+	struct gta4l_touch_vendor_io io;
+	uint64_t first_sector;
+	uint32_t block_size;
+	uint32_t sectors_per_block;
+	uint32_t inode_size;
+	uint32_t inodes_per_group;
+	uint32_t first_data_block;
+	uint32_t desc_size;
+	uint64_t inode_table_block;
+};
+
+struct extent_run {
+	uint64_t logical;
+	uint64_t physical;
+	uint64_t blocks;
+};
+
+static uint16_t
+vget16(const uint8_t *p)
+{
+	return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t
+vget32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+	    ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t
+vget64(const uint8_t *p)
+{
+	return (uint64_t)vget32(p) | ((uint64_t)vget32(p + 4) << 32);
+}
+
+static int
+vfail(uint32_t *reason, uint32_t value)
+{
+	if (reason != 0) {
+		*reason = value;
+	}
+	return 0;
+}
+
+static int
+vread(const struct vendor_ext4 *fs, uint64_t sector, uint32_t sectors,
+    void *destination)
+{
+	if ((fs->io.read == 0) ||
+	    (fs->io.read(fs->io.context, fs->first_sector + sector, sectors,
+	    destination) == 0)) {
+		return 0;
+	}
+	return 1;
+}
+
+static int
+vread_block(const struct vendor_ext4 *fs, uint64_t block, void *destination)
+{
+	if (block > (UINT64_MAX - fs->first_sector) / fs->sectors_per_block) {
+		return 0;
+	}
+	return vread(fs, block * fs->sectors_per_block, fs->sectors_per_block,
+	    destination);
+}
+
+int
+gta4l_touch_vendor_find_partition(const uint8_t *metadata, uint32_t bytes,
+    uint64_t super_first_sector, uint64_t super_sectors, const char *name,
+    struct gta4l_touch_vendor_extent *extent, uint32_t *reason)
+{
+	uint32_t tables;
+	uint32_t part_off, part_num, part_size;
+	uint32_t extent_off, extent_num, extent_size;
+	uint32_t index;
+
+	if (reason != 0) {
+		*reason = GTA4L_TOUCH_VENDOR_OK;
+	}
+	if ((metadata == 0) || (name == 0) || (extent == 0) ||
+	    (bytes < GTA4L_TOUCH_VENDOR_LP_HEADER)) {
+		return vfail(reason, GTA4L_TOUCH_VENDOR_BAD_ARGUMENT);
+	}
+	if ((vget32(metadata) != GTA4L_TOUCH_VENDOR_LP_MAGIC) ||
+	    (vget16(metadata + 4) != 10u) ||
+	    (vget32(metadata + 8) != GTA4L_TOUCH_VENDOR_LP_HEADER)) {
+		return vfail(reason, GTA4L_TOUCH_VENDOR_BAD_LP_MAGIC);
+	}
+	tables = vget32(metadata + GTA4L_TOUCH_VENDOR_LP_TABLES_SIZE_OFF);
+	if ((tables == 0u) || (tables > GTA4L_TOUCH_VENDOR_BLOCK_BYTES -
+	    GTA4L_TOUCH_VENDOR_LP_HEADER)) {
+		return vfail(reason, GTA4L_TOUCH_VENDOR_LP_BOUNDS);
+	}
+	/* Descriptors are (offset, entries, size) relative to the tables. */
+	part_off = vget32(metadata + GTA4L_TOUCH_VENDOR_LP_DESCRIPTORS);
+	part_num = vget32(metadata + GTA4L_TOUCH_VENDOR_LP_DESCRIPTORS + 4);
+	part_size = vget32(metadata + GTA4L_TOUCH_VENDOR_LP_DESCRIPTORS + 8);
+	extent_off = vget32(metadata + GTA4L_TOUCH_VENDOR_LP_DESCRIPTORS + 12);
+	extent_num = vget32(metadata + GTA4L_TOUCH_VENDOR_LP_DESCRIPTORS + 16);
+	extent_size = vget32(metadata + GTA4L_TOUCH_VENDOR_LP_DESCRIPTORS + 20);
+	if ((part_size != GTA4L_TOUCH_VENDOR_LP_PART_ENTRY) ||
+	    (extent_size != GTA4L_TOUCH_VENDOR_LP_EXTENT_ENTRY) ||
+	    (part_num == 0u) || (part_num > tables / part_size) ||
+	    (part_off > tables) ||
+	    (part_num * part_size > tables - part_off) ||
+	    (extent_num == 0u) || (extent_num > tables / extent_size) ||
+	    (extent_off > tables) ||
+	    (extent_num * extent_size > tables - extent_off)) {
+		return vfail(reason, GTA4L_TOUCH_VENDOR_LP_BOUNDS);
+	}
+	for (index = 0u; index < part_num; index++) {
+		const uint8_t *part = metadata + GTA4L_TOUCH_VENDOR_LP_HEADER +
+		    part_off + index * part_size;
+		uint32_t first_extent = vget32(part + 40);
+		uint32_t count = vget32(part + 44);
+
+		if (strncmp((const char *)part, name, 36) != 0) {
+			continue;
+		}
+		if ((count != 1u) || (first_extent >= extent_num)) {
+			return vfail(reason, GTA4L_TOUCH_VENDOR_LP_BOUNDS);
+		}
+		{
+			const uint8_t *run = metadata +
+			    GTA4L_TOUCH_VENDOR_LP_HEADER + extent_off +
+			    first_extent * extent_size;
+			uint64_t sectors = vget64(run);
+			uint32_t type = vget32(run + 8);
+			uint64_t at = vget64(run + 12);
+
+			if ((type != 0u) || (sectors == 0u) ||
+			    (sectors > super_sectors) ||
+			    (at > super_sectors) ||
+			    (sectors > super_sectors - at)) {
+				return vfail(reason,
+				    GTA4L_TOUCH_VENDOR_LP_BOUNDS);
+			}
+			extent->first_sector = super_first_sector + at;
+			extent->sectors = sectors;
+			return 1;
+		}
+	}
+	return vfail(reason, GTA4L_TOUCH_VENDOR_LP_NO_VENDOR);
+}
+
+static int
+vopen(struct vendor_ext4 *fs, const struct gta4l_touch_vendor_io *io,
+    const struct gta4l_touch_vendor_extent *vendor, uint32_t *reason)
+{
+	uint8_t block[GTA4L_TOUCH_VENDOR_BLOCK_BYTES];
+	const uint8_t *sb = block + GTA4L_TOUCH_VENDOR_EXT4_SUPER_OFF;
+	uint8_t desc_block[GTA4L_TOUCH_VENDOR_BLOCK_BYTES];
+	uint32_t log_block;
+	uint32_t incompat;
+
+	if ((io == 0) || (io->read == 0) || (vendor == 0) || (fs == 0)) {
+		return vfail(reason, GTA4L_TOUCH_VENDOR_BAD_ARGUMENT);
+	}
+	memset(fs, 0, sizeof(*fs));
+	fs->io = *io;
+	fs->first_sector = vendor->first_sector;
+	if (!vread(fs, 0u, 8u, block)) {
+		return vfail(reason, GTA4L_TOUCH_VENDOR_IO);
+	}
+	if (vget16(sb + 56u) != GTA4L_TOUCH_VENDOR_EXT4_MAGIC) {
+		return vfail(reason, GTA4L_TOUCH_VENDOR_BAD_EXT4_MAGIC);
+	}
+	log_block = vget32(sb + 24u);
+	if (log_block > 2u) {
+		return vfail(reason, GTA4L_TOUCH_VENDOR_BAD_EXT4_MAGIC);
+	}
+	fs->block_size = 1024u << log_block;
+	fs->sectors_per_block = fs->block_size / 512u;
+	fs->first_data_block = vget32(sb + 20u);
+	fs->inodes_per_group = vget32(sb + 40u);
+	fs->inode_size = vget16(sb + 88u);
+	if (fs->inode_size < 128u) {
+		fs->inode_size = 128u;
+	}
+	incompat = vget32(sb + 96u);
+	fs->desc_size = 32u;
+	if (incompat & 0x80u) {
+		uint32_t desc = vget16(sb + 254u);
+
+		if ((desc >= 64u) && (desc <= fs->block_size)) {
+			fs->desc_size = desc;
+		}
+	}
+	if ((fs->block_size != 4096u) || (fs->inodes_per_group == 0u) ||
+	    (fs->inode_size > fs->block_size)) {
+		return vfail(reason, GTA4L_TOUCH_VENDOR_BAD_EXT4_MAGIC);
+	}
+	if (!vread_block(fs, fs->first_data_block + 1u, desc_block)) {
+		return vfail(reason, GTA4L_TOUCH_VENDOR_IO);
+	}
+	fs->inode_table_block = vget32(desc_block + 8u);
+	if ((incompat & 0x80u) && (fs->desc_size >= 64u)) {
+		fs->inode_table_block |= (uint64_t)vget32(desc_block + 40u) << 32;
+	}
+	if (fs->inode_table_block == 0u) {
+		return vfail(reason, GTA4L_TOUCH_VENDOR_EXT4_INODE);
+	}
+	return 1;
+}
+
+static int
+vwalk(const struct vendor_ext4 *fs, const uint8_t *node, uint32_t node_bytes,
+    uint32_t depth, struct extent_run *runs, uint32_t capacity,
+    uint32_t *count)
+{
+	uint16_t entries;
+	uint16_t max;
+	uint16_t tree_depth;
+	uint32_t index;
+
+	if ((node_bytes < 12u) ||
+	    (vget16(node) != GTA4L_TOUCH_VENDOR_EXT4_EXTENT_MAGIC)) {
+		return 0;
+	}
+	entries = vget16(node + 2u);
+	max = vget16(node + 4u);
+	tree_depth = vget16(node + 6u);
+	if ((tree_depth != depth) || (tree_depth > 3u) || (entries > max) ||
+	    (entries > (node_bytes - 12u) / 12u)) {
+		return 0;
+	}
+	for (index = 0; index < entries; index++) {
+		const uint8_t *e = node + 12u + index * 12u;
+
+		if (tree_depth == 0u) {
+			uint64_t logical = vget32(e);
+			uint64_t length = vget16(e + 4u) & 0x7fffu;
+			uint64_t high = vget16(e + 6u);
+			uint64_t low = vget32(e + 8u);
+
+			if ((length == 0u) || (*count >= capacity)) {
+				return 0;
+			}
+			runs[*count].logical = logical;
+			runs[*count].physical = (high << 32) | low;
+			runs[*count].blocks = length;
+			(*count)++;
+		} else {
+			uint8_t child[GTA4L_TOUCH_VENDOR_BLOCK_BYTES];
+			uint64_t block = ((uint64_t)vget16(e + 8u) << 32) |
+			    vget32(e + 4u);
+
+			if (!vread_block(fs, block, child) ||
+			    !vwalk(fs, child, fs->block_size, tree_depth - 1u,
+			    runs, capacity, count)) {
+				return 0;
+			}
+		}
+	}
+	return 1;
+}
+
+static int
+vinode(const struct vendor_ext4 *fs, uint32_t number, uint8_t *record)
+{
+	uint8_t block[GTA4L_TOUCH_VENDOR_BLOCK_BYTES];
+	uint64_t offset;
+	uint64_t at;
+	uint32_t within;
+
+	if ((number == 0u) || (fs->inode_size > sizeof(block))) {
+		return 0;
+	}
+	offset = (uint64_t)(number - 1u) * fs->inode_size;
+	at = offset / fs->block_size;
+	within = (uint32_t)(offset % fs->block_size);
+	if (within + fs->inode_size > fs->block_size) {
+		return 0;
+	}
+	if (!vread_block(fs, fs->inode_table_block + at, block)) {
+		return 0;
+	}
+	memcpy(record, block + within, fs->inode_size);
+	return 1;
+}
+
+/* Scan one linear directory block for `name`. */
+static uint32_t
+vlookup_block(const uint8_t *block, uint32_t bytes, const char *name)
+{
+	uint32_t at = 0u;
+	uint32_t name_bytes = (uint32_t)strlen(name);
+
+	while (at + 8u <= bytes) {
+		uint32_t inode = vget32(block + at);
+		uint16_t rec_len = vget16(block + at + 4u);
+		uint8_t name_len = block[at + 6u];
+
+		if ((rec_len < 8u) || ((rec_len & 3u) != 0u) ||
+		    (at + rec_len > bytes)) {
+			return 0u;
+		}
+		if ((inode != 0u) && (name_len == name_bytes) &&
+		    (8u + (uint32_t)name_len <= rec_len) &&
+		    (memcmp(block + at + 8u, name, name_bytes) == 0)) {
+			return inode;
+		}
+		at += rec_len;
+	}
+	return 0u;
+}
+
+static uint32_t
+vlookup(const struct vendor_ext4 *fs, const uint8_t *inode,
+    const char *name)
+{
+	struct extent_run runs[GTA4L_TOUCH_VENDOR_EXT4_MAX_EXTENTS];
+	uint32_t count = 0u;
+	uint32_t index;
+	uint8_t block[GTA4L_TOUCH_VENDOR_BLOCK_BYTES];
+
+	if ((vget16(inode) & 0xf000u) != 0x4000u) {
+		return 0u;
+	}
+	if (!vwalk(fs, inode + 40u, 60u, 0u, runs,
+	    GTA4L_TOUCH_VENDOR_EXT4_MAX_EXTENTS, &count)) {
+		return 0u;
+	}
+	for (index = 0u; index < count; index++) {
+		uint64_t n;
+
+		for (n = 0u; n < runs[index].blocks; n++) {
+			uint32_t found;
+
+			if (!vread_block(fs, runs[index].physical + n, block)) {
+				return 0u;
+			}
+			found = vlookup_block(block, fs->block_size, name);
+			if (found != 0u) {
+				return found;
+			}
+		}
+	}
+	return 0u;
+}
+
+int
+gta4l_touch_vendor_read_file(const struct gta4l_touch_vendor_io *io,
+    const struct gta4l_touch_vendor_extent *vendor, const char *name,
+    uint8_t *destination, uint32_t capacity, uint32_t *bytes,
+    uint32_t *reason)
+{
+	struct vendor_ext4 fs;
+	struct extent_run runs[GTA4L_TOUCH_VENDOR_EXT4_MAX_EXTENTS];
+	uint8_t inode[256];
+	uint32_t count = 0u;
+	uint32_t firmware;
+	uint32_t file;
+	uint64_t size;
+	uint32_t index;
+
+	if (reason != 0) {
+		*reason = GTA4L_TOUCH_VENDOR_OK;
+	}
+	if ((name == 0) || (destination == 0) || (bytes == 0) ||
+	    (name[0] == '\0')) {
+		return vfail(reason, GTA4L_TOUCH_VENDOR_BAD_ARGUMENT);
+	}
+	if (!vopen(&fs, io, vendor, reason)) {
+		return 0;
+	}
+	if (!vinode(&fs, GTA4L_TOUCH_VENDOR_EXT4_ROOT_INODE, inode)) {
+		return vfail(reason, GTA4L_TOUCH_VENDOR_EXT4_INODE);
+	}
+	firmware = vlookup(&fs, inode, "firmware");
+	if (firmware == 0u) {
+		return vfail(reason, GTA4L_TOUCH_VENDOR_EXT4_DIR);
+	}
+	if (!vinode(&fs, firmware, inode)) {
+		return vfail(reason, GTA4L_TOUCH_VENDOR_EXT4_INODE);
+	}
+	file = vlookup(&fs, inode, name);
+	if (file == 0u) {
+		return vfail(reason, GTA4L_TOUCH_VENDOR_NOT_FOUND);
+	}
+	if (!vinode(&fs, file, inode)) {
+		return vfail(reason, GTA4L_TOUCH_VENDOR_EXT4_INODE);
+	}
+	if (((vget16(inode) & 0xf000u) != 0x8000u)) {
+		return vfail(reason, GTA4L_TOUCH_VENDOR_EXT4_FILE);
+	}
+	size = vget32(inode + 4u) | ((uint64_t)vget32(inode + 108u) << 32);
+	if ((size == 0u) || (size > capacity) ||
+	    (size > GTA4L_TOUCH_VENDOR_EXT4_MAX_FILE_BYTES)) {
+		return vfail(reason, (size == 0u) ?
+		    GTA4L_TOUCH_VENDOR_EXT4_FILE : GTA4L_TOUCH_VENDOR_TOO_LARGE);
+	}
+	if (!vwalk(&fs, inode + 40u, 60u, 0u, runs,
+	    GTA4L_TOUCH_VENDOR_EXT4_MAX_EXTENTS, &count)) {
+		return vfail(reason, GTA4L_TOUCH_VENDOR_EXT4_FILE);
+	}
+	for (index = 0u; index < count; index++) {
+		uint64_t at = runs[index].logical * fs.block_size;
+		uint64_t run = runs[index].blocks * fs.block_size;
+		uint64_t left = (at < size) ? size - at : 0u;
+
+		if (run > left) {
+			run = left;
+		}
+		if ((run == 0u) || ((run % 512u) != 0u)) {
+			continue;
+		}
+		if (!vread(&fs,
+		    runs[index].physical * fs.sectors_per_block,
+		    (uint32_t)(run / 512u), destination + at)) {
+			return vfail(reason, GTA4L_TOUCH_VENDOR_IO);
+		}
+	}
+	*bytes = (uint32_t)size;
+	return 1;
+}
+
+const char *
+gta4l_touch_vendor_reason_string(uint32_t reason)
+{
+	switch (reason) {
+	case GTA4L_TOUCH_VENDOR_OK:
+		return "ok";
+	case GTA4L_TOUCH_VENDOR_BAD_ARGUMENT:
+		return "argument";
+	case GTA4L_TOUCH_VENDOR_IO:
+		return "io";
+	case GTA4L_TOUCH_VENDOR_BAD_LP_MAGIC:
+		return "lp magic";
+	case GTA4L_TOUCH_VENDOR_LP_BOUNDS:
+		return "lp bounds";
+	case GTA4L_TOUCH_VENDOR_LP_NO_VENDOR:
+		return "no vendor";
+	case GTA4L_TOUCH_VENDOR_BAD_EXT4_MAGIC:
+		return "ext4 magic";
+	case GTA4L_TOUCH_VENDOR_EXT4_INODE:
+		return "ext4 inode";
+	case GTA4L_TOUCH_VENDOR_EXT4_DIR:
+		return "ext4 dir";
+	case GTA4L_TOUCH_VENDOR_EXT4_FILE:
+		return "ext4 file";
+	case GTA4L_TOUCH_VENDOR_TOO_LARGE:
+		return "too large";
+	case GTA4L_TOUCH_VENDOR_NOT_FOUND:
+		return "not found";
+	default:
+		return "unknown";
+	}
+}

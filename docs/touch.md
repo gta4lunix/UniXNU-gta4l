@@ -82,6 +82,10 @@ it:
 - A blob is accepted only when its SHA-256 matches the pinned list in
   `package/Gta4lTouchFirmware.c`. A container cannot introduce firmware this
   build never verified.
+- The reader looks in the tablet's own `vendor` filesystem first: GPT finds
+  `super`, the dynamic-partition metadata maps `vendor`, and a read-only ext4
+  walk opens `/firmware/<name>.bin`. The userdata container is the fallback
+  for a unit without a readable `super`.
 - The container stores the bootloader's full panel token
   (`nt36523_hlt_auo`, `hx83102e_djn_jdi`). Its controller prefix selects the
   driver, so one boot image serves both chips; `gta4l-touch-nt-panel=` is an

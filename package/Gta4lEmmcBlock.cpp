@@ -41,6 +41,7 @@
 #include "Gta4lEmmcStore.h"
 #include "Gta4lLogRing.h"
 #include "Gta4lTouchFirmware.h"
+#include "Gta4lTouchVendor.h"
 
 static void gta4l_window_parent(const char *label, uint64_t lba,
     uint32_t nblks, int verify, int error);
@@ -1289,6 +1290,8 @@ public:
 	bool firmwareRead(uint64_t firstLba, uint32_t blocks, void *destination);
 	int touchFirmware(const char *name, const uint8_t **blob,
 	    uint32_t *bytes);
+	int vendorFirmware(const char *name, const uint8_t **blob,
+	    uint32_t *bytes);
 	int touchFirmwarePanel(char *out, size_t size);
 
 	/* Opt-in raw log window in userdata's tail reserve (gta4l-log=1). */
@@ -1577,6 +1580,11 @@ private:
 	uint64_t userdataFirstLba = 0;
 	uint64_t userdataBlocks = 0;
 	bool userdataValid = false;
+	/* super and vendor, from the same GPT; the touch firmware reader uses
+	 * them when userdata holds no container. */
+	uint64_t superFirstLba = 0;
+	uint64_t superSectors = 0;
+	bool superValid = false;
 	/* gta4l-emmc-gpt-line=1 leaves the windows path after discovery so a
 	 * later diagnostic can report the bounds without a panic here. */
 	bool gptLineExit = false;
@@ -12333,6 +12341,21 @@ Gta4lEmmcBlock::discoverUserdata(void)
 	IOLog("GTA4L-EMMC GPT: userdata=%llu+%llu slots=%u used=%u\n",
 	    (unsigned long long)userdataFirstLba,
 	    (unsigned long long)userdataBlocks, gpt->slots, gpt->used);
+	/* The touch reader also needs super; a unit without it simply keeps
+	 * the userdata container as its firmware source. */
+	superValid = false;
+	bzero(&match, sizeof(match));
+	if (gta4l_emmc_block_gpt_find_named(gpt, "super", &match,
+	    &matches) && (matches == 1u) && (match.size != 0u) &&
+	    ((match.base % GTA4L_EMMC_STORE_BLOCK_BYTES) == 0u) &&
+	    ((match.size % GTA4L_EMMC_STORE_SECTOR_BYTES) == 0u)) {
+		superFirstLba = match.base / GTA4L_EMMC_STORE_SECTOR_BYTES;
+		superSectors = match.size / GTA4L_EMMC_STORE_SECTOR_BYTES;
+		superValid = true;
+		IOLog("GTA4L-TOUCHFW: super=%llu+%llu sectors\n",
+		    (unsigned long long)superFirstLba,
+		    (unsigned long long)superSectors);
+	}
 	result = true;
 out:
 	if (array != nullptr) {
@@ -13872,6 +13895,88 @@ Gta4lEmmcBlock::touchFirmwareLoad(void)
 	return true;
 }
 
+static int
+gta4l_vendor_io_read(void *context, uint64_t firstSector, uint32_t sectors,
+    void *destination)
+{
+	Gta4lEmmcBlock *owner = (Gta4lEmmcBlock *)context;
+
+	if ((owner == nullptr) ||
+	    ((firstSector % GTA4L_TOUCH_FW_SECTORS_PER_BLOCK) != 0u) ||
+	    (sectors == 0u) ||
+	    ((sectors % GTA4L_TOUCH_FW_SECTORS_PER_BLOCK) != 0u)) {
+		return 0;
+	}
+	return owner->firmwareRead(firstSector,
+	    sectors / GTA4L_TOUCH_FW_SECTORS_PER_BLOCK, destination) ? 1 : 0;
+}
+
+int
+Gta4lEmmcBlock::vendorFirmware(const char *name, const uint8_t **blob,
+    uint32_t *bytes)
+{
+	struct gta4l_touch_vendor_io io;
+	struct gta4l_touch_vendor_extent vendor;
+	struct gta4l_emmc_bulk_sha_ctx sha;
+	uint8_t metadata[GTA4L_TOUCH_FW_BLOCK_BYTES];
+	uint8_t digest[32];
+	uint8_t *buffer;
+	uint32_t reason = GTA4L_TOUCH_VENDOR_OK;
+	uint32_t got = 0u;
+
+	if ((name == nullptr) || (blob == nullptr) || (bytes == nullptr) ||
+	    !superValid) {
+		return 0;
+	}
+	if (!firmwareRead(superFirstLba +
+	    GTA4L_TOUCH_VENDOR_LP_OFFSET / GTA4L_TOUCH_FW_SECTOR_BYTES,
+	    1u, metadata)) {
+		IOLog("GTA4L-TOUCHFW: vendor metadata read failed\n");
+		return 0;
+	}
+	if (!gta4l_touch_vendor_find_partition(metadata,
+	    GTA4L_TOUCH_FW_BLOCK_BYTES, superFirstLba, superSectors,
+	    "vendor", &vendor, &reason)) {
+		IOLog("GTA4L-TOUCHFW: vendor partition: %s\n",
+		    gta4l_touch_vendor_reason_string(reason));
+		return 0;
+	}
+	io.context = this;
+	io.read = gta4l_vendor_io_read;
+	buffer = (uint8_t *)IOMallocAligned(
+	    GTA4L_TOUCH_VENDOR_EXT4_MAX_FILE_BYTES, PAGE_SIZE);
+	if (buffer == nullptr) {
+		return 0;
+	}
+	if (!gta4l_touch_vendor_read_file(&io, &vendor, name, buffer,
+	    GTA4L_TOUCH_VENDOR_EXT4_MAX_FILE_BYTES, &got, &reason)) {
+		IOFreeAligned(buffer, GTA4L_TOUCH_VENDOR_EXT4_MAX_FILE_BYTES);
+		if (reason != GTA4L_TOUCH_VENDOR_NOT_FOUND) {
+			IOLog("GTA4L-TOUCHFW: vendor %s: %s\n", name,
+			    gta4l_touch_vendor_reason_string(reason));
+		}
+		return 0;
+	}
+	gta4l_emmc_bulk_sha_init(&sha);
+	gta4l_emmc_bulk_sha_update(&sha, buffer, got);
+	gta4l_emmc_bulk_sha_final(&sha, digest);
+	if (gta4l_touch_fw_hash_pinned(name, digest) == 0) {
+		IOLog("GTA4L-TOUCHFW: %s from vendor: %s\n", name,
+		    gta4l_touch_fw_reason_string(GTA4L_TOUCH_FW_UNPINNED));
+		IOFreeAligned(buffer, GTA4L_TOUCH_VENDOR_EXT4_MAX_FILE_BYTES);
+		return 0;
+	}
+	if (fwBlob != nullptr) {
+		IOFreeAligned(fwBlob, fwBlobBytes);
+	}
+	fwBlob = buffer;
+	fwBlobBytes = got;
+	*blob = fwBlob;
+	*bytes = fwBlobBytes;
+	IOLog("GTA4L-TOUCHFW: %s from vendor bytes=%u\n", name, got);
+	return 1;
+}
+
 int
 Gta4lEmmcBlock::touchFirmware(const char *name, const uint8_t **blob,
     uint32_t *bytes)
@@ -13882,8 +13987,15 @@ Gta4lEmmcBlock::touchFirmware(const char *name, const uint8_t **blob,
 	uint8_t *buffer;
 	uint32_t reason = GTA4L_TOUCH_FW_OK;
 
-	if ((name == nullptr) || (blob == nullptr) || (bytes == nullptr) ||
-	    !fwHeaderValid || (fwHeaderBlock == nullptr)) {
+	if ((name == nullptr) || (blob == nullptr) || (bytes == nullptr)) {
+		return 0;
+	}
+	/* The live vendor partition wins; the userdata container is the
+	 * fallback for a tablet without a readable super. */
+	if (vendorFirmware(name, blob, bytes) != 0) {
+		return 1;
+	}
+	if (!fwHeaderValid || (fwHeaderBlock == nullptr)) {
 		return 0;
 	}
 	if (gta4l_touch_fw_find(fwHeaderBlock, GTA4L_TOUCH_FW_BLOCK_BYTES,
