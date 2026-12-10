@@ -845,13 +845,6 @@ int gta4l_emmc_write_sector(struct gta4l_emmc_host *host, uint32_t lba,
 int gta4l_emmc_write_blocks(struct gta4l_emmc_host *host, uint32_t lba,
     uint32_t blocks, const void *buffer);
 
-/* Write EXT_CSD WR_REL_SET and read it back. The boot chain on this board
- * enables reliable write for every partition with a one-sector reliable
- * unit, which turns each 4 KiB store write into eight read-modify-writes.
- * Disabling it is what the store's own torn-write protocol assumes. */
-int gta4l_emmc_set_wr_rel(struct gta4l_emmc_host *host, uint8_t value,
-    uint8_t *readback);
-
 /* Open-ended multi-block PIO read with an explicit CMD12 stop. `count` is
  * the number of 512-byte blocks; `buffer` must hold count * 512 bytes. */
 int gta4l_emmc_read_multi(struct gta4l_emmc_host *host, uint64_t start_lba,

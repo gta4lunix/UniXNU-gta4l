@@ -32,7 +32,6 @@ with another `--diagnostic` never inherits the store.
 | `gta4l-emmc-dma=1` | eMMC block | Use 32-bit ADMA2 for bulk reads and 4 KiB page-slot writes |
 | `gta4l-emmc-root=1` | eMMC block | Mount the verified OS window as root |
 | `gta4l-emmc-ddr52=2` | eMMC block | Switch to DDR52 at 100 MHz and keep it; `1` is the bounded test with revert |
-| `gta4l-store-wrrel=1` | Keep the boot chain's reliable-write setting on the eMMC (every partition, one-sector unit). Default off: the store clears EXT_CSD WR_REL_SET before writing because each 4 KiB commit otherwise becomes eight read-modify-writes |
 | `gta4l-data-persist=3` | RamBlock | Resume the existing fixed 6 GiB Data store; omit it and Data stays volatile (default `0`) |
 | `gta4l-data-canary=2` | board | Read and check the 4 KiB APFS canary after the Data mount |
 | `gta4l-store-verify=0` | board | Skip the per-slot readback; `1` compares every page slot before its record commit |

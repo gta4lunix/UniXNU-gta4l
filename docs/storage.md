@@ -2,12 +2,11 @@
 
 The port reads iPadOS from the tablet's eMMC with a native SDHCI v5 driver.
 The default block device is read-only and Data lives in a RAM seed. Persistent
-A write mode clears the eMMC's reliable-write setting (`EXT_CSD` WR_REL_SET) before
-the first commit. The boot chain leaves it enabled for every partition with a
-one-sector reliable unit, which turns each 4 KiB page slot into eight
-read-modify-writes; `gta4l-store-wrrel=1` keeps it on. The overlay's dual records
-and CRCs already cover a torn slot, which is the failure reliable write would
-protect against.
+The boot chain leaves reliable write enabled for every partition with a
+one-sector unit (`EXT_CSD` WR_REL_SET 31). A CMD6 write of zero is refused by
+this card with an R1 error (`GTA4L_EMMC_ERR_CARD_STATUS`, measured 2026-12-10),
+so the store keeps the boot chain's setting. Boot time is not write-bound: with
+`gta4l-cpufreq=1` restored the SM-T505N boots in 3:15.
 
 Data is opt-in: `gta4l-data-persist=3` resumes a private overlay store inside
 userdata, and only the store backend may write. The port never issues CMD25,
