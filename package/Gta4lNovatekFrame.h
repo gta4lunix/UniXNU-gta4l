@@ -25,22 +25,10 @@ struct gta4l_novatek_contact {
 	uint16_t pressure;
 };
 
-/* 1 when the trailing byte is the two's complement of the first 64. */
-static inline int
-gta4l_novatek_frame_checksum(const uint8_t *data)
-{
-	uint32_t sum = 0u;
-	uint32_t at;
-
-	for (at = 0u; at + 1u < GTA4L_NOVATEK_FRAME_BYTES; at++) {
-		sum += data[at];
-	}
-	return (((~sum + 1u) & 0xffu) == data[GTA4L_NOVATEK_FRAME_BYTES - 1u]) ?
-	    1 : 0;
-}
-
-/* Decode one frame into `out`. Returns the contact count; 0 when the
- * checksum fails, every finger is up, or a record is out of range. */
+/* Decode one frame into `out`. Returns the contact count; 0 when every
+ * finger is up or a record is out of range. The trailing byte is not a
+ * usable checksum on this firmware (a hardware frame with a valid contact
+ * does not match the two's complement rule), so it is not inspected. */
 static inline uint32_t
 gta4l_novatek_frame_decode(const uint8_t *data,
     struct gta4l_novatek_contact *out, uint32_t max,
@@ -49,9 +37,6 @@ gta4l_novatek_frame_decode(const uint8_t *data,
 	uint32_t count = 0u;
 	uint32_t at;
 
-	if (gta4l_novatek_frame_checksum(data) == 0) {
-		return 0u;
-	}
 	for (at = 0u; at < GTA4L_NOVATEK_MAX_FINGERS; at++) {
 		const uint8_t *p = data + at * GTA4L_NOVATEK_FINGER_BYTES;
 		uint32_t id = p[0] >> 3;

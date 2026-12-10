@@ -69,9 +69,11 @@ int main(void)
         out[1].major != 9 || out[1].pressure != 0x134)
         return 3;
 
+    /* The trailing byte is not a usable checksum on this firmware: a
+     * corrupted one never drops a valid contact. */
     data[GTA4L_NOVATEK_FRAME_BYTES - 1] ^= 0xff;
     if (gta4l_novatek_frame_decode(data, out, GTA4L_NOVATEK_MAX_FINGERS,
-        1200, 2000) != 0)
+        1200, 2000) != 2)
         return 4;
     seal(data);
 
@@ -124,7 +126,7 @@ EXPECTED = {
     'crc-enable': 'value |= 0x80u;',
     'fw-crc-cmd': 'NT_CMD_FW_CRC_ENABLE 0xaeu',
     'reset-state': 'NT_RESET_STATE_INIT 0xa0u',
-    'event-read': 'nt_spi_read(0x00u, data, GTA4L_NOVATEK_FRAME_BYTES)',
+    'event-read': 'nt_spi_read(0x00u, data, NT_FRAME_READ)',
     'hid-ring': 'native_touch_seq',
     'hid-notify': 'gta4l_touch_notify()',
     'hid-token': '"gta4l-touch-hid"',
@@ -151,12 +153,15 @@ def structural():
                   'value |= 0x80u;',
                   'NT_CMD_FW_CRC_ENABLE)',
                   'nt_write_addr_u8(NT_BOOT_RDY_ADDR, 0x01u)',
-                  'nt_wait_state(NT_RESET_STATE_INIT, 10u)'):
+                  'nt_wait_state(0xa1u, 50u)'):
         if order not in driver:
             problems.append(f'boot sequence: missing {order!r}')
     if driver.index('nt_write_addr_u8(NT_TX_AUTO_COPY_ADDR') > \
             driver.index('nt_write_sram(&nt.bin[index], data)'):
         problems.append('auto copy is enabled after the write')
+    if 'gta4l_hid_start();' not in driver:
+        problems.append('driver: the HID device is never started on the '
+                        'Novatek path')
     if 'gta4l_novatek_run(void)' not in glue:
         problems.append('glue: no run declaration')
     if '(void)gta4l_novatek_run();\n\t\t\treturn;' not in glue:

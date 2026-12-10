@@ -202,6 +202,12 @@ extern volatile int native_touch_ids[12];
 extern volatile int native_touch_xs[12];
 extern volatile int native_touch_ys[12];
 extern void gta4l_touch_notify(void);
+extern volatile uint32_t native_touch_hid_reports;
+extern const char *gta4l_hid_row(char *out, size_t size);
+/* Starts NativeHidInput; its start installs the sink that touch_notify
+ * calls. Himax runs it at the end of its path, which the Novatek token
+ * bypasses, so this path must start it itself. */
+extern void gta4l_hid_start(void);
 extern void gta4l_emmc_userdata_bounds(uint64_t *first_lba,
     uint64_t *blocks, uint32_t *valid);
 
@@ -1005,8 +1011,9 @@ gta4l_novatek_run(void)
 {
 	const struct nt_panel *panel = NULL;
 	struct gta4l_novatek_contact contacts[GTA4L_NOVATEK_MAX_FINGERS];
-	uint8_t frame[GTA4L_NOVATEK_FRAME_BYTES];
+	uint8_t frame[NT_FRAME_READ];
 	uint32_t count;
+	uint32_t ticks = 0u;
 
 	if (nt_bring_up(&panel) != 0) {
 		IOLog("GTA4L-NT: bring-up failed st=%u err=%d\n", nt.stage,
@@ -1033,6 +1040,7 @@ gta4l_novatek_run(void)
 	if (nt_hid_requested() == 0u) {
 		return 0;
 	}
+	gta4l_hid_start();
 	for (;;) {
 		if (nt_read_frame(frame) == 0) {
 			/* The trailing byte is not a reliable checksum on this
@@ -1045,6 +1053,17 @@ gta4l_novatek_run(void)
 			nt.frame_ok++;
 			nt.contacts += count;
 			nt_publish(contacts, count);
+		}
+		/* One line every 10 s so a dead touch is readable from the log
+		 * window: frames read, contacts decoded, reports submitted. */
+		if ((++ticks % 625u) == 0u) {
+			char row[160];
+
+			row[0] = '\0';
+			(void)gta4l_hid_row(row, sizeof(row));
+			IOLog("GTA4L-NT: frames=%u contacts=%u rep=%u%s\n",
+			    nt.frame_ok, nt.contacts,
+			    (unsigned)native_touch_hid_reports, row);
 		}
 		IOSleep(NT_POLL_MS);
 	}

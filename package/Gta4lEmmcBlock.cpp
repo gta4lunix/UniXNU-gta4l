@@ -1871,6 +1871,13 @@ OSDefineMetaClassAndStructors(Gta4lEmmcBlock, IOBlockStorageDevice)
 
 #if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
 static Gta4lEmmcBlock *gta4l_store_owner = nullptr;
+/* RamBlock turns any store open refusal into the Data-mount panic, whose
+ * text carries rootSummary. Record why here so that panic names the check
+ * instead of only st=0. Fixed buffers, written once per open, safe to read
+ * from panic context. */
+static char g_store_why[24] = "none";
+static uint32_t g_store_open_calls;
+static uint32_t g_store_open_mode = 0xffu;
 #endif
 
 /* The log window is independent of gta4l-data-persist: a boot with the store
@@ -12986,12 +12993,26 @@ Gta4lEmmcBlock::rootSummary(char *buffer, size_t size) const
 		snprintf(buffer, size, "drv=busy");
 		return;
 	}
+#if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
+	snprintf(buffer, size,
+	    "drv=online=%u win=%u errors=%u recov=%u offline=%u mount=%u "
+	    "st=%u cc=%u why=%s oc=%u sm=%u ps=%u", online ? 1u : 0u,
+	    report.windows_published, rootErrors, rootRecoveries,
+	    rootOfflineNotified ? 1u : 0u,
+	    gta4l_root_mount_seen ? 1u : 0u, storeArmed,
+	    (storeArmed != 0u) ? storeCacheCtrl : 0u, g_store_why,
+	    g_store_open_calls,
+	    (g_store_open_mode <= 3u) ? g_store_open_mode : 9u,
+	    (unsigned)__atomic_load_n(&native_data_persist_state,
+	    __ATOMIC_RELAXED));
+#else
 	snprintf(buffer, size,
 	    "drv=online=%u win=%u errors=%u recov=%u offline=%u mount=%u "
 	    "st=%u cc=%u", online ? 1u : 0u, report.windows_published,
 	    rootErrors, rootRecoveries, rootOfflineNotified ? 1u : 0u,
 	    gta4l_root_mount_seen ? 1u : 0u, storeArmed,
 	    (storeArmed != 0u) ? storeCacheCtrl : 0u);
+#endif
 	IOLockUnlock(reportLock);
 }
 
@@ -14384,6 +14405,7 @@ native_ufs_store_open(uint64_t blocks, uint64_t *firstLba,
 	int result;
 
 	__atomic_store_n(&g_store_open_call_us, openBegin, __ATOMIC_RELAXED);
+	g_store_open_calls++;
 	if (!gta4l_store_owner_wait(&waitedMs) ||
 	    ((owner = gta4l_store_owner) == nullptr)) {
 		__atomic_store_n(&g_store_open_wait_us,
@@ -14393,16 +14415,24 @@ native_ufs_store_open(uint64_t blocks, uint64_t *firstLba,
 		if (why != nullptr) {
 			*why = "owner timeout";
 		}
+		snprintf(g_store_why, sizeof(g_store_why), "owner timeout");
 		return 0;
 	}
 	__atomic_store_n(&g_store_open_wait_us,
 	    gta4l_stats_now_us() - openBegin, __ATOMIC_RELAXED);
 	result = owner->storeOpen(blocks, firstLba, why);
+	g_store_open_mode = owner->storeMode();
 	if (result == 0) {
+		snprintf(g_store_why, sizeof(g_store_why), "%s",
+		    ((why != nullptr) && (*why != nullptr) && (**why != 0)) ?
+		    *why : "unknown");
 		IOLog("GTA4L-EMMC STORE: mode=%u open refused: %s\n",
 		    owner->storeMode(),
 		    ((why != nullptr) && (*why != nullptr) && (**why != 0)) ?
 		    *why : "unknown");
+		/* A refused store mount is followed by a panic; give the log
+		 * window one tick to flush the reason before it stops. */
+		IOSleep(1500u);
 	}
 	return result;
 }

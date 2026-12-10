@@ -52,6 +52,22 @@ contacts, keeping the slot number as the contact ID. Coordinates are scaled to
 0..30479 × 0..20319 and the consumer is notified after the hardware lock is
 released. Arguments are listed in [boot-arguments.md](boot-arguments.md).
 
+Two rules the Novatek HID path has to keep:
+
+- The trailing frame byte is not a usable checksum on this firmware, so
+  `gta4l_novatek_frame_decode()` does not inspect it; the id, status and
+  coordinate checks reject garbage. A checksum gate there decodes every
+  hardware frame as zero contacts, which is how touch stayed dead on the
+  SM-T500 on 2026-12-10.
+- `gta4l-touch-nt-hid=1` makes the glue return before the Himax stages, so
+  that path never calls `gta4l_hid_start()` itself. `gta4l_novatek_run()`
+  must start the HID device, because its start is what installs the sink
+  `gta4l_touch_notify()` calls.
+
+With `gta4l-log=1` the poll loop writes `GTA4L-NT: frames= contacts= rep=`
+with the HID row every 10 s, so a dead touch can be read from the log window
+without a panic boot.
+
 ## Diagnostic line
 
 When a diagnostic deadline or fault panics, the screen includes:
