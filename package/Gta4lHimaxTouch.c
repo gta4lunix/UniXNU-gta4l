@@ -1208,8 +1208,9 @@ gta4l_himax_run(void)
 		}
 		if ((PE_parse_boot_argn("gta4l-touch-nt", &nt_enabled,
 		    sizeof(nt_enabled)) == 0) || (nt_enabled == 0u)) {
-			char panel[24] = { 0 };
-			char injected[24] = { 0 };
+			char panel[32] = { 0 };
+			char injected[32] = { 0 };
+			const char *token;
 
 			(void)PE_parse_boot_argn("gta4l-touch-nt-panel",
 			    injected, sizeof(injected));
@@ -1217,9 +1218,18 @@ gta4l_himax_run(void)
 			    sizeof(panel));
 			IOLog("GTA4L-TOUCH: arg='%s' container='%s'\n",
 			    injected, panel);
-			if ((panel[0] != '\0') &&
-			    (strncmp(panel, "nt36523_", 8) == 0)) {
+			/* The bootloader's live token wins; the container is
+			 * the fallback. Neither may send another controller's
+			 * panel into the Himax probe. */
+			token = (injected[0] != '\0') ? injected : panel;
+			if (strncmp(token, "nt36523_", 8) == 0) {
 				(void)gta4l_novatek_run();
+				return;
+			}
+			if ((token[0] != '\0') &&
+			    (strncmp(token, "hx83102", 7) != 0)) {
+				IOLog("GTA4L-TOUCH: no driver for panel %s\n",
+				    token);
 				return;
 			}
 		}

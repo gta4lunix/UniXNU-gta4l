@@ -1564,6 +1564,7 @@ private:
 	uint8_t *fwHeaderBlock = nullptr;
 	uint8_t *fwBlob = nullptr;
 	uint32_t fwBlobBytes = 0;
+	uint32_t fwBlobAllocBytes = 0;
 	bool fwHeaderValid = false;
 	struct gta4l_emmc_platform platform;
 	struct gta4l_emmc_host host;
@@ -13915,7 +13916,7 @@ Gta4lEmmcBlock::vendorFirmware(const char *name, const uint8_t **blob,
     uint32_t *bytes)
 {
 	struct gta4l_touch_vendor_io io;
-	struct gta4l_touch_vendor_extent vendor;
+	struct gta4l_touch_vendor_map vendor;
 	struct gta4l_emmc_bulk_sha_ctx sha;
 	uint8_t digest[32];
 	uint8_t *scratch;
@@ -13976,10 +13977,11 @@ Gta4lEmmcBlock::vendorFirmware(const char *name, const uint8_t **blob,
 		return 0;
 	}
 	if (fwBlob != nullptr) {
-		IOFreeAligned(fwBlob, fwBlobBytes);
+		IOFreeAligned(fwBlob, fwBlobAllocBytes);
 	}
 	fwBlob = buffer;
 	fwBlobBytes = got;
+	fwBlobAllocBytes = GTA4L_TOUCH_VENDOR_EXT4_MAX_FILE_BYTES;
 	*blob = fwBlob;
 	*bytes = fwBlobBytes;
 	IOLog("GTA4L-TOUCHFW: %s from vendor bytes=%u\n", name, got);
@@ -14040,10 +14042,11 @@ Gta4lEmmcBlock::touchFirmware(const char *name, const uint8_t **blob,
 		return 0;
 	}
 	if (fwBlob != nullptr) {
-		IOFreeAligned(fwBlob, fwBlobBytes);
+		IOFreeAligned(fwBlob, fwBlobAllocBytes);
 	}
 	fwBlob = buffer;
 	fwBlobBytes = entry.bytes;
+	fwBlobAllocBytes = entry.bytes;
 	*blob = fwBlob;
 	*bytes = fwBlobBytes;
 	IOLog("GTA4L-TOUCHFW: %s verified bytes=%u\n", name,

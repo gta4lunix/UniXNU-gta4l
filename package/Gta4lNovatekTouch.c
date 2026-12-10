@@ -196,7 +196,7 @@ static const struct nt_panel nt_panels[] = {
 #undef NT_PANEL_ENTRY
 #define NT_PANEL_COUNT (sizeof(nt_panels) / sizeof(nt_panels[0]))
 static struct nt_panel nt_active;
-static char nt_active_token[24];
+static char nt_active_token[32];
 
 static struct nt_state nt;
 static vm_offset_t nt_gcc_vote;
@@ -955,7 +955,7 @@ nt_hid_requested(void)
 static const struct nt_panel *
 nt_panel_for_boot(void)
 {
-	char name[24];
+	char name[32];
 	char file[GTA4L_TOUCH_FW_NAME_BYTES];
 	const char *panel;
 	const uint8_t *blob = NULL;

@@ -162,6 +162,13 @@ def structural():
     if 'gta4l_hid_start();' not in driver:
         problems.append('driver: the HID device is never started on the '
                         'Novatek path')
+    token = "(injected[0] != '\\0') ? injected : panel"
+    if token not in glue:
+        problems.append('glue: the bootloader panel token does not take '
+                        'precedence over the container')
+    if 'gta4l-touch-nt-panel' not in glue or 'no driver for panel' not in glue:
+        problems.append('glue: an unknown panel token can still fall into '
+                        'the Himax probe')
     if 'gta4l_novatek_run(void)' not in glue:
         problems.append('glue: no run declaration')
     if '(void)gta4l_novatek_run();\n\t\t\treturn;' not in glue:

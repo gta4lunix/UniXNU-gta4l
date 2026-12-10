@@ -334,7 +334,7 @@ gta4l_touch_fw_reason_string(uint32_t reason)
 	case GTA4L_TOUCH_FW_SIZE:
 		return "size";
 	case GTA4L_TOUCH_FW_BAD_MAGIC:
-		return "lp magic";
+		return "bad magic";
 	case GTA4L_TOUCH_FW_CRC:
 		return "container crc";
 	case GTA4L_TOUCH_FW_BOUNDS:
