@@ -53,11 +53,14 @@ enum gta4l_touch_vendor_result {
 	GTA4L_TOUCH_VENDOR_NOT_FOUND = 11
 };
 
-/* 512-byte sector read: returns 1 on success. */
+/* 512-byte sector read: returns 1 on success. `block` is a caller-owned
+ * 4 KiB scratch buffer: the reader keeps no 4 KiB frame on the kernel stack. */
 struct gta4l_touch_vendor_io {
 	void *context;
 	int (*read)(void *context, uint64_t first_sector, uint32_t sectors,
 	    void *destination);
+	uint8_t *block;
+	uint32_t block_bytes;
 };
 
 struct gta4l_touch_vendor_extent {

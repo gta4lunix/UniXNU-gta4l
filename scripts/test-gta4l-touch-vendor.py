@@ -65,6 +65,8 @@ int main(int argc, char **argv)
     if (strcmp(argv[2], "notfound") == 0) {
         io.context = 0;
         io.read = io_read;
+        io.block = malloc(4096);
+        io.block_bytes = 4096;
         gImage = fopen(argv[1], "rb");
         if (!gImage) return 4;
         out = malloc(256u * 1024u);
@@ -78,6 +80,8 @@ int main(int argc, char **argv)
     }
     io.context = 0;
     io.read = io_read;
+    io.block = malloc(4096);
+    io.block_bytes = 4096;
     gImage = fopen(argv[1], "rb");
     if (!gImage) return 5;
     out = malloc(256u * 1024u);

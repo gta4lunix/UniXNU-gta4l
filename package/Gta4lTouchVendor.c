@@ -9,6 +9,7 @@
 
 struct vendor_ext4 {
 	struct gta4l_touch_vendor_io io;
+	uint8_t *block;
 	uint64_t first_sector;
 	uint32_t block_size;
 	uint32_t sectors_per_block;
@@ -158,21 +159,23 @@ static int
 vopen(struct vendor_ext4 *fs, const struct gta4l_touch_vendor_io *io,
     const struct gta4l_touch_vendor_extent *vendor, uint32_t *reason)
 {
-	uint8_t block[GTA4L_TOUCH_VENDOR_BLOCK_BYTES];
-	const uint8_t *sb = block + GTA4L_TOUCH_VENDOR_EXT4_SUPER_OFF;
-	uint8_t desc_block[GTA4L_TOUCH_VENDOR_BLOCK_BYTES];
+	const uint8_t *sb;
 	uint32_t log_block;
 	uint32_t incompat;
 
-	if ((io == 0) || (io->read == 0) || (vendor == 0) || (fs == 0)) {
+	if ((io == 0) || (io->read == 0) || (vendor == 0) || (fs == 0) ||
+	    (io->block == 0) ||
+	    (io->block_bytes < GTA4L_TOUCH_VENDOR_BLOCK_BYTES)) {
 		return vfail(reason, GTA4L_TOUCH_VENDOR_BAD_ARGUMENT);
 	}
 	memset(fs, 0, sizeof(*fs));
 	fs->io = *io;
+	fs->block = io->block;
 	fs->first_sector = vendor->first_sector;
-	if (!vread(fs, 0u, 8u, block)) {
+	if (!vread(fs, 0u, 8u, fs->block)) {
 		return vfail(reason, GTA4L_TOUCH_VENDOR_IO);
 	}
+	sb = fs->block + GTA4L_TOUCH_VENDOR_EXT4_SUPER_OFF;
 	if (vget16(sb + 56u) != GTA4L_TOUCH_VENDOR_EXT4_MAGIC) {
 		return vfail(reason, GTA4L_TOUCH_VENDOR_BAD_EXT4_MAGIC);
 	}
@@ -201,12 +204,12 @@ vopen(struct vendor_ext4 *fs, const struct gta4l_touch_vendor_io *io,
 	    (fs->inode_size > fs->block_size)) {
 		return vfail(reason, GTA4L_TOUCH_VENDOR_BAD_EXT4_MAGIC);
 	}
-	if (!vread_block(fs, fs->first_data_block + 1u, desc_block)) {
+	if (!vread_block(fs, fs->first_data_block + 1u, fs->block)) {
 		return vfail(reason, GTA4L_TOUCH_VENDOR_IO);
 	}
-	fs->inode_table_block = vget32(desc_block + 8u);
+	fs->inode_table_block = vget32(fs->block + 8u);
 	if ((incompat & 0x80u) && (fs->desc_size >= 64u)) {
-		fs->inode_table_block |= (uint64_t)vget32(desc_block + 40u) << 32;
+		fs->inode_table_block |= (uint64_t)vget32(fs->block + 40u) << 32;
 	}
 	if (fs->inode_table_block == 0u) {
 		return vfail(reason, GTA4L_TOUCH_VENDOR_EXT4_INODE);
@@ -215,9 +218,8 @@ vopen(struct vendor_ext4 *fs, const struct gta4l_touch_vendor_io *io,
 }
 
 static int
-vwalk(const struct vendor_ext4 *fs, const uint8_t *node, uint32_t node_bytes,
-    uint32_t depth, struct extent_run *runs, uint32_t capacity,
-    uint32_t *count)
+vwalk(const uint8_t *node, uint32_t node_bytes, struct extent_run *runs,
+    uint32_t capacity, uint32_t *count)
 {
 	uint16_t entries;
 	uint16_t max;
@@ -231,7 +233,10 @@ vwalk(const struct vendor_ext4 *fs, const uint8_t *node, uint32_t node_bytes,
 	entries = vget16(node + 2u);
 	max = vget16(node + 4u);
 	tree_depth = vget16(node + 6u);
-	if ((tree_depth != depth) || (tree_depth > 3u) || (entries > max) ||
+	/* Only leaf nodes are followed: the firmware files and the two
+	 * directories on this image are depth 0, and a recursive walk would
+	 * need a separate 4 KiB frame per level. */
+	if ((tree_depth != 0u) || (entries > max) ||
 	    (entries > (node_bytes - 12u) / 12u)) {
 		return 0;
 	}
@@ -251,16 +256,6 @@ vwalk(const struct vendor_ext4 *fs, const uint8_t *node, uint32_t node_bytes,
 			runs[*count].physical = (high << 32) | low;
 			runs[*count].blocks = length;
 			(*count)++;
-		} else {
-			uint8_t child[GTA4L_TOUCH_VENDOR_BLOCK_BYTES];
-			uint64_t block = ((uint64_t)vget16(e + 8u) << 32) |
-			    vget32(e + 4u);
-
-			if (!vread_block(fs, block, child) ||
-			    !vwalk(fs, child, fs->block_size, tree_depth - 1u,
-			    runs, capacity, count)) {
-				return 0;
-			}
 		}
 	}
 	return 1;
@@ -269,12 +264,11 @@ vwalk(const struct vendor_ext4 *fs, const uint8_t *node, uint32_t node_bytes,
 static int
 vinode(const struct vendor_ext4 *fs, uint32_t number, uint8_t *record)
 {
-	uint8_t block[GTA4L_TOUCH_VENDOR_BLOCK_BYTES];
 	uint64_t offset;
 	uint64_t at;
 	uint32_t within;
 
-	if ((number == 0u) || (fs->inode_size > sizeof(block))) {
+	if ((number == 0u) || (fs->inode_size > fs->block_size)) {
 		return 0;
 	}
 	offset = (uint64_t)(number - 1u) * fs->inode_size;
@@ -283,10 +277,10 @@ vinode(const struct vendor_ext4 *fs, uint32_t number, uint8_t *record)
 	if (within + fs->inode_size > fs->block_size) {
 		return 0;
 	}
-	if (!vread_block(fs, fs->inode_table_block + at, block)) {
+	if (!vread_block(fs, fs->inode_table_block + at, fs->block)) {
 		return 0;
 	}
-	memcpy(record, block + within, fs->inode_size);
+	memcpy(record, fs->block + within, fs->inode_size);
 	return 1;
 }
 
@@ -323,12 +317,11 @@ vlookup(const struct vendor_ext4 *fs, const uint8_t *inode,
 	struct extent_run runs[GTA4L_TOUCH_VENDOR_EXT4_MAX_EXTENTS];
 	uint32_t count = 0u;
 	uint32_t index;
-	uint8_t block[GTA4L_TOUCH_VENDOR_BLOCK_BYTES];
 
 	if ((vget16(inode) & 0xf000u) != 0x4000u) {
 		return 0u;
 	}
-	if (!vwalk(fs, inode + 40u, 60u, 0u, runs,
+	if (!vwalk(inode + 40u, 60u, runs,
 	    GTA4L_TOUCH_VENDOR_EXT4_MAX_EXTENTS, &count)) {
 		return 0u;
 	}
@@ -338,10 +331,11 @@ vlookup(const struct vendor_ext4 *fs, const uint8_t *inode,
 		for (n = 0u; n < runs[index].blocks; n++) {
 			uint32_t found;
 
-			if (!vread_block(fs, runs[index].physical + n, block)) {
+			if (!vread_block(fs, runs[index].physical + n,
+			    fs->block)) {
 				return 0u;
 			}
-			found = vlookup_block(block, fs->block_size, name);
+			found = vlookup_block(fs->block, fs->block_size, name);
 			if (found != 0u) {
 				return found;
 			}
@@ -401,7 +395,7 @@ gta4l_touch_vendor_read_file(const struct gta4l_touch_vendor_io *io,
 		return vfail(reason, (size == 0u) ?
 		    GTA4L_TOUCH_VENDOR_EXT4_FILE : GTA4L_TOUCH_VENDOR_TOO_LARGE);
 	}
-	if (!vwalk(&fs, inode + 40u, 60u, 0u, runs,
+	if (!vwalk(inode + 40u, 60u, runs,
 	    GTA4L_TOUCH_VENDOR_EXT4_MAX_EXTENTS, &count)) {
 		return vfail(reason, GTA4L_TOUCH_VENDOR_EXT4_FILE);
 	}

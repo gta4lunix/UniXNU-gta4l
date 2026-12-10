@@ -13918,8 +13918,8 @@ Gta4lEmmcBlock::vendorFirmware(const char *name, const uint8_t **blob,
 	struct gta4l_touch_vendor_io io;
 	struct gta4l_touch_vendor_extent vendor;
 	struct gta4l_emmc_bulk_sha_ctx sha;
-	uint8_t metadata[GTA4L_TOUCH_FW_BLOCK_BYTES];
 	uint8_t digest[32];
+	uint8_t *scratch;
 	uint8_t *buffer;
 	uint32_t reason = GTA4L_TOUCH_VENDOR_OK;
 	uint32_t got = 0u;
@@ -13928,35 +13928,47 @@ Gta4lEmmcBlock::vendorFirmware(const char *name, const uint8_t **blob,
 	    !superValid) {
 		return 0;
 	}
-	if (!firmwareRead(superFirstLba +
-	    GTA4L_TOUCH_VENDOR_LP_OFFSET / GTA4L_TOUCH_FW_SECTOR_BYTES,
-	    1u, metadata)) {
-		IOLog("GTA4L-TOUCHFW: vendor metadata read failed\n");
+	scratch = (uint8_t *)IOMallocAligned(GTA4L_TOUCH_FW_BLOCK_BYTES,
+	    PAGE_SIZE);
+	if (scratch == nullptr) {
 		return 0;
 	}
-	if (!gta4l_touch_vendor_find_partition(metadata,
+	if (!firmwareRead(superFirstLba +
+	    GTA4L_TOUCH_VENDOR_LP_OFFSET / GTA4L_TOUCH_FW_SECTOR_BYTES,
+	    1u, scratch)) {
+		IOLog("GTA4L-TOUCHFW: vendor metadata read failed\n");
+		IOFreeAligned(scratch, GTA4L_TOUCH_FW_BLOCK_BYTES);
+		return 0;
+	}
+	if (!gta4l_touch_vendor_find_partition(scratch,
 	    GTA4L_TOUCH_FW_BLOCK_BYTES, superFirstLba, superSectors,
 	    "vendor", &vendor, &reason)) {
 		IOLog("GTA4L-TOUCHFW: vendor partition: %s\n",
 		    gta4l_touch_vendor_reason_string(reason));
+		IOFreeAligned(scratch, GTA4L_TOUCH_FW_BLOCK_BYTES);
 		return 0;
 	}
 	io.context = this;
 	io.read = gta4l_vendor_io_read;
+	io.block = scratch;
+	io.block_bytes = GTA4L_TOUCH_FW_BLOCK_BYTES;
 	buffer = (uint8_t *)IOMallocAligned(
 	    GTA4L_TOUCH_VENDOR_EXT4_MAX_FILE_BYTES, PAGE_SIZE);
 	if (buffer == nullptr) {
+		IOFreeAligned(scratch, GTA4L_TOUCH_FW_BLOCK_BYTES);
 		return 0;
 	}
 	if (!gta4l_touch_vendor_read_file(&io, &vendor, name, buffer,
 	    GTA4L_TOUCH_VENDOR_EXT4_MAX_FILE_BYTES, &got, &reason)) {
 		IOFreeAligned(buffer, GTA4L_TOUCH_VENDOR_EXT4_MAX_FILE_BYTES);
+		IOFreeAligned(scratch, GTA4L_TOUCH_FW_BLOCK_BYTES);
 		if (reason != GTA4L_TOUCH_VENDOR_NOT_FOUND) {
 			IOLog("GTA4L-TOUCHFW: vendor %s: %s\n", name,
 			    gta4l_touch_vendor_reason_string(reason));
 		}
 		return 0;
 	}
+	IOFreeAligned(scratch, GTA4L_TOUCH_FW_BLOCK_BYTES);
 	gta4l_emmc_bulk_sha_init(&sha);
 	gta4l_emmc_bulk_sha_update(&sha, buffer, got);
 	gta4l_emmc_bulk_sha_final(&sha, digest);
