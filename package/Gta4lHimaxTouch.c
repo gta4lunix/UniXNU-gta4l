@@ -129,6 +129,7 @@ static struct geni_spi gta4l_spi;
 static struct himax_bus gta4l_bus;
 static struct himax_upload_result gta4l_upload;
 static const struct gta4l_panel *gta4l_panel;
+static struct gta4l_panel gta4l_panel_active;
 static uint8_t gta4l_cfg[HIMAX_CFG_MAX];
 /* One chip-select window for every write: function, register, optional AHB
  * address and payload. Only the probe/upload thread writes, so one frame is
@@ -206,6 +207,9 @@ gta4l_touch_notify(void)
 
 /* Board HID probe state (Gta4lHidProbe.cpp). */
 extern void gta4l_hid_start(void);
+/* Board copy of the touch-firmware container (Gta4lEmmcBlock.cpp). */
+extern int gta4l_emmc_touch_firmware(const char *name,
+    const uint8_t **blob, uint32_t *bytes);
 extern volatile int gta4l_hid_state[8];
 extern volatile uint32_t gta4l_hid_driver;
 extern volatile uint32_t native_hid_input_events[8];
@@ -1218,6 +1222,20 @@ gta4l_himax_run(void)
 		return;
 	}
 	gta4l_panel = &gta4l_panels[index];
+	/* The installer's container wins over the embedded blob; it holds the
+	 * blob this tablet's own vendor partition shipped. */
+	if (gta4l_panel->firmware != NULL) {
+		const uint8_t *blob = NULL;
+		uint32_t bytes = 0u;
+
+		if (gta4l_emmc_touch_firmware(gta4l_panel->firmware, &blob,
+		    &bytes) != 0) {
+			gta4l_panel_active = *gta4l_panel;
+			gta4l_panel_active.blob = blob;
+			gta4l_panel_active.size = bytes;
+			gta4l_panel = &gta4l_panel_active;
+		}
+	}
 	if ((gta4l_panel->blob == NULL) || (gta4l_panel->size == 0u)) {
 		gta4l_himax.error = HIMAX_ERR_BLOB;
 		return;

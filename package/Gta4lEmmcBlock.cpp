@@ -40,6 +40,7 @@
 
 #include "Gta4lEmmcStore.h"
 #include "Gta4lLogRing.h"
+#include "Gta4lTouchFirmware.h"
 
 static void gta4l_window_parent(const char *label, uint64_t lba,
     uint32_t nblks, int verify, int error);
@@ -1282,6 +1283,13 @@ public:
 	bool discoverUserdata(void);
 	bool storeVerifyGpt(void);
 	void runScratch(void);
+	/* Touch firmware copied from the tablet's vendor partition into the
+	 * reserve (Gta4lTouchFirmware.h). Read-only for the kernel. */
+	bool touchFirmwareLoad(void);
+	bool firmwareRead(uint64_t firstLba, uint32_t blocks, void *destination);
+	int touchFirmware(const char *name, const uint8_t **blob,
+	    uint32_t *bytes);
+	int touchFirmwarePanel(char *out, size_t size);
 
 	/* Opt-in raw log window in userdata's tail reserve (gta4l-log=1). */
 	int logStart(void);
@@ -1546,6 +1554,14 @@ private:
 	volatile bool logArmed = false;
 	uint32_t logDeadline = 0;
 	thread_t logThread = nullptr;
+	/* Touch-firmware container: the header block stays resident so the
+	 * touch thread can name an entry without another media read. */
+	struct gta4l_touch_fw_plan fwPlan = {};
+	struct gta4l_touch_fw_header fwHeader = {};
+	uint8_t *fwHeaderBlock = nullptr;
+	uint8_t *fwBlob = nullptr;
+	uint32_t fwBlobBytes = 0;
+	bool fwHeaderValid = false;
 	struct gta4l_emmc_platform platform;
 	struct gta4l_emmc_host host;
 	struct gta4l_emmc_block block;
@@ -1868,6 +1884,8 @@ static_assert(sizeof(Gta4lEmmcBlock) <= (16u * 1024u),
     "Gta4lEmmcBlock must fit the kalloc safe allocation size");
 
 OSDefineMetaClassAndStructors(Gta4lEmmcBlock, IOBlockStorageDevice)
+
+static Gta4lEmmcBlock *gta4l_touchfw_owner = nullptr;
 
 #if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
 static Gta4lEmmcBlock *gta4l_store_owner = nullptr;
@@ -12944,6 +12962,8 @@ done:
 		__atomic_store_n(&g_store_owner_us, gta4l_stats_now_us(),
 		    __ATOMIC_RELAXED);
 #endif
+		gta4l_touchfw_owner = this;
+		(void)touchFirmwareLoad();
 		(void)logStart();
 		return false;
 	}
@@ -13743,6 +13763,194 @@ bool
 Gta4lEmmcBlock::storeVerifyGpt(void)
 {
 	return discoverUserdata();
+}
+
+/* --- Touch firmware in the reserve (Gta4lTouchFirmware.h) ---
+ *
+ * The installer copies the tablet's own vendor blobs here, so the boot image
+ * carries no firmware. The window starts where the Data store ends, inside
+ * the 1024 MiB reserve and far below the log window; both plans come from the
+ * same verified userdata bounds. Nothing writes this region at boot. */
+
+bool
+Gta4lEmmcBlock::firmwareRead(uint64_t firstLba, uint32_t blocks,
+    void *destination)
+{
+	uint8_t *bytes = (uint8_t *)destination;
+	uint32_t index;
+
+	if ((destination == nullptr) || (blocks == 0u) || (gate == nullptr)) {
+		return false;
+	}
+	for (index = 0u; index < blocks; ) {
+		const uint32_t kBatchBlocks = 8u;
+		struct gta4l_emmc_multi_result multi;
+		uint32_t batch = blocks - index;
+		uint32_t sectors;
+		int rc;
+
+		if (batch > kBatchBlocks) {
+			batch = kBatchBlocks;
+		}
+		sectors = batch * GTA4L_TOUCH_FW_SECTORS_PER_BLOCK;
+		IOLockLock(gate);
+		rc = gta4l_emmc_read_multi_result(&host,
+		    firstLba + (uint64_t)index *
+		    GTA4L_TOUCH_FW_SECTORS_PER_BLOCK, sectors,
+		    bytes + (uint64_t)index * GTA4L_TOUCH_FW_BLOCK_BYTES,
+		    &multi);
+		IOLockUnlock(gate);
+		if ((rc != GTA4L_EMMC_OK) ||
+		    (multi.transport_result != GTA4L_EMMC_OK) ||
+		    (multi.requested_blocks != sectors) ||
+		    (multi.completed_blocks != sectors) ||
+		    (multi.stop_attempted == 0u) ||
+		    (multi.stop_result != 0)) {
+			return false;
+		}
+		index += batch;
+	}
+	return true;
+}
+
+bool
+Gta4lEmmcBlock::touchFirmwareLoad(void)
+{
+	struct gta4l_touch_fw_geometry geometry;
+	struct gta4l_touch_fw_header header;
+	uint8_t *block;
+	uint32_t reason = GTA4L_TOUCH_FW_OK;
+	uint32_t index;
+
+	if (!userdataValid || (userdataBlocks == 0u)) {
+		return false;
+	}
+	bzero(&geometry, sizeof(geometry));
+	geometry.partition_first_lba = userdataFirstLba;
+	geometry.partition_last_lba = userdataFirstLba + userdataBlocks - 1u;
+	geometry.reserve_blocks = GTA4L_EMMC_STORE_RESERVE_BLOCKS;
+	if (gta4l_touch_fw_plan_build(&geometry, &fwPlan, &reason) == 0) {
+		IOLog("GTA4L-TOUCHFW: no window: %s\n",
+		    gta4l_touch_fw_reason_string(reason));
+		return false;
+	}
+	block = (uint8_t *)IOMallocAligned(GTA4L_TOUCH_FW_BLOCK_BYTES,
+	    PAGE_SIZE);
+	if (block == nullptr) {
+		return false;
+	}
+	for (index = 0u; index < GTA4L_TOUCH_FW_SECTORS_PER_BLOCK; index++) {
+		if (gta4l_emmc_read_block(&host, fwPlan.first_lba + index,
+		    block + index * GTA4L_TOUCH_FW_SECTOR_BYTES) !=
+		    GTA4L_EMMC_OK) {
+			IOLog("GTA4L-TOUCHFW: header read failed at lba %llu\n",
+			    (unsigned long long)(fwPlan.first_lba + index));
+			IOFreeAligned(block, GTA4L_TOUCH_FW_BLOCK_BYTES);
+			return false;
+		}
+	}
+	if (gta4l_touch_fw_header_parse(block, GTA4L_TOUCH_FW_BLOCK_BYTES,
+	    &header, &reason) == 0) {
+		/* A blank window is the normal state before the installer runs. */
+		IOLog("GTA4L-TOUCHFW: no container (%s) lba=%llu\n",
+		    gta4l_touch_fw_reason_string(reason),
+		    (unsigned long long)fwPlan.first_lba);
+		IOFreeAligned(block, GTA4L_TOUCH_FW_BLOCK_BYTES);
+		return false;
+	}
+	if (fwHeaderBlock != nullptr) {
+		IOFreeAligned(fwHeaderBlock, GTA4L_TOUCH_FW_BLOCK_BYTES);
+	}
+	fwHeaderBlock = block;
+	fwHeader = header;
+	fwHeaderValid = true;
+	IOLog("GTA4L-TOUCHFW: entries=%u panel=%s lba=%llu used=%u\n",
+	    header.entries, header.panel,
+	    (unsigned long long)fwPlan.first_lba, header.used_bytes);
+	return true;
+}
+
+int
+Gta4lEmmcBlock::touchFirmware(const char *name, const uint8_t **blob,
+    uint32_t *bytes)
+{
+	struct gta4l_touch_fw_entry entry;
+	struct gta4l_emmc_bulk_sha_ctx sha;
+	uint8_t digest[32];
+	uint8_t *buffer;
+	uint32_t reason = GTA4L_TOUCH_FW_OK;
+
+	if ((name == nullptr) || (blob == nullptr) || (bytes == nullptr) ||
+	    !fwHeaderValid || (fwHeaderBlock == nullptr)) {
+		return 0;
+	}
+	if (gta4l_touch_fw_find(fwHeaderBlock, GTA4L_TOUCH_FW_BLOCK_BYTES,
+	    name, &entry, &reason) == 0) {
+		IOLog("GTA4L-TOUCHFW: %s: %s\n", name,
+		    gta4l_touch_fw_reason_string(reason));
+		return 0;
+	}
+	/* Only a blob this build has verified is allowed out of the window. */
+	if (gta4l_touch_fw_hash_pinned(name, entry.sha256) == 0) {
+		IOLog("GTA4L-TOUCHFW: %s: %s\n", name,
+		    gta4l_touch_fw_reason_string(GTA4L_TOUCH_FW_UNPINNED));
+		return 0;
+	}
+	buffer = (uint8_t *)IOMallocAligned(entry.bytes, PAGE_SIZE);
+	if (buffer == nullptr) {
+		return 0;
+	}
+	if (!firmwareRead(fwPlan.first_lba +
+	    entry.offset / GTA4L_TOUCH_FW_SECTOR_BYTES,
+	    entry.bytes / GTA4L_TOUCH_FW_BLOCK_BYTES, buffer)) {
+		IOLog("GTA4L-TOUCHFW: %s: read failed\n", name);
+		IOFreeAligned(buffer, entry.bytes);
+		return 0;
+	}
+	gta4l_emmc_bulk_sha_init(&sha);
+	gta4l_emmc_bulk_sha_update(&sha, buffer, entry.bytes);
+	gta4l_emmc_bulk_sha_final(&sha, digest);
+	if (memcmp(digest, entry.sha256, sizeof(digest)) != 0) {
+		IOLog("GTA4L-TOUCHFW: %s: %s\n", name,
+		    gta4l_touch_fw_reason_string(GTA4L_TOUCH_FW_HASH));
+		IOFreeAligned(buffer, entry.bytes);
+		return 0;
+	}
+	if (fwBlob != nullptr) {
+		IOFreeAligned(fwBlob, fwBlobBytes);
+	}
+	fwBlob = buffer;
+	fwBlobBytes = entry.bytes;
+	*blob = fwBlob;
+	*bytes = fwBlobBytes;
+	IOLog("GTA4L-TOUCHFW: %s verified bytes=%u\n", name,
+	    (unsigned)fwBlobBytes);
+	return 1;
+}
+
+int
+Gta4lEmmcBlock::touchFirmwarePanel(char *out, size_t size)
+{
+	if ((out == nullptr) || (size == 0u) || !fwHeaderValid) {
+		return 0;
+	}
+	snprintf(out, size, "%s", fwHeader.panel);
+	return (out[0] != '\0') ? 1 : 0;
+}
+
+extern "C" int
+gta4l_emmc_touch_firmware(const char *name, const uint8_t **blob,
+    uint32_t *bytes)
+{
+	return (gta4l_touchfw_owner != nullptr) ?
+	    gta4l_touchfw_owner->touchFirmware(name, blob, bytes) : 0;
+}
+
+extern "C" int
+gta4l_emmc_touch_firmware_panel(char *out, size_t size)
+{
+	return (gta4l_touchfw_owner != nullptr) ?
+	    gta4l_touchfw_owner->touchFirmwarePanel(out, size) : 0;
 }
 
 unsigned

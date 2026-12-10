@@ -104,6 +104,12 @@ SOURCES = [
         'record': POLICY_RECORD,
     },
     {
+        'source': DEVICE / 'Gta4lTouchFirmware.c',
+        'header': DEVICE / 'Gta4lTouchFirmware.h',
+        'object': OUT / 'Gta4lTouchFirmware.o',
+        'record': POLICY_RECORD,
+    },
+    {
         'source': DEVICE / 'Gta4lEmmcBlock.cpp',
         'header': DEVICE / 'Gta4lEmmcBlock.h',
         'object': OUT / 'Gta4lEmmcBlockCpp.o',

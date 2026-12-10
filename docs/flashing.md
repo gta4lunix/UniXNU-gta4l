@@ -58,6 +58,22 @@ The kernel must embed the same window policies that signed these objects
 image and the kernel from one `s5-policies` directory. Re-signing with
 another key or generation means writing userdata again.
 
+## Touch firmware (TWRP, once per unit)
+
+Release boot images carry no panel firmware. With the tablet in TWRP as the
+only adb device:
+
+```
+python3 scripts/install-gta4l-touch-firmware.py --adb "adb"
+```
+
+It reads the blobs from the tablet's vendor partition, names the panel from
+`/proc/cmdline`, writes the container to userdata's reserve (the same reserve
+as the Data store and the log window, without touching either), reads it back,
+and compares BOOT, RECOVERY, EFS and sec_efs before and after. Run it again
+after a vendor update. Without it the kernel logs `GTA4L-TOUCHFW: no
+container` and touch stays off; `boot` is unaffected.
+
 ## BOOT write procedure (TWRP)
 
 BOOT is `/dev/block/mmcblk0p69` on the reference unit, 100,663,296 bytes

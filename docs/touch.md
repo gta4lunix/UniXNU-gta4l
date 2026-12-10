@@ -68,6 +68,33 @@ With `gta4l-log=1` the poll loop writes `GTA4L-NT: frames= contacts= rep=`
 with the HID row every 10 s, so a dead touch can be read from the log window
 without a panic boot.
 
+## Firmware from the tablet
+
+Boot images no longer redistribute Samsung's panel firmware. The installer
+(`scripts/install-gta4l-touch-firmware.py`, in TWRP) copies the blobs from the
+tablet's own vendor partition into a container in the first 4 MiB of
+userdata's reserve, names the fitted panel from `/proc/cmdline`, and verifies
+the readback. The kernel
+(`package/Gta4lEmmcBlock.cpp`, `package/Gta4lTouchFirmware.c`) reads that
+window once at root publish, and the touch drivers take the selected blob from
+it:
+
+- A blob is accepted only when its SHA-256 matches the pinned list in
+  `package/Gta4lTouchFirmware.c`. A container cannot introduce firmware this
+  build never verified.
+- `gta4l-touch-nt-panel=` is an override. Without it the Novatek driver uses
+  the panel the container names, so one boot image serves every panel.
+- The Himax path keeps its embedded table for panel identity and the
+  `gta4l-touch-panel=` selection, but the blob itself comes from the container
+  when the container carries that panel's file.
+- `GTA4L_NOVATEK_EMBED=1` restores embedded Novatek blobs for development
+  builds. Release images carry none.
+
+The window starts where the Data store ends and ends far below the log
+window; `scripts/test-gta4l-touch-firmware.py` proves the three regions cannot
+overlap on either GPT layout and on a larger disk, and that the Python builder
+and the C parser agree byte for byte.
+
 ## Diagnostic line
 
 When a diagnostic deadline or fault panics, the screen includes:

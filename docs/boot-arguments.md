@@ -75,7 +75,7 @@ and omits the eMMC/store block above.
 | `gta4l-emmc-gpt=1` | With `gta4l-emmc-windows=1`: stop after reading the verified GPT and panic with `GTA4L-EMMC GPT: userdata=<first>+<blocks> valid=<0|1> st=<step>`. Needs the disk, not an installed `userdata` image |[storage.md](storage.md#log-window) |
 | `gta4l-emmc-gpt-line=1` | With `gta4l-emmc-block=3 gta4l-emmc-windows=1`: discover `userdata` from the verified GPT, then leave the windows path without a panic. The Novatek panic line carries `gpt=<first>+<blocks> v=<0|1>`, so one boot reports both diagnostics |
 | `gta4l-touch-nt=1` | Bring up the Novatek NT36523, identify it and panic with `gta4l nt: st=... id=... match=... parts=... fw=... frame=...`; then downloads, boots the selected panel image and reads one frame. Diagnostic only; see [touch.md](touch.md#novatek-nt36523-first-stage) |
-| `gta4l-touch-nt-hid=1` | Run the Novatek driver instead: download, boot, poll the event buffer and publish contacts through the HID ring. Needs the panel image collected under `out/gta4l/firmware-novatek/` and `gta4l-touch-hid=1` |
+| `gta4l-touch-nt-hid=1` | Run the Novatek driver instead: download, boot, poll the event buffer and publish contacts through the HID ring. Takes the panel image from the firmware container the installer wrote, or from `out/gta4l/firmware-novatek/` in an embedded build; also needs `gta4l-touch-hid=1` |
 
 `board.toml` carries the p8 daily list, so HID and the persistent store are
 enabled in the release payload as well as in the `emmc-block-3-root-data`

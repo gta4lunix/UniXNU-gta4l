@@ -25,11 +25,18 @@
 #include "GeniSpi.h"
 #include "Gta4lNovatekPanels.h"
 #include "Gta4lNovatekFrame.h"
+#include "Gta4lTouchFirmware.h"
+
+/* Board copy of the touch-firmware container (Gta4lEmmcBlock.cpp). */
+extern int gta4l_emmc_touch_firmware(const char *name,
+    const uint8_t **blob, uint32_t *bytes);
+extern int gta4l_emmc_touch_firmware_panel(char *out, size_t size);
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void IODelay(unsigned int microseconds);
 extern void IOSleep(unsigned int milliseconds);
 extern void IOLog(const char *format, ...);
+extern int snprintf(char *buffer, size_t size, const char *format, ...);
 
 #define NT_ARG "gta4l-touch-nt"
 #define NT_HID_ARG "gta4l-touch-nt-hid"
@@ -180,11 +187,16 @@ struct nt_state {
 struct nt_panel {
 	const char *token;
 	const unsigned char *blob;
-	const unsigned int size;
+	unsigned int size;
 };
-static const struct nt_panel nt_panels[] = { GTA4L_NOVATEK_PANELS(NT_PANEL_ENTRY) };
+static const struct nt_panel nt_panels[] = {
+	GTA4L_NOVATEK_PANELS(NT_PANEL_ENTRY)
+	{ NULL, NULL, 0u }	/* keeps the table non-empty without embeddings */
+};
 #undef NT_PANEL_ENTRY
 #define NT_PANEL_COUNT (sizeof(nt_panels) / sizeof(nt_panels[0]))
+static struct nt_panel nt_active;
+static char nt_active_token[24];
 
 static struct nt_state nt;
 static vm_offset_t nt_gcc_vote;
@@ -937,18 +949,38 @@ nt_hid_requested(void)
 	    sizeof(value)) != 0) && (value == 1u) ? 1u : 0u;
 }
 
+/* The container in userdata names the fitted panel and carries its blob
+ * (Gta4lTouchFirmware.h). The boot argument is an override, and the embedded
+ * table is the development fallback. */
 static const struct nt_panel *
 nt_panel_for_boot(void)
 {
 	char name[24];
+	char file[GTA4L_TOUCH_FW_NAME_BYTES];
+	const uint8_t *blob = NULL;
+	uint32_t bytes = 0u;
 	uint32_t index;
+	int written;
 
-	if (NT_PANEL_COUNT == 0u) {
-		return NULL;
+	name[0] = '\0';
+	if (!PE_parse_boot_argn(NT_PANEL_ARG, name, sizeof(name))) {
+		(void)gta4l_emmc_touch_firmware_panel(name, sizeof(name));
 	}
-	if (PE_parse_boot_argn(NT_PANEL_ARG, name, sizeof(name))) {
+	if (name[0] != '\0') {
+		written = snprintf(file, sizeof(file), "novatek_ts_fw_%s.bin",
+		    name);
+		if ((written > 0) && ((unsigned)written < sizeof(file)) &&
+		    (gta4l_emmc_touch_firmware(file, &blob, &bytes) != 0)) {
+			snprintf(nt_active_token, sizeof(nt_active_token), "%s",
+			    name);
+			nt_active.token = nt_active_token;
+			nt_active.blob = blob;
+			nt_active.size = bytes;
+			return &nt_active;
+		}
 		for (index = 0u; index < NT_PANEL_COUNT; index++) {
-			if (strcmp(name, nt_panels[index].token) == 0) {
+			if ((nt_panels[index].blob != NULL) &&
+			    (strcmp(nt_panels[index].token, name) == 0)) {
 				return &nt_panels[index];
 			}
 		}
