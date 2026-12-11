@@ -298,6 +298,7 @@ boot_partition_bytes = 100663296
 
 [package.defconfig]
 "ipados-17.7.11-21H461" = "gta4l_defconfig"
+"ipados-18.7.12-22H390" = "gta4l_defconfig"
 
 # S5z34: the Tab A7 has no mechanical Home button, so the ADT declares the
 # physical buttons it does have and tells MobileGestalt/SpringBoard that this
