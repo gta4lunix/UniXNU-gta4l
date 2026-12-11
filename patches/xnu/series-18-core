@@ -55,6 +55,7 @@ arch:../../../patches/xnu/zzy-staged-system-apps.patch
 arch:../../../patches/xnu/zzyb-native-cryptex-os-view.patch
 arch:../../../patches/xnu/zzyc-owner-skip-launch-constraints.patch
 device:patches/xnu-11417/zzz-boot-progress.patch
+device:patches/xnu/gta4l-s5z25-console-base.patch
 device:patches/xnu-11417/bcm2837-machine-config.patch
 device:patches/xnu-11417/bcm2837-no-cpu-counters.patch
 component:XnuPrelink/patches/xnu-10063.141.1-security-init.patch

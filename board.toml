@@ -26,8 +26,6 @@ archives = [
   "build-corecrypto-14.py --namespace",
   "component:ArmDTPlatform",
   "component:ArmCpu",
-  "component:SoftwareAES",
-  "build-software-aes-bindings.py",
   "build-mockfs-fixture.py",
   "build-libpthread-kernel.py",
   "build-platform-power.py",
@@ -302,7 +300,7 @@ boot_partition_bytes = 100663296
 # Phase 1 (18.7.12): the XNU core and the shared archives only. The board
 # archives stay out until the 22H390 ABI re-qualification in Phase 2.
 [os_overrides."ipados-18.7.12-22H390".components]
-include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "GopFramebuffer", "QcomGeniSpi"]
+include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "GopFramebuffer", "QcomGeniSpi"]
 
 [os_overrides."ipados-18.7.12-22H390".kernel]
 patch_series = ["device:patches/xnu/series-18-core"]
@@ -311,8 +309,6 @@ archives = [
   "build-corecrypto-14.py --namespace",
   "component:ArmDTPlatform",
   "component:ArmCpu",
-  "component:SoftwareAES",
-  "build-software-aes-bindings.py",
   "build-mockfs-fixture.py",
   "build-libpthread-kernel.py",
 ]
