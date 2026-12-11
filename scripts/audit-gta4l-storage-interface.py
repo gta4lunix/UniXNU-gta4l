@@ -186,7 +186,7 @@ def main() -> int:
             "--esp", str(esp), "--kernel", str(kernel),
             "--fixture", str(gdb_run),
             "--qemu-accel", "tcg", "--qemu-memory-mib", "1024",
-            "--gic-version", "3", "--smp", "2",
+            "--gic-version", "3", "--smp", "1",
             "--system-registers",
             "--read-memory", f"{meta:x}:50",
             "--read-memory", f"{service_meta:x}:50",
