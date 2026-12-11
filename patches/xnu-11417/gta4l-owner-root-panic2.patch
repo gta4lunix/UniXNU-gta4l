@@ -1,0 +1,1061 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 2541b0d..64b1207 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -2261,6 +2261,25 @@ struct execsw {
+ 	{ NULL, NULL}
+ };
+ 
++/* Device diagnostic: count a started SpringBoard once the image activation
++ * has succeeded.  This covers plain posix_spawn (which never reaches
++ * proc_exec_switch_task) as well as execve. */
++static void
++gta4l_note_image_start(struct image_params *imgp)
++{
++	extern volatile uint64_t gta4l_sb_starts;
++	proc_t new_proc;
++
++	if (imgp->ip_new_thread == NULL) {
++		return;
++	}
++	new_proc = (proc_t)get_bsdthreadtask_info(imgp->ip_new_thread);
++	if (new_proc != PROC_NULL &&
++	    strcmp(new_proc->p_name, "SpringBoard") == 0) {
++		__atomic_fetch_add(&gta4l_sb_starts, 1, __ATOMIC_RELAXED);
++	}
++}
++
+ 
+ /*
+  * exec_activate_image
+@@ -2448,6 +2467,7 @@ encapsulated_binary:
+ 	if (error == -1) {
+ 		error = ENOEXEC;
+ 	} else if (error == 0) {
++		gta4l_note_image_start(imgp);
+ 		if (imgp->ip_flags & IMGPF_INTERPRET && ndp->ni_vp) {
+ 			AUDIT_ARG(vnpath, ndp->ni_vp, ARG_VNODE2);
+ 		}
+@@ -5164,6 +5184,7 @@ proc_exec_switch_task(proc_t old_proc, proc_t new_proc, task_t old_task, task_t
+ 		}
+ 
+ 		proc_list_unlock();
++
+ #if CONFIG_EXCLAVES
+ 		if (task_inherit_conclave(old_task, new_task, imgp->ip_vp,
+ 		    (int64_t)imgp->ip_arch_offset) != KERN_SUCCESS) {
+@@ -5223,25 +5244,241 @@ proc_exec_switch_task(proc_t old_proc, proc_t new_proc, task_t old_task, task_t
+  * TODO:	Dynamic linker header address on stack is copied via suword()
+  */
+ /* Device diagnostic: total exec/exit activity for the boot deadline. */
++#define GTA4L_EXIT_NS 40
++#define GTA4L_EXIT_RING 4
++#define GTA4L_EXIT_TOP 8
++#define GTA4L_NAME_TOP 4
++#define GTA4L_DESC_MAX 80
++#define GTA4L_SB_DESC_MAX 64
++struct gta4l_exit_seen {
++	char name[32];
++	int pid;
++	int status;
++	int ns;
++	uint64_t code;
++};
++struct gta4l_exit_top {
++	char name[32];
++	uint64_t count;
++};
+ volatile uint64_t gta4l_exec_count = 0;
+ volatile uint64_t gta4l_exit_count = 0;
++volatile uint64_t gta4l_handoff_count = 0;
+ volatile int gta4l_exit_pid = -1;
+ volatile int gta4l_exit_status = 0;
+ volatile int gta4l_exit_ns = 0;
+ volatile uint64_t gta4l_exit_code = 0;
+ char gta4l_exit_name[32] = "none";
++volatile uint64_t gta4l_sb_starts = 0;
++volatile uint64_t gta4l_sb_exits = 0;
++volatile uint64_t gta4l_tramp_aborts = 0;
++volatile int gta4l_sb_last_status = 0;
++volatile int gta4l_sb_last_ns = 0;
++volatile uint64_t gta4l_sb_last_code = 0;
++static uint64_t gta4l_exit_ns_count[GTA4L_EXIT_NS];
++/* Jetsam is OS_REASON_JETSAM (namespace 1); its subcode is a
++ * JETSAM_REASON_* value 1-15 or 100 for the CPU limit. */
++#define GTA4L_JETSAM_REASONS 16
++static uint64_t gta4l_jetsam_reason[GTA4L_JETSAM_REASONS];
++static uint64_t gta4l_jetsam_cpulimit;
++static char gta4l_jetsam_name[32] = "none";
++static int gta4l_jetsam_pid = -1;
++static uint64_t gta4l_jetsam_code;
++/* Last OS_REASON_SIGNAL exit; osr_code carries the signal number. */
++static char gta4l_sig_last_name[32] = "none";
++static int gta4l_sig_last_pid = -1;
++static uint64_t gta4l_sig_last_code;
++static struct gta4l_exit_seen gta4l_abn_seen[GTA4L_EXIT_RING];
++static int gta4l_abn_seen_count, gta4l_abn_seen_next;
++static struct gta4l_exit_top gta4l_abn_top[GTA4L_EXIT_TOP];
++static int gta4l_abn_top_count;
++static struct gta4l_exit_top gta4l_objc_top[GTA4L_NAME_TOP];
++static int gta4l_objc_top_count;
++static struct gta4l_exit_top gta4l_sig_top[GTA4L_NAME_TOP];
++static int gta4l_sig_top_count;
++static char gta4l_objc_desc[GTA4L_DESC_MAX + 1] = "none";
++static char gta4l_sb_desc[GTA4L_SB_DESC_MAX + 1] = "none";
++
++/* Remember the most frequent names without allocating: replace the least
++ * frequent slot when full. Diagnostics only; a lost update under concurrent
++ * exits is acceptable. */
++static void
++gta4l_note_top(struct gta4l_exit_top *table, int *used, int capacity,
++    const char *name)
++{
++	int i, smallest;
++
++	for (i = 0; i < *used; i++) {
++		if (strcmp(table[i].name, name) == 0) {
++			table[i].count++;
++			return;
++		}
++	}
++	if (*used < capacity) {
++		i = (*used)++;
++	} else {
++		smallest = 0;
++		for (i = 1; i < capacity; i++) {
++			if (table[i].count < table[smallest].count) {
++				smallest = i;
++			}
++		}
++		i = smallest;
++	}
++	strlcpy(table[i].name, name, sizeof(table[i].name));
++	table[i].count = 1;
++}
++
++static void
++gta4l_copy_desc(char *dst, size_t capacity, const char *desc)
++{
++	size_t n, i;
++
++	n = (desc != NULL) ? strnlen(desc, capacity - 1) : 0;
++	if (n == 0) {
++		strlcpy(dst, "none", capacity);
++		return;
++	}
++	for (i = 0; i < n; i++) {
++		unsigned char c = (unsigned char)desc[i];
++
++		dst[i] = (c >= 0x20 && c < 0x7f) ? (char)c : '.';
++	}
++	dst[n] = '\0';
++}
++
++/* Highest observed jetsam reason; 0 means none.  Codes 1-15 use their own
++ * slot and 100 (CPU limit) is counted separately. */
++static uint64_t
++gta4l_jetsam_top_reason(void)
++{
++	uint64_t top = 0;
++	unsigned i, reason = 0;
++
++	for (i = 0; i < GTA4L_JETSAM_REASONS; i++) {
++		if (gta4l_jetsam_reason[i] > top) {
++			top = gta4l_jetsam_reason[i];
++			reason = i;
++		}
++	}
++	if (gta4l_jetsam_cpulimit > top) {
++		reason = 100;
++	}
++	return reason;
++}
++
++static void
++gta4l_note_abnormal(int pid, const char *name, int status, int ns,
++    uint64_t code, const char *desc)
++{
++	int last;
++
++	gta4l_note_top(gta4l_abn_top, &gta4l_abn_top_count, GTA4L_EXIT_TOP,
++	    name);
++	if (ns == 8) {
++		gta4l_note_top(gta4l_objc_top, &gta4l_objc_top_count,
++		    GTA4L_NAME_TOP, name);
++		gta4l_copy_desc(gta4l_objc_desc, sizeof(gta4l_objc_desc),
++		    desc);
++		if (strcmp(name, "SpringBoard") == 0) {
++			gta4l_copy_desc(gta4l_sb_desc, sizeof(gta4l_sb_desc),
++			    desc);
++		}
++		if (desc != NULL &&
++		    strncmp(desc, "couldn't dlopen libobjc-trampolines",
++		    sizeof("couldn't dlopen libobjc-trampolines") - 1) == 0) {
++			__atomic_fetch_add(&gta4l_tramp_aborts, 1,
++			    __ATOMIC_RELAXED);
++		}
++	} else if (ns == 2) {
++		gta4l_note_top(gta4l_sig_top, &gta4l_sig_top_count,
++		    GTA4L_NAME_TOP, name);
++	}
++
++	/* Coalesce repeats of the newest name so the four slots show variety. */
++	if (gta4l_abn_seen_count > 0) {
++		last = (gta4l_abn_seen_next + GTA4L_EXIT_RING - 1) %
++		    GTA4L_EXIT_RING;
++		if (strcmp(gta4l_abn_seen[last].name, name) == 0) {
++			gta4l_abn_seen[last].pid = pid;
++			gta4l_abn_seen[last].status = status;
++			gta4l_abn_seen[last].ns = ns;
++			gta4l_abn_seen[last].code = code;
++			return;
++		}
++	}
++	{
++		struct gta4l_exit_seen *slot =
++		    &gta4l_abn_seen[gta4l_abn_seen_next];
++
++		strlcpy(slot->name, name, sizeof(slot->name));
++		slot->pid = pid;
++		slot->status = status;
++		slot->ns = ns;
++		slot->code = code;
++		gta4l_abn_seen_next = (gta4l_abn_seen_next + 1) %
++		    GTA4L_EXIT_RING;
++		if (gta4l_abn_seen_count < GTA4L_EXIT_RING) {
++			gta4l_abn_seen_count++;
++		}
++	}
++}
+ 
+ void
+-gta4l_note_exit(int pid, const char *name, int status, int ns, uint64_t code)
++gta4l_note_exit(int pid, const char *name, int status, int ns, uint64_t code,
++    int shadow, const char *desc)
+ {
+-	if (name != NULL) {
+-		strlcpy(gta4l_exit_name, name, sizeof(gta4l_exit_name));
++	unsigned index = (ns >= 0 && ns < GTA4L_EXIT_NS) ? (unsigned)ns : 0u;
++
++	if (name == NULL) {
++		name = "?";
++	}
++	__atomic_fetch_add(&gta4l_exit_count, 1, __ATOMIC_RELAXED);
++
++	/* An exec handoff is the old proc record leaving after its successor
++	 * took over; count it apart so it cannot pollute the exit picture. */
++	if (shadow) {
++		__atomic_fetch_add(&gta4l_handoff_count, 1, __ATOMIC_RELAXED);
++		return;
+ 	}
++
++	strlcpy(gta4l_exit_name, name, sizeof(gta4l_exit_name));
+ 	gta4l_exit_pid = pid;
+ 	gta4l_exit_status = status;
+ 	gta4l_exit_ns = ns;
+ 	gta4l_exit_code = code;
+-	__atomic_fetch_add(&gta4l_exit_count, 1, __ATOMIC_RELAXED);
++	__atomic_fetch_add(&gta4l_exit_ns_count[index], 1, __ATOMIC_RELAXED);
++
++	if (ns == 1) {
++		if (code < GTA4L_JETSAM_REASONS) {
++			__atomic_fetch_add(&gta4l_jetsam_reason[code], 1,
++			    __ATOMIC_RELAXED);
++		} else if (code == 100) {
++			__atomic_fetch_add(&gta4l_jetsam_cpulimit, 1,
++			    __ATOMIC_RELAXED);
++		}
++		strlcpy(gta4l_jetsam_name, name,
++		    sizeof(gta4l_jetsam_name));
++		gta4l_jetsam_pid = pid;
++		gta4l_jetsam_code = code;
++	}
++	if (ns == 2) {
++		strlcpy(gta4l_sig_last_name, name,
++		    sizeof(gta4l_sig_last_name));
++		gta4l_sig_last_pid = pid;
++		gta4l_sig_last_code = code;
++	}
++
++	if (strcmp(name, "SpringBoard") == 0) {
++		__atomic_fetch_add(&gta4l_sb_exits, 1, __ATOMIC_RELAXED);
++		gta4l_sb_last_status = status;
++		gta4l_sb_last_ns = ns;
++		gta4l_sb_last_code = code;
++	}
++
++	if (ns != 0 || status != 0) {
++		gta4l_note_abnormal(pid, name, status, ns, code, desc);
++	}
+ }
+ 
+ /* ARGSUSED */
+@@ -7341,6 +7578,7 @@ volatile dev_t native_owner_data_device = NODEV;
+ uint64_t native_owner_data_seed_base, native_owner_data_seed_size;
+ uint8_t native_owner_data_seed_sha256[32];
+ char native_owner_data_device_path[64];
++mount_t gta4l_owner_data_mount = NULL;
+ 
+ /* Boot-time read-only union views of owner-provided GPU addon content over sealed system directories, mounted after the Data mount and
+  * before launchd starts: the Adreno Metal plugin bundle over /System/Library/Extensions (the original Metal discovery loads
+@@ -8182,6 +8420,7 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ 	if (actual != device || (vfs_flags(data_mount) & MNT_RDONLY) ||
+ 	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
+ 	if (!error) native_owner_data_stage = 4;
++	if (!error) gta4l_owner_data_mount = data_mount;
+ 	if (!error) native_gpu_addon_prepare(p, scratch);
+ 	if (!error) native_staged_apps_prepare(p, scratch, data_mount);
+ done:
+@@ -8222,6 +8461,10 @@ struct gta4l_deadline_sample {
+ 	unsigned int mem_free, mem_wire, mem_active, mem_inactive;
+ 	unsigned int mem_spec, mem_compressed, mem_level;
+ 	int procs;
++	unsigned int sb_hint, bb_hint;
++	int sb_wait, bb_wait;
++	unsigned int sb_class, bb_class, sb_link;
++	char sb_service[16];
+ };
+ static struct gta4l_deadline_sample gta4l_first_sample;
+ static int gta4l_first_sample_valid = 0;
+@@ -8259,58 +8502,310 @@ gta4l_deadline_read(struct gta4l_deadline_sample *s)
+ 	clock_get_uptime(&s->uptime);
+ }
+ 
++static int gta4l_proc_wait_class(const char *, unsigned *, int *,
++    unsigned *, unsigned *, char *, size_t);
++
+ static void
+ gta4l_deadline_sample(thread_call_param_t p0 __unused,
+     thread_call_param_t p1 __unused)
+ {
+ 	gta4l_deadline_read(&gta4l_first_sample);
++	gta4l_first_sample.sb_hint = 255;
++	gta4l_first_sample.sb_wait = 9;
++	gta4l_first_sample.sb_class = 0;
++	gta4l_first_sample.sb_link = 0;
++	gta4l_first_sample.sb_service[0] = '\0';
++	gta4l_first_sample.bb_hint = 255;
++	gta4l_first_sample.bb_wait = 9;
++	gta4l_first_sample.bb_class = 0;
++	(void)gta4l_proc_wait_class("SpringBoard",
++	    &gta4l_first_sample.sb_hint, &gta4l_first_sample.sb_wait,
++	    &gta4l_first_sample.sb_class, &gta4l_first_sample.sb_link,
++	    gta4l_first_sample.sb_service,
++	    sizeof(gta4l_first_sample.sb_service));
++	(void)gta4l_proc_wait_class("backboardd",
++	    &gta4l_first_sample.bb_hint, &gta4l_first_sample.bb_wait,
++	    &gta4l_first_sample.bb_class, NULL, NULL, 0);
+ 	gta4l_first_sample_valid = 1;
+ }
+ 
++static int
++gta4l_proc_named(const char *name)
++{
++	proc_t p;
++	int found = 0;
++
++	proc_list_lock();
++	ALLPROC_FOREACH(p) {
++		if (p->p_stat == SIDL || proc_is_shadow(p)) {
++			continue;
++		}
++		if (strcmp(p->p_name, name) == 0) {
++			found = 1;
++			break;
++		}
++	}
++	proc_list_unlock();
++	return found;
++}
++
++static int
++gta4l_proc_pid_named(const char *name)
++{
++	proc_t p;
++	int pid = -1;
++
++	proc_list_lock();
++	ALLPROC_FOREACH(p) {
++		if (p->p_stat == SIDL || proc_is_shadow(p)) {
++			continue;
++		}
++		if (strcmp(p->p_name, name) == 0) {
++			pid = proc_getpid(p);
++			break;
++		}
++	}
++	proc_list_unlock();
++	return pid;
++}
++
++/* Sample only the first thread's wait class and, for a special-reply
++ * receive, its sync-IPC destination.  proc_find supplies a proc reference,
++ * proc_lock plus proc_thread is the documented BSD pattern, and
++ * thread_reference keeps the thread alive while state/block_hint, the waitq
++ * class and the bounded destination label are read.  No stack, wait event,
++ * turnstile, owner or user address is touched. */
++static int
++gta4l_proc_wait_class(const char *name, unsigned *hint, int *waiting,
++    unsigned *wclass, unsigned *link, char *service, size_t service_size)
++{
++	extern proc_t proc_find(int);
++	extern int proc_rele(proc_t);
++	extern thread_t proc_thread(proc_t);
++	extern void thread_reference(thread_t);
++	extern void thread_deallocate(thread_t);
++	extern void gta4l_thread_wait_class(thread_t, unsigned *, int *,
++	    unsigned *, unsigned *, char *, size_t)
++	    __attribute__((weak_import));
++	proc_t p;
++	thread_t t = THREAD_NULL;
++	int pid;
++
++	if (link != NULL) {
++		*link = 0;
++	}
++	if ((service != NULL) && (service_size != 0)) {
++		service[0] = '\0';
++	}
++	pid = gta4l_proc_pid_named(name);
++	if (pid < 0) {
++		return 0;
++	}
++	p = proc_find(pid);
++	if (p == PROC_NULL) {
++		return 0;
++	}
++	proc_lock(p);
++	t = proc_thread(p);
++	if (t != THREAD_NULL) {
++		thread_reference(t);
++	}
++	proc_unlock(p);
++	if (t == THREAD_NULL) {
++		proc_rele(p);
++		return 0;
++	}
++	if (gta4l_thread_wait_class != NULL) {
++		gta4l_thread_wait_class(t, hint, waiting, wclass, link,
++		    service, service_size);
++	} else {
++		*hint = 255;
++		*waiting = 9;
++		*wclass = 0;
++	}
++	thread_deallocate(t);
++	proc_rele(p);
++	return 1;
++}
++
+ static void
+-gta4l_deadline_fire(thread_call_param_t p0 __unused,
+-    thread_call_param_t p1 __unused)
++gta4l_leading_name(struct gta4l_exit_top *table, int used, char *out,
++    size_t size)
++{
++	uint64_t count = 0;
++	const char *name = "none";
++	int i;
++
++	for (i = 0; i < used; i++) {
++		if (table[i].count > count) {
++			count = table[i].count;
++			name = table[i].name;
++		}
++	}
++	snprintf(out, size, "%.12s/%llu", name,
++	    (unsigned long long)count);
++}
++
++static void
++gta4l_format_top3(char *out, size_t size)
++{
++	struct gta4l_exit_top sorted[GTA4L_EXIT_TOP];
++	size_t pos = 0;
++	int i, j, n = gta4l_abn_top_count;
++
++	if (n > GTA4L_EXIT_TOP) {
++		n = GTA4L_EXIT_TOP;
++	}
++	for (i = 0; i < n; i++) {
++		sorted[i] = gta4l_abn_top[i];
++	}
++	for (i = 0; i < n; i++) {
++		for (j = i + 1; j < n; j++) {
++			if (sorted[j].count > sorted[i].count) {
++				struct gta4l_exit_top tmp = sorted[i];
++
++				sorted[i] = sorted[j];
++				sorted[j] = tmp;
++			}
++		}
++	}
++	if (n == 0) {
++		strlcpy(out, "none/0", size);
++		return;
++	}
++	for (i = 0; i < n && i < 3; i++) {
++		pos += snprintf(out + pos, size - pos, "%s%.12s/%llu",
++		    i ? ";" : "", sorted[i].name,
++		    (unsigned long long)sorted[i].count);
++		if (pos >= size) {
++			break;
++		}
++	}
++}
++
++static void
++gta4l_build_summary(char *buffer, size_t size)
+ {
+ 	extern void native_owner_root_panic_summary(char *, size_t);
++	extern void gta4l_format_brk(char *, size_t);
++	extern unsigned long cs_validate_page_bad_hash;
++	extern volatile int native_owner_sr_calls;
++	extern volatile int native_owner_sr_stage;
++	extern volatile int native_owner_sr_error;
++	extern volatile int native_owner_sr_kr;
++	extern volatile int native_owner_sr_files;
++	extern volatile uint64_t native_owner_sr_ready_ticks;
++	extern volatile int native_owner_cache_native_union;
++	extern volatile uint64_t native_owner_cache_actual_mount_flags;
++	extern uint64_t cs_native4k_read_ticks;
++	extern uint64_t cs_native4k_hash_ticks;
++	extern unsigned int vm_page_free_count;
++	extern unsigned int vm_page_wire_count;
+ 	char summary[192];
++	char abn4[72] = "none";
++	char top3[72] = "none/0";
++	char objc[28] = "none/0";
++	char sig[28] = "none/0";
++	char brk[360] = "none";
+ 	struct gta4l_deadline_sample now;
+-	uint64_t win0[15] = {0};
+-	uint64_t win1[15] = {0};
++	struct vfsstatfs *sfs;
++	uint64_t up_ns = 0, read_ns = 0, hash_ns = 0, ready_ns = 0;
++	uint64_t ns_1, ns_2, ns_3, ns_7, ns_8, ns_9, ns_25, ns_other;
++	uint64_t ns_printed;
++	uint64_t data_blocks = 0, data_bfree = 0;
++	uint64_t data_files = 0, data_ffree = 0;
++	unsigned int mem_free = 0, mem_wire = 0;
++	int alive_logd, alive_configd, alive_backboard;
++	int alive_spring, alive_media;
++	int bbpid;
++	size_t pos = 0;
++	int i;
++	int union_root;
++	uint64_t union_flags;
+ 	proc_t p = initproc;
+ 	const char *name = (p != PROC_NULL) ? p->p_name : "none";
+ 	int pbin = (p != PROC_NULL) ? csproc_get_platform_binary(p) : -1;
+-	uint64_t delta_ns = 0;
+ 
++	if ((buffer == NULL) || (size == 0u)) {
++		return;
++	}
+ 	native_owner_root_panic_summary(summary, sizeof(summary));
+ 	gta4l_deadline_read(&now);
+-	if (native_gta4l_emmc_window != NULL) {
+-		native_gta4l_emmc_window(0, win0);
+-		native_gta4l_emmc_window(1, win1);
+-	}
+-	if (gta4l_first_sample_valid &&
+-	    (now.uptime > gta4l_first_sample.uptime)) {
+-		absolutetime_to_nanoseconds(now.uptime -
+-		    gta4l_first_sample.uptime, &delta_ns);
+-	}
+-	panic("gta4l j: cache=%d/%d/%d data=%d/%d dev=%x size=%llx pid1=%s "
+-	    "pb=%d t0 ram=%llu/%llu/%llu emmc=%llu/%llu vrfy=%llu/%llu np=%d "
+-	    "t1 ram=%llu/%llu/%llu emmc=%llu/%llu vrfy=%llu/%llu np=%d dt=%llu "
+-	    "p0 r=%llu b=%llu e=%llu l=%llx n=%llx x=%llx bin=%llu/%llu/%llu "
+-	    "pid=%llu/%llu/%llu "
+-	    "p1 r=%llu b=%llu e=%llu l=%llx n=%llx x=%llx bin=%llu/%llu/%llu "
+-	    "pid=%llu/%llu/%llu %s",
++	absolutetime_to_nanoseconds(now.uptime, &up_ns);
++	absolutetime_to_nanoseconds(cs_native4k_read_ticks, &read_ns);
++	absolutetime_to_nanoseconds(cs_native4k_hash_ticks, &hash_ns);
++	absolutetime_to_nanoseconds(native_owner_sr_ready_ticks, &ready_ns);
++	union_root = native_owner_cache_native_union;
++	union_flags = native_owner_cache_actual_mount_flags;
++
++	for (i = 0; i < gta4l_abn_seen_count; i++) {
++		int slot = (gta4l_abn_seen_next + GTA4L_EXIT_RING -
++		    gta4l_abn_seen_count + i) % GTA4L_EXIT_RING;
++
++		pos += snprintf(abn4 + pos, sizeof(abn4) - pos,
++		    "%s%.12s/%d/%d/%d/%llx", i ? ";" : "",
++		    gta4l_abn_seen[slot].name, gta4l_abn_seen[slot].pid,
++		    gta4l_abn_seen[slot].status,
++		    gta4l_abn_seen[slot].ns,
++		    (unsigned long long)gta4l_abn_seen[slot].code);
++		if (pos >= sizeof(abn4)) {
++			break;
++		}
++	}
++	gta4l_format_top3(top3, sizeof(top3));
++	gta4l_leading_name(gta4l_objc_top, gta4l_objc_top_count, objc,
++	    sizeof(objc));
++	gta4l_leading_name(gta4l_sig_top, gta4l_sig_top_count, sig,
++	    sizeof(sig));
++	gta4l_format_brk(brk, sizeof(brk));
++
++	ns_1 = gta4l_exit_ns_count[1];
++	ns_2 = gta4l_exit_ns_count[2];
++	ns_3 = gta4l_exit_ns_count[3];
++	ns_7 = gta4l_exit_ns_count[7];
++	ns_8 = gta4l_exit_ns_count[8];
++	ns_9 = gta4l_exit_ns_count[9];
++	ns_25 = gta4l_exit_ns_count[25];
++	ns_printed = ns_1 + ns_2 + ns_3 + ns_7 + ns_8 + ns_9 + ns_25;
++	ns_other = (gta4l_exit_count > ns_printed + gta4l_handoff_count) ?
++	    gta4l_exit_count - ns_printed - gta4l_handoff_count : 0;
++
++	sfs = (gta4l_owner_data_mount != NULL) ?
++	    vfs_statfs(gta4l_owner_data_mount) : NULL;
++	if (sfs != NULL) {
++		data_blocks = (uint64_t)sfs->f_blocks;
++		data_bfree = (uint64_t)sfs->f_bfree;
++		data_files = (uint64_t)sfs->f_files;
++		data_ffree = (uint64_t)sfs->f_ffree;
++	}
++	mem_free = vm_page_free_count;
++	mem_wire = vm_page_wire_count;
++	bbpid = gta4l_proc_pid_named("backboardd");
++	alive_backboard = (bbpid >= 0);
++	alive_logd = gta4l_proc_named("logd");
++	alive_configd = gta4l_proc_named("configd");
++	alive_spring = gta4l_proc_named("SpringBoard");
++	alive_media = gta4l_proc_named("mediaserverd");
++
++	snprintf(buffer, size,
++	    "gta4l s5r: cache=%d/%d/%d data=%d/%d up=%llu ready=%llu "
++	    "pid1=%s pb=%d "
++	    "ram=%llu/%llu/%llu emmc=%llu/%llu vrfy=%llu/%llu np=%d "
++	    "bad=%lu tick=rd=%llu h=%llu "
++	    "sr=%d/%d/%d/%x/%d union=%d/%llx "
++	    "ex=%llu/%llu xh=%llu "
++	    "ns=1/2/3/7/8/9/25/o=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu "
++	    "brk=%s "
++	    "sb=%llu/%llu/%d/%d/%llx bbpid=%d "
++	    "data=%llu/%llu/%llu/%llu mem=%u/%u "
++	    "alive=logd%d/configd%d/backboard%d/spring%d/media%d %s "
++	    "abn4=%s top3=%s objc=%s sig=%s "
++	    "tramp=%llu odesc=%s sodesc=%s",
+ 	    native_owner_cache_status, native_owner_cache_mount_status,
+ 	    native_owner_cache_stage, native_owner_data_status,
+-	    native_owner_data_stage, (unsigned)native_owner_data_device,
+-	    (unsigned long long)native_owner_data_seed_size, name, pbin,
+-	    (unsigned long long)gta4l_first_sample.ram_reads,
+-	    (unsigned long long)gta4l_first_sample.ram_writes,
+-	    (unsigned long long)gta4l_first_sample.ram_failures,
+-	    (unsigned long long)gta4l_first_sample.emmc_requests,
+-	    (unsigned long long)gta4l_first_sample.emmc_blocks,
+-	    (unsigned long long)gta4l_first_sample.verify_spans,
+-	    (unsigned long long)gta4l_first_sample.verify_bytes,
+-	    gta4l_first_sample.procs,
++	    native_owner_data_stage,
++	    (unsigned long long)(up_ns / 1000000000ULL),
++	    (unsigned long long)(ready_ns / 1000000000ULL), name, pbin,
+ 	    (unsigned long long)now.ram_reads,
+ 	    (unsigned long long)now.ram_writes,
+ 	    (unsigned long long)now.ram_failures,
+@@ -8318,20 +8813,51 @@ gta4l_deadline_fire(thread_call_param_t p0 __unused,
+ 	    (unsigned long long)now.emmc_blocks,
+ 	    (unsigned long long)now.verify_spans,
+ 	    (unsigned long long)now.verify_bytes, now.procs,
+-	    (unsigned long long)(delta_ns / 1000000ULL),
+-	    (unsigned long long)win0[0], (unsigned long long)win0[1],
+-	    (unsigned long long)win0[2], (unsigned long long)win0[4],
+-	    (unsigned long long)win0[5], (unsigned long long)win0[6],
+-	    (unsigned long long)win0[7], (unsigned long long)win0[8],
+-	    (unsigned long long)win0[9], (unsigned long long)win0[10],
+-	    (unsigned long long)win0[11], (unsigned long long)win0[12],
+-	    (unsigned long long)win1[0], (unsigned long long)win1[1],
+-	    (unsigned long long)win1[2], (unsigned long long)win1[4],
+-	    (unsigned long long)win1[5], (unsigned long long)win1[6],
+-	    (unsigned long long)win1[7], (unsigned long long)win1[8],
+-	    (unsigned long long)win1[9], (unsigned long long)win1[10],
+-	    (unsigned long long)win1[11], (unsigned long long)win1[12],
+-	    summary);
++	    cs_validate_page_bad_hash,
++	    (unsigned long long)(read_ns / 1000000ULL),
++	    (unsigned long long)(hash_ns / 1000000ULL),
++	    native_owner_sr_calls, native_owner_sr_stage,
++	    native_owner_sr_error, (unsigned)native_owner_sr_kr,
++	    native_owner_sr_files, union_root,
++	    (unsigned long long)union_flags,
++	    (unsigned long long)gta4l_exec_count,
++	    (unsigned long long)gta4l_exit_count,
++	    (unsigned long long)gta4l_handoff_count,
++	    (unsigned long long)ns_1, (unsigned long long)ns_2,
++	    (unsigned long long)ns_3, (unsigned long long)ns_7,
++	    (unsigned long long)ns_8, (unsigned long long)ns_9,
++	    (unsigned long long)ns_25, (unsigned long long)ns_other,
++	    brk,
++	    (unsigned long long)gta4l_sb_starts,
++	    (unsigned long long)gta4l_sb_exits,
++	    gta4l_sb_last_status, gta4l_sb_last_ns,
++	    (unsigned long long)gta4l_sb_last_code, bbpid,
++	    (unsigned long long)data_blocks,
++	    (unsigned long long)data_bfree,
++	    (unsigned long long)data_files,
++	    (unsigned long long)data_ffree, mem_free, mem_wire,
++	    alive_logd, alive_configd, alive_backboard, alive_spring,
++	    alive_media, summary,
++	    abn4, top3, objc, sig,
++	    (unsigned long long)gta4l_tramp_aborts,
++	    gta4l_objc_desc, gta4l_sb_desc);
++}
++
++void gta4l_panic_suffix(char *, size_t);
++void
++gta4l_panic_suffix(char *buffer, size_t size)
++{
++	gta4l_build_summary(buffer, size);
++}
++
++static void
++gta4l_deadline_fire(thread_call_param_t p0 __unused,
++    thread_call_param_t p1 __unused)
++{
++	char line[1024];
++
++	gta4l_build_summary(line, sizeof(line));
++	panic("%s", line);
+ }
+ #endif
+ 
+@@ -8488,8 +9014,15 @@ load_init_program(proc_t p)
+ 		    sizeof(seconds)) && seconds) {
+ 			static thread_call_t sample_call;
+ 			static thread_call_t fire_call;
+-			uint32_t early = seconds / 4u;
++			uint32_t early = 0;
+ 
++			/* The cache pre-read dominates the first minutes, so
++			 * the comparison sample can be set explicitly. */
++			if (!PE_parse_boot_argn("gta4l-sample", &early,
++			    sizeof(early)) || (early == 0u) ||
++			    (early >= seconds)) {
++				early = seconds / 4u;
++			}
+ 			if (early == 0u) {
+ 				early = 1u;
+ 			}
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index 71ad7db..17bbb7c 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1871,14 +1871,30 @@ proc_handle_critical_exit(proc_t p, int rv)
+ 	sync(p, (void *)NULL, (int *)NULL);
+ 	const uint64_t panic_options_mask = DEBUGGER_OPTION_INITPROC_PANIC | DEBUGGER_OPTION_USERSPACE_INITIATED_PANIC;
+ 
+-	if (p->p_exit_reason == OS_REASON_NULL) {
+-		panic_with_options(0, NULL, panic_options_mask, "%s -- no exit reason available -- (signal %d, exit status %d %s)",
+-		    prefix_str, WTERMSIG(rv), WEXITSTATUS(rv), ((proc_getcsflags(p) & CS_KILLED) ? "CS_KILLED" : ""));
+-	} else {
+-		panic_with_options(0, NULL, panic_options_mask, "%s %s -- exit reason namespace %d subcode 0x%llx description: %." LAUNCHD_PANIC_REASON_STRING_MAXLEN "s",
+-		    ((proc_getcsflags(p) & CS_KILLED) ? "CS_KILLED" : ""),
+-		    prefix_str, p->p_exit_reason->osr_namespace, p->p_exit_reason->osr_code,
+-		    exit_reason_desc ? exit_reason_desc : "none");
++	{
++		extern void gta4l_panic_suffix(char *, size_t)
++		    __attribute__((weak_import));
++		char gta4l_suffix[1024];
++		const char *gta4l_tail = "";
++
++		gta4l_suffix[0] = '\0';
++		if (gta4l_panic_suffix != NULL) {
++			gta4l_panic_suffix(gta4l_suffix, sizeof(gta4l_suffix));
++			if (gta4l_suffix[0] != '\0') {
++				gta4l_tail = gta4l_suffix;
++			}
++		}
++		if (p->p_exit_reason == OS_REASON_NULL) {
++			panic_with_options(0, NULL, panic_options_mask, "%s -- no exit reason available -- (signal %d, exit status %d %s)%s%s",
++			    prefix_str, WTERMSIG(rv), WEXITSTATUS(rv), ((proc_getcsflags(p) & CS_KILLED) ? "CS_KILLED" : ""),
++			    (*gta4l_tail != '\0') ? " " : "", gta4l_tail);
++		} else {
++			panic_with_options(0, NULL, panic_options_mask, "%s %s -- exit reason namespace %d subcode 0x%llx description: %." LAUNCHD_PANIC_REASON_STRING_MAXLEN "s%s%s",
++			    ((proc_getcsflags(p) & CS_KILLED) ? "CS_KILLED" : ""),
++			    prefix_str, p->p_exit_reason->osr_namespace, p->p_exit_reason->osr_code,
++			    exit_reason_desc ? exit_reason_desc : "none",
++			    (*gta4l_tail != '\0') ? " " : "", gta4l_tail);
++		}
+ 	}
+ }
+ 
+@@ -1904,11 +1920,15 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 
+ 	{
+ 		extern void gta4l_note_exit(int, const char *, int, int,
+-		    uint64_t);
++		    uint64_t, int, const char *);
+ 
+ 		gta4l_note_exit(proc_getpid(p), p->p_name, rv,
+ 		    p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0,
+-		    p->p_exit_reason ? p->p_exit_reason->osr_code : 0);
++		    p->p_exit_reason ? p->p_exit_reason->osr_code : 0,
++		    proc_is_shadow(p),
++		    (p->p_exit_reason != NULL &&
++		    p->p_exit_reason->osr_namespace == OS_REASON_OBJC) ?
++		    exit_reason_get_string_desc(p->p_exit_reason) : NULL);
+ 	}
+ 
+ 	if (p->p_crash_behavior != 0 || p == initproc) {
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+index d913e69..4bc55a2 100644
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -5840,6 +5840,11 @@ __attribute__((used)) const uint32_t cs_native4k_hash_cache_version = 1;
+ unsigned long cs_native4k_full_blocks = 0;
+ unsigned long cs_native4k_page_checks = 0;
+ unsigned long cs_native4k_ready_blobs = 0;
++/* Board diagnostic: the last non-zero preparation result and the blob
++ * position where it stopped. Zero means the last blob completed. */
++unsigned long cs_native4k_last_error = 0;
++unsigned long long cs_native4k_last_limit = 0;
++unsigned long long cs_native4k_last_offset = 0;
+ /* The boot cost, for a board's diagnostics: mach_absolute_time ticks in vn_rdwr (the storage driver's work included) and in the
+  * hashing, and the bytes read. */
+ uint64_t cs_native4k_read_ticks = 0, cs_native4k_hash_ticks = 0, cs_native4k_bytes = 0;
+@@ -5967,6 +5972,11 @@ cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
+ 	os_atomic_inc(&cs_native4k_ready_blobs, relaxed);
+ 	error = 0;
+ out:
++	if (error != 0) {
++		cs_native4k_last_error = (unsigned long)error;
++		cs_native4k_last_limit = limit;
++		cs_native4k_last_offset = chunk;
++	}
+ 	kfree_data(buffer, CS_NATIVE4K_CHUNK);
+ 	if (storage) {
+ 		kmem_free(kernel_map, storage, allocation);
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+index d272d89..8e020f6 100644
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -1129,6 +1129,17 @@ out:
+ }
+ #endif
+ 
++/* Board diagnostic: shared-region map attempts and their result. */
++volatile int native_owner_sr_calls = 0;
++volatile int native_owner_sr_failures = 0;
++volatile int native_owner_sr_stage = 0;
++volatile int native_owner_sr_error = 0;
++volatile int native_owner_sr_kr = 0;
++volatile int native_owner_sr_files = 0;
++volatile uint64_t native_owner_sr_ready_ticks = 0;
++extern uint64_t mach_absolute_time(void);
++extern void gta4l_brk_record_shared_region(struct vm_shared_region *);
++
+ /*
+  * Setup part of _shared_region_map_and_slide().
+  * It had to be broken out of _shared_region_map_and_slide() to
+@@ -1639,6 +1650,10 @@ _shared_region_map_and_slide(
+ 	struct vnode                    *rdir_vp = NULL;
+ 	struct vm_shared_region         *shared_region = NULL;
+ 
++	native_owner_sr_calls++;
++	native_owner_sr_stage = 1;
++	native_owner_sr_files = (int)files_count;
++
+ 	/*
+ 	 * Get a reference to the current proc's root dir.
+ 	 * Need this to prevent racing with chroot.
+@@ -1660,8 +1675,11 @@ _shared_region_map_and_slide(
+ 	    &sr_file_mappings, &shared_region, rdir_vp);
+ 	if (error != 0) {
+ 		vnode_put(rdir_vp);
++		native_owner_sr_error = error;
++		native_owner_sr_failures++;
+ 		return error;
+ 	}
++	native_owner_sr_stage = 2;
+ 
+ 	/* map the file(s) into that shared region's submap */
+ 	kr = vm_shared_region_map_file(shared_region, files_count, sr_file_mappings);
+@@ -1693,6 +1711,17 @@ _shared_region_map_and_slide(
+ 		break;
+ 	}
+ 
++	native_owner_sr_stage = 3;
++	native_owner_sr_error = error;
++	native_owner_sr_kr = (int)kr;
++	if (error == 0) {
++		native_owner_sr_ready_ticks = mach_absolute_time();
++		gta4l_brk_record_shared_region(shared_region);
++	}
++	if (error != 0) {
++		native_owner_sr_failures++;
++	}
++
+ 	/*
+ 	 * Mark that this process is now using split libraries.
+ 	 */
+diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
+index 0bfcb98..66254e0 100644
+--- a/osfmk/kern/thread.c
++++ b/osfmk/kern/thread.c
+@@ -139,6 +139,7 @@
+ 
+ #include <ipc/ipc_kmsg.h>
+ #include <ipc/ipc_port.h>
++#include <ipc/ipc_service_port.h>
+ #include <bank/bank_types.h>
+ 
+ #include <vm/vm_kern_xnu.h>
+@@ -2045,6 +2046,126 @@ retrieve_thread_basic_info(thread_t thread, thread_basic_info_t basic_info)
+ 	return;
+ }
+ 
++/*
++ * Board diagnostic: classify a thread's wait state for the deadline summary
++ * and, for a special-reply receive, report the sync-IPC destination.
++ * While the thread lock is held, a waiting thread is still on its waitq, and
++ * its receive path holds a reference on the containing port, so the port
++ * cannot be freed.  waitq_type and ip_specialreply are immutable for that
++ * live object.  The helper reads state, block_hint, the waitq type and
++ * ip_specialreply under the thread lock; it takes no waitq or port lock
++ * there.  After dropping the thread lock it holds only the special reply
++ * port's mq lock, reads ip_sync_link_state, and takes references on that
++ * port and on the linked destination while the linkage is valid.  The
++ * destination's service label is copied under its mq lock, bounded by both
++ * the caller's buffer and the kernel's service-name maximum.  No stack, wait
++ * event, turnstile, owner or user address is touched.
++ */
++void
++gta4l_thread_wait_class(thread_t thread, unsigned *hint, int *waiting,
++    unsigned *wclass, unsigned *link, char *service, size_t service_size)
++{
++	ipc_port_t port = IPC_PORT_NULL;
++	ipc_port_t dest = IPC_PORT_NULL;
++	spl_t s;
++
++	*wclass = 0;
++	if (link != NULL) {
++		*link = 0;
++	}
++	if ((service != NULL) && (service_size != 0)) {
++		service[0] = '\0';
++	}
++	if (thread == THREAD_NULL) {
++		return;
++	}
++	s = splsched();
++	thread_lock(thread);
++	*waiting = (thread->state & TH_WAIT) ? 1 : 0;
++	*hint = (unsigned)thread->block_hint;
++	if (*waiting && !(thread->state & TH_WAKING) &&
++	    !waitq_is_null(thread->waitq)) {
++		switch (waitq_type(thread->waitq)) {
++		case WQT_PORT_SET:
++			*wclass = 2;
++			break;
++		case WQT_PORT:
++			port = ip_from_waitq(thread->waitq.wq_q);
++			if (port->ip_specialreply) {
++				*wclass = 3;
++				/*
++				 * Pin the port across the thread unlock.  The
++				 * waiter's receive already holds a reference,
++				 * so this is a second, short-lived one.
++				 */
++				ip_reference(port);
++			} else {
++				*wclass = 1;
++			}
++			break;
++		default:
++			break;
++		}
++	}
++	thread_unlock(thread);
++	splx(s);
++
++	if ((*wclass != 3) || (port == IPC_PORT_NULL)) {
++		return;
++	}
++
++	/*
++	 * The special reply port is linked to its destination under its mq
++	 * lock, and the link holds a reference on that destination.  Take
++	 * our own reference before unlocking; never hold two port locks.
++	 */
++	ip_mq_lock(port);
++	if (ip_active(port) && port->ip_specialreply) {
++		unsigned state = (unsigned)port->ip_sync_link_state;
++
++		if (link != NULL) {
++			*link = state;
++		}
++		if ((state == PORT_SYNC_LINK_PORT) &&
++		    (port->ip_sync_inheritor_port != IPC_PORT_NULL)) {
++			dest = port->ip_sync_inheritor_port;
++			ip_reference(dest);
++		}
++	}
++	ip_mq_unlock(port);
++
++	if (dest != IPC_PORT_NULL) {
++		ip_mq_lock(dest);
++		if (ip_active(dest) && dest->ip_service_port &&
++		    !ip_is_kolabeled(dest) && (dest->ip_splabel != NULL)) {
++#if CONFIG_SERVICE_PORT_INFO
++			ipc_service_port_label_t label =
++			    (ipc_service_port_label_t)dest->ip_splabel;
++			const char *name = label->ispl_service_name;
++
++			if ((name != NULL) && (service != NULL) &&
++			    (service_size != 0)) {
++				size_t n = 0;
++
++				while ((n + 1 < service_size) &&
++				    (n < MACH_SERVICE_PORT_INFO_STRING_NAME_MAX_BUF_LEN) &&
++				    (name[n] != '\0')) {
++					service[n] = name[n];
++					n++;
++				}
++				service[n] = '\0';
++			}
++#endif /* CONFIG_SERVICE_PORT_INFO */
++		}
++		ip_mq_unlock(dest);
++	}
++
++	ip_release(port);
++	if (dest != IPC_PORT_NULL) {
++		ip_release(dest);
++	}
++}
++
+ kern_return_t
+ thread_info_internal(
+ 	thread_t                thread,
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+index 523510e..a220110 100644
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -4053,3 +4053,21 @@ vm_shared_region_root_dir(
+ 	vm_shared_region_unlock();
+ 	return vnode;
+ }
++
++/* Device diagnostic: snapshot the mapped shared cache geometry after a
++ * successful map.  The exception path reads only these immutable values,
++ * so it never takes the task or shared-region lock. */
++volatile uint64_t gta4l_brk_sr_base = 0;
++volatile uint64_t gta4l_brk_sr_size = 0;
++volatile uint64_t gta4l_brk_sr_slide = 0;
++
++void
++gta4l_brk_record_shared_region(vm_shared_region_t sr)
++{
++	if (sr == NULL) {
++		return;
++	}
++	gta4l_brk_sr_slide = sr->sr_slide;
++	gta4l_brk_sr_base = sr->sr_base_address;
++	gta4l_brk_sr_size = sr->sr_size;
++}

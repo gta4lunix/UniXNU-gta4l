@@ -374,6 +374,7 @@ def main():
     parser.add_argument('--reset-before', action='store_true', help='reset at the call site before invoking SYMBOL (requires --reset-after)')
     parser.add_argument('--panic-screen', action='store_true', help='draw panic() messages on the screen')
     parser.add_argument('--no-reset', action='store_true', help='no reset probe at all')
+    parser.add_argument('--no-entry-bars', action='store_true', help='preserve the loader splash across kernel entry')
     parser.add_argument('--no-stage2', action='store_true', help='do not paint the magenta bar; leaves its cave for the panic screen')
     parser.add_argument('--watchdog-wait', action='store_true', help='wait at kernel entry for the firmware watchdog, with a timed PSCI fallback')
     parser.add_argument('--occurrence', type=int, default=1, help='which call to SYMBOL (1 = first)')
@@ -438,9 +439,11 @@ _start:
             raise SystemExit(f'Padding at {va:#x} is not empty')
 
     # (site, cave stage, symbols the cave is linked with)
-    sites = [(ENTRY_VA, 1, {'target': START_FIRST_CPU})]
-    if not args.no_stage2:
-        sites.append((MMU_ENABLE_VA, 2, {'target': MMU_ENABLE_VA + 4}))
+    sites = []
+    if not args.no_entry_bars:
+        sites.append((ENTRY_VA, 1, {'target': START_FIRST_CPU}))
+        if not args.no_stage2:
+            sites.append((MMU_ENABLE_VA, 2, {'target': MMU_ENABLE_VA + 4}))
     if args.no_reset:
         description = 'no reset probe'
     elif args.reset_after:
@@ -463,7 +466,7 @@ _start:
         struct.pack_into('<I', data, file_offset(site), branch(site, CAVES[stage]))
     if args.panic_screen:
         # Right after the last probe cave in use, so the padding is shared as tightly as possible.
-        PANIC_CAVE = max(CAVES[stage] for _, stage, _ in sites) + CAVE_SIZE
+        PANIC_CAVE = max((CAVES[stage] for _, stage, _ in sites), default=min(CAVES.values()) - CAVE_SIZE) + CAVE_SIZE
         if word(PANIC_VA) in (0, 0xFFFFFFFF) or any(data[file_offset(PANIC_CAVE):file_offset(PANIC_CAVE_END)]):
             raise SystemExit('panic() or the panic screen padding is not as expected')
         with tempfile.TemporaryDirectory() as tmp:
@@ -485,6 +488,8 @@ _start:
         description += f', panic screen ({len(code):#x} bytes at {entry:#x}; common funnel at {common:#x})'
     args.kernel.write_bytes(data)
     bars = 'stage 1 blue bar' + (', stage 2 magenta bar' if not args.no_stage2 else ', no stage 2 magenta bar')
+    if args.no_entry_bars:
+        bars = 'no entry bars'
     print(f'patched {args.kernel.name}: {bars}, {description}')
 
 if __name__ == '__main__':

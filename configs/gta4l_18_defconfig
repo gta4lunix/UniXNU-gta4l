@@ -1,0 +1,21 @@
+# Phase 1 defconfig for iPadOS 18.7.12 (22H390).
+#
+# The board's ABI-pinned archives (PMGR, eMMC block, legacy display, backlight,
+# key store, touch HID) are Phase 2 work: they bind VAs and slots that move in
+# 22H390. This defconfig builds the XNU core and the shared archives only, so
+# the host build and the QEMU boot gate can run first.
+CONFIG_XNU_BUILD_ARCHIVES=y
+CONFIG_XNU_ARM_DT_PLATFORM=y
+CONFIG_XNU_ARMCPU=y
+CONFIG_XNU_NATIVE_ARCH_TIMER=y
+# SM6115 uses Cortex-A73/A53 (ARMv8.0), which do not implement PAN.
+CONFIG_XNU_NATIVE_PAN=n
+CONFIG_XNU_DT_PANIC_REGION=y
+CONFIG_XNU_SOURCE_CORECRYPTO14=y
+CONFIG_XNU_CRYPTO_BOOTSTRAP="prelinked"
+CONFIG_XNU_SOURCE_PTHREAD=y
+CONFIG_XNU_TRUST_CACHE_RUNTIME=y
+CONFIG_XNU_SOURCE_MOCKFS=y
+CONFIG_XNU_NATIVE_CS_HASH_CACHE=y
+CONFIG_XNU_NATIVE_AES=y
+CONFIG_XNU_NATIVE_RAM_BLOCK=n

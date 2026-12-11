@@ -28,7 +28,6 @@ archives = [
   "component:ArmCpu",
   "component:SoftwareAES",
   "build-software-aes-bindings.py",
-  "component:RamBlock",
   "build-mockfs-fixture.py",
   "build-libpthread-kernel.py",
   "build-platform-power.py",
@@ -41,6 +40,7 @@ archives = [
   # and the hash-checked firmware). Inert unless gta4l-touch=1.
   "build-gta4l-himax-touch.py",
   "build-gta4l-novatek.py",
+  "build-gta4l-boot-splash.py",
   # T2: the vendored ShengHidInput consumer and its board probe, force-loaded
   # by gta4l_defconfig. Inert unless gta4l-touch-hid=1.
   "build-gta4l-hid-input.py",
@@ -298,6 +298,25 @@ boot_partition_bytes = 100663296
 
 [package.defconfig]
 "ipados-17.7.11-21H461" = "gta4l_defconfig"
+"ipados-18.7.12-22H390" = "gta4l_18_defconfig"
+
+# Phase 1 (18.7.12): the XNU core and the shared archives only. The board
+# archives stay out until the 22H390 ABI re-qualification in Phase 2.
+[os_overrides."ipados-18.7.12-22H390".components]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "GopFramebuffer", "QcomGeniSpi"]
+
+[os_overrides."ipados-18.7.12-22H390".kernel]
+patch_series = ["device:patches/xnu/series-18-core"]
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "component:SoftwareAES",
+  "build-software-aes-bindings.py",
+  "build-mockfs-fixture.py",
+  "build-libpthread-kernel.py",
+]
 
 # S5z34: the Tab A7 has no mechanical Home button, so the ADT declares the
 # physical buttons it does have and tells MobileGestalt/SpringBoard that this

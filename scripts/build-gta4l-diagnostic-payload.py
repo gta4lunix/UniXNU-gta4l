@@ -932,7 +932,7 @@ def sha(path):
 
 
 def set_diagnostic_board(board_text, size_mib, packed=False,
-                         owned_memory_size=None):
+                         owned_memory_size=None, quiet_boot=False, no_entry_bars=False):
     lines = board_text.splitlines(keepends=True)
     section = None
     in_kernel_args = False
@@ -951,6 +951,8 @@ def set_diagnostic_board(board_text, size_mib, packed=False,
             if match and match.group(1).split('=', 1)[0] in \
                     MANAGED_ARGUMENT_KEYS:
                 continue
+            if quiet_boot and match and match.group(1) == '-v':
+                continue
             kept.append(line)
             continue
         if stripped.startswith('[') and stripped.endswith(']'):
@@ -959,7 +961,12 @@ def set_diagnostic_board(board_text, size_mib, packed=False,
             continue
         if section == '[payload]' and re.match(r'^size_mib\s*=', stripped):
             kept.append(f'size_mib = {size_mib}\n')
+            if no_entry_bars:
+                kept.append('entry_probe_no_bars = true\n')
             found_size = True
+        elif (no_entry_bars and section == '[payload]' and
+              re.match(r'^entry_probe_no_bars\s*=', stripped)):
+            continue
         elif (section == '[payload]' and
               re.match(r'^kernel_args\s*=', stripped)):
             in_kernel_args = True
@@ -1042,6 +1049,10 @@ def main():
                              'this diagnostic payload (e.g. 0x7c000000)')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--manifest', type=Path)
+    parser.add_argument('--no-entry-bars', action='store_true',
+                        help='keep firmware boot artwork through kernel entry')
+    parser.add_argument('--quiet-boot', action='store_true',
+                        help='omit the board default verbose boot token')
     parser.add_argument('--force', action='store_true')
     parser.add_argument('--keep-workdir', action='store_true')
     parser.add_argument('--self-test', action='store_true')
@@ -1063,6 +1074,15 @@ def main():
         assert 'gta4l-data-persist=3' not in stripped_args
         assert 'gta4l-store-verify=0' not in stripped_args
         assert 'gta4l-cpufreq=1' in stripped_args
+        assert '-v' in stripped_args
+        quiet = tomllib.loads(set_diagnostic_board(
+            board, 80, quiet_boot=True, no_entry_bars=True))
+        assert '-v' not in quiet['payload']['kernel_args']
+        assert quiet['payload']['entry_probe_no_bars'] is True
+        reparsed = tomllib.loads(set_diagnostic_board(
+            set_diagnostic_board(board, 80, no_entry_bars=True),
+            80, no_entry_bars=True))
+        assert reparsed['payload']['entry_probe_no_bars'] is True
         print('PASS: diagnostic board forces size_mib=80, raw by default, '
               'packed and owned-memory overrides on request, and strips the '
               'board store and diagnostic arguments')
@@ -1281,6 +1301,10 @@ def main():
                 'personalities require the fs-timer-hold data ramdisk; got '
                 f'{data_ramdisk_diagnostic}')
 
+    out_dir = Path(os.environ.get('UNIXNU_OUT') or unixnu / 'out').expanduser()
+    if not out_dir.is_absolute():
+        out_dir = unixnu / out_dir
+
     workdir = Path(tempfile.mkdtemp(prefix='gta4l-diagnostic-payload-'))
     try:
         temp_device = workdir / device.name
@@ -1293,7 +1317,8 @@ def main():
                                  args.diagnostic in
                                  (ROOT_DATA_DIAGNOSTICS +
                                   SCRATCH_DIAGNOSTICS),
-                                 args.owned_memory_size))
+                                 args.owned_memory_size, args.quiet_boot,
+                                 args.no_entry_bars))
         temp_hash = sha(temp_device / 'board.toml')
 
         command = [
@@ -1314,7 +1339,7 @@ def main():
         print('+ ' + ' '.join(command), flush=True)
         subprocess.run(command, cwd=unixnu, check=True)
 
-        built = (unixnu / 'out/gta4l' / os_profile / 'gta4l/payload/payload.img')
+        built = out_dir / 'gta4l' / os_profile / 'gta4l/payload/payload.img'
         built_json = built.with_name('payload.json')
         if not built.is_file():
             raise SystemExit(f'{built}: payload output not found')
@@ -1352,6 +1377,8 @@ def main():
             'payload_size_mib': args.payload_size_mib,
             'owned_memory_size': args.owned_memory_size,
             'packed_data_ramdisk': args.diagnostic in ROOT_DATA_DIAGNOSTICS,
+            'quiet_boot': args.quiet_boot,
+            'no_entry_bars': args.no_entry_bars,
             'diagnostic': args.diagnostic,
             'diagnostic_argument': DIAGNOSTICS[args.diagnostic],
             'kernel_args': args.kernel_arg,
@@ -1403,7 +1430,7 @@ def main():
         try:
             restore_device_tree(
                 unixnu, device,
-                unixnu / 'out/gta4l' / os_profile / 'gta4l/tree', workdir)
+                out_dir / 'gta4l' / os_profile / 'gta4l/tree', workdir)
         except BaseException:
             print('device tree restoration failed; temporary sources retained '
                   f'at {workdir}', file=sys.stderr)

@@ -212,3 +212,6 @@ gta4l-handoff-audit.patch
 # =2 reads it and appends cn=<state>/<errno> to the panic summary. Absent
 # the argument the summary is byte-identical to before.
 gta4l-data-canary.patch
+
+# Restore optional firmware artwork during initial graphics acquisition.
+gta4l-boot-splash.patch

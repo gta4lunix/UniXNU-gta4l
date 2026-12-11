@@ -1,0 +1,24 @@
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -7950,4 +7950,21 @@ pmap_pvh_consistency_check(
+ 	return KERN_SUCCESS;
+ }
+ 
+ #endif /* DEVELOPMENT || DEBUG */
++
++#if SCHED_HYGIENE_DEBUG && (DEBUG || DEVELOPMENT)
++/* Apple's PPL runtime supplies this on Apple CPUs. The BCM2837 build has no
++ * PPL, so the inline AST check is the whole answer. */
++bool
++pmap_pending_preemption(void)
++{
++	return _pmap_pending_preemption_real();
++}
++#endif /* SCHED_HYGIENE_DEBUG && (DEBUG || DEVELOPMENT) */
++
++/* BCM2837: KPC is not built for this target, but the PMI path names it. */
++void
++kpc_pmi_handler(unsigned int ctr)
++{
++	(void)ctr;
++}
