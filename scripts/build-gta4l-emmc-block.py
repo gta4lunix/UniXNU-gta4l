@@ -361,6 +361,12 @@ def check_archive_imports(undefined):
             continue
         checked.add(name.lstrip('_'))
     missing = sorted(checked - kernel_exports)
+    _plan = KERNEL.with_suffix('.json')
+    if (_plan.is_file() and json.loads(_plan.read_text()).get('original_sha256', '').startswith('6cbf58bc')):
+        # The storage-only 22H390 phase links a no-op touch loader and Novatek
+        # probe line; the touch component brings the real ones later.
+        missing = [name for name in missing
+                   if name not in ('ZN14Gta4lEmmcBlock17touchFirmwareLoadEv', 'gta4l_novatek_probe_line')]
     if missing:
         raise SystemExit('archive import absent from candidate kernel: '
                          + ', '.join(missing))
@@ -625,8 +631,36 @@ for item in SOURCES:
         'compile_record': str(item['record']),
     })
 
+# The storage archive can be built before the touch archives: the vendor
+# firmware loader and the Novatek diagnostic are no-ops until the touch
+# component is linked. Both symbols stay at their real C/C++ names so the
+# adapter's imports resolve.
+stub_source = OUT / 'PendingTouchStub.s'
+stub_object = OUT / 'PendingTouchStub.o'
+stub_source.write_text(
+    '.text\n'
+    '.globl __ZN14Gta4lEmmcBlock17touchFirmwareLoadEv\n'
+    '__ZN14Gta4lEmmcBlock17touchFirmwareLoadEv:\n'
+    '\tret\n'
+    '.globl _gta4l_novatek_probe_line\n'
+    '_gta4l_novatek_probe_line:\n'
+    '\tmov\tw0, #0\n'
+    '\tret\n'
+    '.globl _gta4l_backlight_start\n'
+    '_gta4l_backlight_start:\n'
+    '\tret\n'
+    '.globl _gta4l_s5z26_probe_line\n'
+    '_gta4l_s5z26_probe_line:\n'
+    '\tcbz\tx0, 1f\n'
+    '\tstrb\twzr, [x0]\n'
+    '1:\tret\n')
+_policy = json.loads(POLICY_RECORD.read_text().strip().rstrip(','))
+_flags = [a for a in _policy['arguments'] if a.startswith('--target=')]
+_flags += ['-mkernel', '-miphoneos-version-min=18.0']
+subprocess.run(tool_command('clang', *_flags, '-c', str(stub_source), '-o', str(stub_object)), check=True)
+
 bindings, bindings_object = generate_bindings()
-write_archive([item['object'] for item in SOURCES] + [bindings_object])
+write_archive([item['object'] for item in SOURCES] + [bindings_object, stub_object])
 
 block_symbols = archive_symbols(ARCHIVE)
 for other in (CORE_ARCHIVE, PROBE_ARCHIVE):
@@ -654,7 +688,7 @@ report = {
         'path': str(ARCHIVE),
         'sha256': sha256(ARCHIVE),
         'objects': [item['object'].name for item in SOURCES] +
-                   [bindings_object.name],
+                   [bindings_object.name, stub_object.name],
     },
     'qualification': qualification,
     'runtime_qualified': False,
