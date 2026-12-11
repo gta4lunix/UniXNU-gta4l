@@ -97,6 +97,9 @@ Required for three host-only operations that depend on Apple macOS frameworks/to
 
 **Gate:** Host kernel build succeeds cleanly; QEMU smoke (`scripts/qemu-smoke.py`) boots the `xnu-11417` prelinked `kernel.macho` to `_bsd_init` without early panic.
 
+**State 2026-12-11:** the host kernel builds and prelinks (sha256 `8975bfa24b0ea8b9e87d9329d78d7a1edcb19ef2cfdbf718873fb461caec73cb`) with `gta4l_18_defconfig` and `patches/xnu/series-18-core` (55 entries). The board ABI archives are Phase 2, so the Phase-1 core series keeps the board source patches out and builds the XNU core plus the shared archives only. Three build fixes were needed for BCM2837 on `xnu-11417`: the machine config restored (`bcm2837-machine-config.patch`), the AMCC generated sources made optional (`apple-amcc-option.patch`), and CPU counters plus scheduler hygiene disabled (`bcm2837-no-cpu-counters.patch`; the QEMU TCG PMU lacks `PMCCNTR_EL0` and the hygiene panic fires under TCG). `linux_env()` now derives the target triple and SDK version from the profile's `ios_version`.
+The QEMU gate does not pass yet: the kernel reaches `OSMetaClass::postModLoad` and panics on an unmapped metaclass (`FAR = IOAESAccelerator::gMetaClass + 0x10`) with ESR `0x96000007`. Next is the prelink/metaclass binding for the 22H390 sparse index, then the gate rerun.
+
 ---
 
 ### Phase 2 — Binary ABI Re-Qualification (Strictly Ordered, Host + QEMU)

@@ -1,0 +1,33 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 5f55a50..684669a 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9249,6 +9249,9 @@ load_init_program(proc_t p)
+ 	exec_log_handle = os_log_create("com.apple.xnu.bsd", "exec");
+ #endif /* DEVELOPMENT || DEBUG */
+ 
++	extern void sched_perfcontrol_edge_cpu_rotation_bitmasks_set(uint32_t, uint64_t, uint64_t);
++	sched_perfcontrol_edge_cpu_rotation_bitmasks_set(0, 0xF0, 0);
++
+ 	(void) mach_vm_allocate_kernel(map, &scratch_addr, map_page_size,
+ 	    VM_MAP_KERNEL_FLAGS_ANYWHERE());
+ 	user_addr_t init_envp = USER_ADDR_NULL;
+diff --git a/osfmk/kern/thread_group.c b/osfmk/kern/thread_group.c
+index 5df48f1..9ce1488 100644
+--- a/osfmk/kern/thread_group.c
++++ b/osfmk/kern/thread_group.c
+@@ -1349,6 +1349,14 @@ sched_perfcontrol_thread_group_preferred_clusters_set(__unused void *machine_dat
+ void
+ sched_perfcontrol_edge_cpu_rotation_bitmasks_set(__unused uint32_t cluster_id, __unused uint64_t preferred_bitmask, __unused uint64_t migration_bitmask)
+ {
++	if (cluster_id >= MAX_PSETS) {
++		return;
++	}
++	processor_set_t pset = pset_array[cluster_id];
++	if (pset != NULL) {
++		pset->perfcontrol_cpu_preferred_bitmask = preferred_bitmask;
++		pset->perfcontrol_cpu_migration_bitmask = migration_bitmask;
++	}
+ }
+ 
+ void
