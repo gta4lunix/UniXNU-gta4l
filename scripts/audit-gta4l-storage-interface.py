@@ -127,8 +127,9 @@ def main() -> int:
     plan_data = json.loads(plan.read_text())
     require(kernel_sha == plan_data["candidate_sha256"],
             "candidate hash does not match its plan")
-    require(plan_data["original_sha256"] ==
-            "f18b4df865405f2a287b84977d7aca745e056d656d9fc9df1662970ce2969de7",
+    require(plan_data["original_sha256"] in (
+            "f18b4df865405f2a287b84977d7aca745e056d656d9fc9df1662970ce2969de7",  # 21H461
+            "6cbf58bc00841c3e76af9c6731a6435a788088b9497c0cd8d675b37fceb0e028"),  # 22H390
             "unexpected original kernel provenance")
 
     audit_work = out / "audit"
