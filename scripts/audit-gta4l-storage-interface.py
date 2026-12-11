@@ -32,9 +32,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 # Side-by-side checkouts: UniXNU/, UniXNU-gta4l/ and Mu-Silicium/.
 UNIXNU = ROOT.parent / "UniXNU"
-PROFILE = "ipados-17.7.11-21H461"
-KERNEL = UNIXNU / "out" / "gta4l" / PROFILE / "gta4l" / "kernel" / "kernel.macho"
-TREE = UNIXNU / "out" / "gta4l" / PROFILE / "gta4l" / "tree"
+PROFILE = os.environ.get("GTA4L_AUDIT_PROFILE", "ipados-17.7.11-21H461")
+CONFIG = os.environ.get("GTA4L_AUDIT_CONFIG", "gta4l")
+KERNEL = UNIXNU / "out" / "gta4l" / PROFILE / CONFIG / "kernel" / "kernel.macho"
+TREE = UNIXNU / "out" / "gta4l" / PROFILE / CONFIG / "tree"
 FEED = TREE / "refer" / "IOStorageFamily"
 COMPILE_RECORD = TREE / "build" / "xnu" / "ios-obj" / "DEVELOPMENT_ARM64_BCM2837" / \
     "iokit" / "DEVELOPMENT" / "IOPlatformExpert.cpo.json"
@@ -45,7 +46,7 @@ SDK_HEADER = UNIXNU / "scripts" / "linux" / "TargetConditionals.h"
 AUDIT = UNIXNU / "scripts" / "audit-storage-interface.py"
 GDB_STOP = UNIXNU / "scripts" / "qemu-entry" / "gdb-stop.py"
 QEMU_SMOKE = ROOT / "scripts" / "qemu-smoke.py"
-UNIXNU_EFI = UNIXNU / "out" / "gta4l" / PROFILE / "gta4l" / "package" / "Build" / \
+UNIXNU_EFI = UNIXNU / "out" / "gta4l" / PROFILE / CONFIG / "package" / "Build" / \
     "Out" / "AARCH64-DEBUG" / "UniXNU.efi"
 DARWINBOOT = ROOT.parent / "Mu-Silicium" / "Build" / "gta4lPkg" / \
     "DEBUG_CLANGPDB" / "AARCH64" / "DarwinBoot.efi"
