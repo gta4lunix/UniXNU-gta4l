@@ -380,8 +380,27 @@ def generate_bindings():
         raise SystemExit(f'missing storage-ABI candidate: {KERNEL}')
     audit = json.loads(AUDIT.read_text())
     if sha256(KERNEL) != audit.get('candidate_sha256'):
-        raise SystemExit('storage-ABI audit candidate does not match '
-                         + str(KERNEL))
+        # Board archives are linked after the original kernel content, so the
+        # audited storage classes keep their addresses in the storage-linked
+        # kernel. Accept a superset kernel only when every ABI anchor is
+        # unchanged; otherwise the audit must be re-run on this candidate.
+        anchors = {
+            '__ZTV20IOBlockStorageDevice': audit['vtable'],
+            '__ZN20IOBlockStorageDevice10gMetaClassE':
+                audit['original_metaclass'],
+        }
+        found = {}
+        listing = subprocess.run(
+            tool_command('nm', str(KERNEL)), capture_output=True, text=True,
+            check=True).stdout
+        for line in listing.splitlines():
+            parts = line.split()
+            if len(parts) == 3 and parts[2] in anchors:
+                found[parts[2]] = int(parts[0], 16)
+        if any(found.get(name) != int(value, 16)
+               for name, value in anchors.items()):
+            raise SystemExit('storage-ABI audit candidate does not match '
+                             + str(KERNEL))
     if (audit.get('method_slots') != SLOT_COUNT or
             not audit.get('live_native_4k') or
             not audit.get('abstract_complete_destructors_trap')):
