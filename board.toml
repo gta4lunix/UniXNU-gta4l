@@ -40,6 +40,7 @@ archives = [
   # and the hash-checked firmware). Inert unless gta4l-touch=1.
   "build-gta4l-himax-touch.py",
   "build-gta4l-novatek.py",
+  "build-gta4l-boot-splash.py",
   # T2: the vendored ShengHidInput consumer and its board probe, force-loaded
   # by gta4l_defconfig. Inert unless gta4l-touch-hid=1.
   "build-gta4l-hid-input.py",

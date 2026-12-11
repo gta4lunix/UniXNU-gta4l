@@ -32,7 +32,8 @@ args = sys.argv[1:]
 device = Path(args[args.index('-D') + 1])
 text = (device / 'board.toml').read_text()
 profile = tomllib.loads(text)['board']['os_profile']
-tree = Path('out/gta4l') / profile / 'gta4l/tree'
+out_root = Path(os.environ.get('UNIXNU_OUT') or 'out').expanduser()
+tree = out_root / 'gta4l' / profile / 'gta4l/tree'
 if args[0] == 'tree' and (device / 'fail-restore').exists():
     sys.exit(7)
 for name, source in (('kits/gta4l', 'package'),
@@ -49,7 +50,7 @@ board.write_text(text)
 record.write_text(json.dumps(args))
 if (device / 'fail-build').exists():
     sys.exit(8)
-out = Path('out/gta4l') / profile / 'gta4l/payload'
+out = out_root / 'gta4l' / profile / 'gta4l/payload'
 out.mkdir(parents=True, exist_ok=True)
 (out / 'payload.img').write_bytes(b'fake payload')
 (out / 'payload.json').write_text('{}')
@@ -2375,9 +2376,67 @@ def test_s6g_gate(tmp):
     print('PASS S6g 6 GiB grow gate')
 
 
+def test_boot_splash_options_and_out_dir(base):
+    unixnu, uefi, device, kernel, data, trust, checker = make_tree(base)
+    (device / 'board.toml').write_text('''\
+[board]
+os_profile = "test-profile"
+
+[payload]
+size_mib = 192
+entry_probe_no_bars = false
+kernel_args = [
+    "-v",
+    "serial=3",
+]
+
+[payload.adt]
+packed_data_ramdisk = true
+''')
+    record = base / 'argv.json'
+    board_record = base / 'board.json'
+    custom_out = base / 'custom-out'
+    output = base / 'payload.img'
+    manifest = base / 'payload.manifest.json'
+    old_env = {k: os.environ.get(k) for k in (
+        'FAKE_UNIXNU_RECORD', 'FAKE_UNIXNU_BOARD', 'UNIXNU_OUT')}
+    os.environ['FAKE_UNIXNU_RECORD'] = str(record)
+    os.environ['FAKE_UNIXNU_BOARD'] = str(board_record)
+    os.environ['UNIXNU_OUT'] = str(custom_out)
+    try:
+        module = load_builder(checker)
+        code = run(module, [
+            *common_arguments(unixnu, uefi, device, data, trust),
+            '--kernel', str(kernel),
+            '--quiet-boot',
+            '--no-entry-bars',
+            '--output', str(output),
+            '--manifest', str(manifest),
+        ])
+    finally:
+        for k, v in old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    assert code == 0
+    transformed = tomllib.loads(board_record.read_text())
+    assert transformed['payload']['entry_probe_no_bars'] is True
+    assert '-v' not in transformed['payload']['kernel_args']
+    assert 'serial=3' in transformed['payload']['kernel_args']
+    data_manifest = json.loads(manifest.read_text())
+    assert data_manifest['quiet_boot'] is True
+    assert data_manifest['no_entry_bars'] is True
+    assert not (unixnu / 'out').exists()
+    tree = custom_out / 'gta4l/test-profile/gta4l/tree'
+    assert (tree / 'kits/gta4l').resolve() == (device / 'package').resolve()
+    print('PASS quiet-boot, no-entry-bars, and UNIXNU_OUT restoration')
+
+
 def main():
     tests = (test_explicit_kernel, test_default_kernel, test_missing_kernel,
              test_board_argument_strip,
+             test_boot_splash_options_and_out_dir,
              test_emmc_probe_4, test_emmc_probe_5, test_emmc_probe_6,
              test_emmc_probe_7, test_emmc_probe_8, test_emmc_probe_9,
              test_emmc_probe_10, test_emmc_probe_11, test_emmc_probe_12,

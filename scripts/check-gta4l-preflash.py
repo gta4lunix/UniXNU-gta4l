@@ -57,6 +57,8 @@ parser.add_argument('--release', action='store_true',
                          'the diagnostic .img.manifest.json')
 parser.add_argument('--package-manifest', type=Path,
                     help='$OUT/package.manifest.json written by release')
+parser.add_argument('--no-entry-bars', action='store_true',
+                    help='embedded kernel keeps entry and MMU hook words unchanged')
 parser.add_argument('--rung', required=True)
 parser.add_argument('--out', type=Path, required=True)
 args = parser.parse_args()
@@ -273,11 +275,18 @@ if rung.startswith(('s5z11', 's5z12', 's5z13', 's5z14', 's5z15', 's5z16',
             sys.executable, '-B', 'scripts/check-gta4l-stack-frames.py',
             '--kernel', str(args.kernel),
             '--json', str(args.out.with_suffix('.stack-frames.json'))]))
-    gates.append(run('embedded-kernel', [
+    board_path = DEVICE / 'board.toml'
+    board_no_bars = (args.release and board_path.is_file() and
+                     bool(tomllib.loads(board_path.read_text()).get(
+                         'payload', {}).get('entry_probe_no_bars')))
+    embedded_cmd = [
         sys.executable, '-B', 'scripts/check-gta4l-embedded-kernel.py',
         '--input-kernel', str(args.kernel), '--payload', str(args.payload),
         '--payload-report', str(args.payload_report), '--self-test',
-        '--json', str(args.out.with_suffix('.embedded.json'))]))
+        '--json', str(args.out.with_suffix('.embedded.json'))]
+    if args.no_entry_bars or manifest.get('no_entry_bars') or board_no_bars:
+        embedded_cmd.append('--no-entry-bars')
+    gates.append(run('embedded-kernel', embedded_cmd))
 if rung.startswith('s5z10'):
     label_ok = b'gta4l s5z10:' in args.kernel.read_bytes()
     print(('PASS' if label_ok else 'FAIL') + ' s5z10-kernel-label')

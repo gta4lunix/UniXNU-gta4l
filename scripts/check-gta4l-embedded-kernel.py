@@ -67,7 +67,7 @@ def regions(mod, kernel_path, kernel):
     return spans, hooks, fs
 
 
-def check_embedded(mod, kernel_path, kernel, embedded):
+def check_embedded(mod, kernel_path, kernel, embedded, no_entry_bars=False):
     """Return (ok, detail) for the S5z11 packaging transformation."""
     if len(kernel) != len(embedded):
         return False, {'reason': 'embedded kernel changes length'}
@@ -81,6 +81,10 @@ def check_embedded(mod, kernel_path, kernel, embedded):
     for name, va in hooks.items():
         word = int.from_bytes(embedded[fs(va):fs(va) + 4], 'little')
         key = f'hook-{name}'
+        if no_entry_bars and name in ('entry', 'mmu'):
+            branches[key] = {'unchanged': embedded[fs(va):fs(va) + 4]
+                                          == kernel[fs(va):fs(va) + 4]}
+            continue
         if (word >> 26) != 0b000101:
             branches[key] = {'branch': False}
             continue
@@ -97,7 +101,8 @@ def check_embedded(mod, kernel_path, kernel, embedded):
         'regions': {name: [hex(a), hex(b)] for name, (a, b) in spans.items()},
     }
     ok = (not outside and
-          all(b.get('branch') and b.get('in_cave_block') for b in branches.values()))
+          all(b.get('unchanged', b.get('branch') and b.get('in_cave_block'))
+              for b in branches.values()))
     return ok, detail
 
 
@@ -111,7 +116,7 @@ def extract(payload):
         return target.read_bytes()
 
 
-def self_test(mod, kernel_path, kernel, embedded):
+def self_test(mod, kernel_path, kernel, embedded, no_entry_bars=False):
     """A byte flipped in __TEXT, outside every region, must be rejected."""
     spans, _, fs = regions(mod, kernel_path, kernel)
     offset = fs(TEXT_START + 0x100)
@@ -119,7 +124,7 @@ def self_test(mod, kernel_path, kernel, embedded):
         offset += 0x40
     control = bytearray(embedded)
     control[offset] ^= 0x01
-    ok, _ = check_embedded(mod, kernel_path, kernel, bytes(control))
+    ok, _ = check_embedded(mod, kernel_path, kernel, bytes(control), no_entry_bars)
     if ok:
         raise SystemExit('negative control accepted a byte outside the patch regions')
     return hex(offset)
@@ -132,6 +137,8 @@ def main():
     parser.add_argument('--payload-report', type=Path, required=True,
                         help='payload build report with payload_kernel_sha256')
     parser.add_argument('--json', type=Path)
+    parser.add_argument('--no-entry-bars', action='store_true',
+                        help='require the entry and MMU hook words to remain unchanged')
     parser.add_argument('--self-test', action='store_true')
     args = parser.parse_args()
 
@@ -146,12 +153,12 @@ def main():
         'payload_report_matches': expected_sha == sha(embedded),
     }
     mod = load_patch_module()
-    ok, detail = check_embedded(mod, args.input_kernel, kernel, embedded)
+    ok, detail = check_embedded(mod, args.input_kernel, kernel, embedded, args.no_entry_bars)
     result.update(detail)
     result['transformation_only'] = ok
     result['pass'] = bool(ok and result['payload_report_matches'])
     if args.self_test:
-        result['negative_control_offset'] = self_test(mod, args.input_kernel, kernel, embedded)
+        result['negative_control_offset'] = self_test(mod, args.input_kernel, kernel, embedded, args.no_entry_bars)
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(json.dumps(result, indent=2) + '\n')
@@ -159,7 +166,7 @@ def main():
     if not result['pass']:
         raise SystemExit('embedded kernel is not the input kernel plus the patch regions')
     print('PASS embedded kernel: payload report binds the packed kernel; every changed byte '
-          'lies in a hook word or the cave block, and each hook branches into it')
+          'lies in the cave block or in a hook that branches into it')
 
 
 if __name__ == '__main__':
