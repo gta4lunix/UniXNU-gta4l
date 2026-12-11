@@ -58,5 +58,6 @@ device:patches/xnu-11417/zzz-boot-progress.patch
 device:patches/xnu/gta4l-s5z25-console-base.patch
 device:patches/xnu-11417/bcm2837-machine-config.patch
 device:patches/xnu-11417/bcm2837-no-cpu-counters.patch
+device:patches/xnu-11417/qemu-bootstrap-aperture.patch
 component:XnuPrelink/patches/xnu-10063.141.1-security-init.patch
 component:XnuPrelink/patches/xnu-10063.141.1-sparse-index.patch

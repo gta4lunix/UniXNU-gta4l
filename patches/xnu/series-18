@@ -73,5 +73,6 @@ device:patches/xnu-11417/gta4l-pcore-preference.patch
 device:patches/xnu-11417/gta4l-himax-touch.patch
 device:patches/xnu/gta4l-handoff-audit.patch
 device:patches/xnu-11417/gta4l-data-canary.patch
+device:patches/xnu-11417/qemu-bootstrap-aperture.patch
 component:XnuPrelink/patches/xnu-10063.141.1-security-init.patch
 component:XnuPrelink/patches/xnu-10063.141.1-sparse-index.patch

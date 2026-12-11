@@ -1,0 +1,19 @@
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1884,6 +1884,16 @@
+ 	} else {
+ 		max_mem_actual = mem_actual;
+ 	}
++
++	/*
++	 * The bootstrap allocator starts at topOfKernelData. When a platform
++	 * caps the managed size below that address (QEMU reports a 256 MiB
++	 * owned window above a kernel loaded at the top of DRAM), extend the
++	 * aperture so the bootstrap tables stay mapped. Inert otherwise.
++	 */
++	if (args->topOfKernelData > gPhysBase + mem_size) {
++		mem_size = (args->topOfKernelData - gPhysBase + PAGE_MASK) & ~PAGE_MASK;
++	}
+ #if !defined(ARM_LARGE_MEMORY)
+ 	if (mem_size >= ((VM_MAX_KERNEL_ADDRESS - VM_MIN_KERNEL_ADDRESS) / 2)) {
+ 		panic("Unsupported memory configuration %lx", mem_size);
