@@ -36,6 +36,7 @@ VR_HEADER = 160
 VR_SIGNATURE = 384
 VR_KEY = 395
 GENERATION = 1
+# 17.7.11 defaults; --windows-json replaces the table for another OS profile.
 WINDOWS = (
     ('OS', uuid.UUID('04769D26-2CA0-4825-B443-E2E5F88300F2'),
      'e5634d04a8ac35f024845f583394e0a35deb26a04cb0c00286a8674e25a9a4f2'),
@@ -329,6 +330,7 @@ def main():
     parser.add_argument('--unixnu', type=Path, default=DEFAULT_UNIXNU)
     parser.add_argument('--output', type=Path, default=OUT)
     parser.add_argument('--generation', type=int, default=GENERATION)
+    parser.add_argument('--windows-json', type=Path, help='window table: [{name, uuid, sha256}] for another OS profile')
     parser.add_argument('--generate-key', action='store_true')
     parser.add_argument('--self-test', action='store_true')
     args = parser.parse_args()
@@ -336,6 +338,15 @@ def main():
         with tempfile.TemporaryDirectory(prefix='gta4l-policy-selftest-') as temp:
             self_test(Path(temp))
         return 0
+    if args.windows_json is not None:
+        global WINDOWS
+        data = json.loads(args.windows_json.read_text())
+        rows = data['windows'] if isinstance(data, dict) else data
+        WINDOWS = tuple((row['name'], uuid.UUID(row['uuid']), row['sha256'])
+                        for row in rows)
+        if not WINDOWS:
+            parser.error('--windows-json selects no windows')
+    args.output = args.output.resolve()
     if args.image is None:
         parser.error('--image is required (or pass --self-test)')
     if args.output != OUT:

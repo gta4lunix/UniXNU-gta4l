@@ -860,10 +860,14 @@ struct gta4l_emmc_block_part {
  * exactly as published in the IOMedia `UUID` property. Their provenance is
  * the UniXNU userdata profile and the S5 SystemOS mount patch; these are
  * S4-only identity diagnostics, not signed policy. */
+#ifndef GTA4L_EMMC_BLOCK_WINDOWS_OS_UUID
 #define GTA4L_EMMC_BLOCK_WINDOWS_OS_UUID \
 	"04769D26-2CA0-4825-B443-E2E5F88300F2"
+#endif
+#ifndef GTA4L_EMMC_BLOCK_WINDOWS_SYSTEMOS_UUID
 #define GTA4L_EMMC_BLOCK_WINDOWS_SYSTEMOS_UUID \
 	"8846FE78-2910-4297-AF97-D59BB6F8FC16"
+#endif
 /* Bound for the provider-chain walk from a volume IOMedia to its window
  * driver. The observed chain is volume, container, scheme, whole media and
  * driver; a longer or incomplete chain fails closed. */
@@ -999,8 +1003,12 @@ struct gta4l_emmc_block_part {
 	(GTA4L_EMMC_BLOCK_VERIFY_SEGMENTS * \
 	GTA4L_EMMC_BLOCK_VERIFY_BLOCK_BYTES)
 #define GTA4L_EMMC_BLOCK_VERIFY_GENERATION 1u
+#ifndef GTA4L_EMMC_BLOCK_VERIFY_OS_BLOCKS
 #define GTA4L_EMMC_BLOCK_VERIFY_OS_BLOCKS 1483785u
+#endif
+#ifndef GTA4L_EMMC_BLOCK_VERIFY_SYSTEMOS_BLOCKS
 #define GTA4L_EMMC_BLOCK_VERIFY_SYSTEMOS_BLOCKS 806400u
+#endif
 #define GTA4L_EMMC_BLOCK_VERIFY_OS_TABLE_BYTES \
 	(GTA4L_EMMC_BLOCK_VERIFY_OS_BLOCKS * 32u)
 #define GTA4L_EMMC_BLOCK_VERIFY_SYSTEMOS_TABLE_BYTES \

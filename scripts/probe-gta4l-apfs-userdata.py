@@ -663,7 +663,13 @@ def probe_image(path, enforce=True):
         for window in windows:
             label = window['label']
             if label == 'OS':
-                base, size, _ = parse_gpt(stream, window)
+                # 22H390 ships the OS as a raw APFS container (no GPT); 21H461
+                # wraps the same container in a GPT. Accept both layouts.
+                stream.seek(window['offset'] + 32)
+                if stream.read(4) == NX_MAGIC:
+                    base, size = window['offset'], window['size']
+                else:
+                    base, size, _ = parse_gpt(stream, window)
             elif label == 'SystemOS':
                 base, size = window['offset'], window['size']
                 stream.seek(base + 32)

@@ -55,7 +55,8 @@ VERIFIED_ROOT = PRELINK_KIT.parent / 'VerifiedRoot'
 if not (VERIFIED_ROOT / 'src' / 'verified_root.c').is_file():
     VERIFIED_ROOT = (DEVICE_ROOT.parent / 'UniXNU' / 'kits'
                      / 'VerifiedRoot')
-POLICY_DIR = DEVICE_ROOT / 'out/gta4l/s5-policies'
+POLICY_DIR = Path(os.environ.get('GTA4L_POLICY_DIR',
+                                 str(DEVICE_ROOT / 'out/gta4l/s5-policies')))
 POLICY_HEADER = POLICY_DIR / 'Gta4lEmmcBlockPolicies.h'
 QUALIFICATION = Path(os.environ.get(
     'GTA4L_STORAGE_ABI_DIR',
@@ -68,6 +69,9 @@ SERIES = DEVICE_ROOT / 'patches' / 'xnu' / 'series'
 PERSONALITY_PATCH = DEVICE_ROOT / 'patches' / 'xnu' / 'gta4l-emmc-block.patch'
 SLOT_COUNT = 190
 CLASS_MANGLE = '14Gta4lEmmcBlock'
+# 22H390 dead-strips the abstract IOBlockStorageDevice base constructor; the
+# adapter archive supplies the trivial IOService-plus-vtable body itself.
+BASE_CTOR_SYMBOL = '__ZN20IOBlockStorageDeviceC2EPK11OSMetaClass'
 POLICY_RECORD = (ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
                  / 'bsd/DEVELOPMENT/bsd_init.o.json')
 ADAPTER_RECORD = (ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
@@ -475,7 +479,8 @@ def generate_bindings():
     consumer_abi = check_consumer_abi()
     kernel_imports_checked = check_archive_imports(all_undefined)
 
-    bindings = {name: possible[name] for name in undefined}
+    bindings = {name: possible[name] for name in undefined
+                if name != BASE_CTOR_SYMBOL}
     assembly = OUT / 'original-bindings.S'
     assembly.write_text(''.join(
         f'.globl {name}\n.set {name}, {value:#x}\n'
@@ -636,6 +641,22 @@ for item in SOURCES:
     if 'kit' in item:
         arguments += ['-I', str(item['kit'])]
     arguments += ['-I', str(POLICY_DIR)]
+    # The signed policy carries the OS profile's APFS volume UUIDs; the driver
+    # must search for those identities, not the 17.7.11 defaults.
+    policy_report = POLICY_DIR / 'policies.json'
+    if policy_report.is_file():
+        for window in json.loads(policy_report.read_text()).get('windows', []):
+            name = window.get('name')
+            if name in ('OS', 'SystemOS'):
+                macro = 'GTA4L_EMMC_BLOCK_WINDOWS_' + name.upper()
+                arguments += ['-D', macro + '_UUID="'
+                              + window['uuid'] + '"']
+                arguments += ['-D', 'GTA4L_EMMC_BLOCK_VERIFY_'
+                              + name.upper() + '_BLOCKS='
+                              + str(int(window['blocks'])) + 'u',
+                              '-D', 'GTA4L_EMMC_BLOCK_VERIFY_'
+                              + name.upper() + '_IMAGE_BYTES='
+                              + str(int(window['bytes'])) + 'ull']
     arguments += ['-I', str(VERIFIED_ROOT / 'include')]
     if POLICY_HEADER.is_file():
         arguments += ['-DGTA4L_EMMC_BLOCK_VERIFY=1']
@@ -678,8 +699,31 @@ _flags = [a for a in _policy['arguments'] if a.startswith('--target=')]
 _flags += ['-mkernel', '-miphoneos-version-min=18.0']
 subprocess.run(tool_command('clang', *_flags, '-c', str(stub_source), '-o', str(stub_object)), check=True)
 
+# The 22H390 kernel has no out-of-line IOBlockStorageDevice base constructor
+# (the export table entry at that name is another function). The 17.7.11 body
+# is exactly IOService(meta) plus the base vtable address point, so provide
+# that body here; the prelinker then resolves the adapter's base-constructor
+# call to this definition instead of the absent original.
+base_ctor_source = OUT / 'BlockStorageBaseCtor.s'
+base_ctor_object = OUT / 'BlockStorageBaseCtor.o'
+base_ctor_source.write_text(
+    '.text\n'
+    '.p2align 2\n'
+    '.globl ' + BASE_CTOR_SYMBOL + '\n'
+    + BASE_CTOR_SYMBOL + ':\n'
+    '\tstp\tx29, x30, [sp, #-16]!\n'
+    '\tmov\tx29, sp\n'
+    '\tbl\t__ZN9IOServiceC2EPK11OSMetaClass\n'
+    '\tadrp\tx8, __ZTV20IOBlockStorageDevice@PAGE\n'
+    '\tadd\tx8, x8, __ZTV20IOBlockStorageDevice@PAGEOFF\n'
+    '\tadd\tx8, x8, #16\n'
+    '\tstr\tx8, [x0]\n'
+    '\tldp\tx29, x30, [sp], #16\n'
+    '\tret\n')
+subprocess.run(tool_command('clang', *_flags, '-c', str(base_ctor_source), '-o', str(base_ctor_object)), check=True)
+
 bindings, bindings_object = generate_bindings()
-write_archive([item['object'] for item in SOURCES] + [bindings_object, stub_object])
+write_archive([item['object'] for item in SOURCES] + [bindings_object, stub_object, base_ctor_object])
 
 block_symbols = archive_symbols(ARCHIVE)
 for other in (CORE_ARCHIVE, PROBE_ARCHIVE):

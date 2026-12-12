@@ -306,12 +306,12 @@ boot_partition_bytes = 100663296
 # archives stay out until the 22H390 ABI re-qualification in Phase 2.
 [os_overrides."ipados-18.7.12-22H390".payload]
 kernel_args = [
+  "amfi_get_out_of_my_way=1",
   "serial=3",
   "offline-key-events=1",
   "aks=1",
   "armcpu-timer-intid=19",
-  "sheng-smp=1",
-  "cpus=8",
+  "cpus=1",
   "armcpu-self-ipi=1",
   "armcpu-spi-ipi=1",
   "armcpu-spi-ipi-base=536",
@@ -358,9 +358,26 @@ kernel_args = [
   "gta4l-panel-power=1",
   "-no_corpses",
 ]
-# The 17.7.11 entry-probe/panic-screen VAs do not exist in xnu-11417; Rung 1
-# carries no probe until patch-gta4l-entry-probe.py is ported.
-panic_screen = false
+# The probe rebases by entry PC and finds the 22H390 SCTLR sequence; the
+# panic screen draws through the kernel vinfo and uses the larger zero cave
+# after the entry padding.
+panic_screen = true
+entry_probe_panic_cave = "0xfffffff007b02df0"
+
+[os_overrides."ipados-18.7.12-22H390".userdata]
+# Signed 22H390 window policies (owner key; anchor 24375cde...).
+objects = [
+  { name = "OS.vroot", path = "out/gta4l/s5-policies-18/objects/OS.vroot" },
+  { name = "SystemOS.vroot", path = "out/gta4l/s5-policies-18/objects/SystemOS.vroot" },
+]
+
+[os_overrides."ipados-18.7.12-22H390".adt.chosen.string]
+# 22H390 AppleImage4 panics without this; iPads use sha2-384.
+crypto-hash-method = "sha2-384"
+
+[os_overrides."ipados-18.7.12-22H390".adt.chosen.u32]
+# 22H390 AMFI panics without this; the QEMU fixture always sets it.
+amfi-only-platform-code = 1
 
 [os_overrides."ipados-18.7.12-22H390".components]
 include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "GopFramebuffer", "QcomGeniSpi"]

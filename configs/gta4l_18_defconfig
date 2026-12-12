@@ -21,3 +21,8 @@ CONFIG_XNU_NATIVE_AES=n
 CONFIG_XNU_NATIVE_GTA4L_EMMC_BLOCK=y
 CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/gta4l-sdhci-snapshot/libGta4lSdhciSnapshot.a -Wl,-force_load,{tree}/build/gta4l-handoff-audit/libGta4lHandoffAudit.a -Wl,-force_load,{tree}/build/gta4l-emmc-probe/libGta4lEmmcCore.a -Wl,-force_load,{tree}/build/gta4l-emmc-probe/libGta4lEmmcProbe.a -Wl,-force_load,{tree}/build/gta4l-emmc-block/libGta4lEmmcBlock.a"
 CONFIG_XNU_NATIVE_RAM_BLOCK=n
+# Phase 3: the owner-root decision for the 22H390 OS/SystemOS windows.
+CONFIG_XNU_OWNER_ROOT_AUDIT=y
+CONFIG_XNU_OWNER_ROOT_TRUST=y
+CONFIG_XNU_VERIFIED_BLOCK_PROVIDER="gta4l-emmc"
+CONFIG_XNU_VERIFIED_ROOT_PROBE=y

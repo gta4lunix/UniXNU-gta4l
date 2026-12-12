@@ -210,11 +210,13 @@ def assemble_c(source, va, workdir, symbols):
     # Optional: the display's panic request flag. The screen raises it before drawing so the GOP presenter stops
     # starting copies and a transfer already in flight can finish before the text is written.
     request = symbols.get('_gta4l_panic_display_request')
-    if request is None:
-        raise SystemExit('Missing _gta4l_panic_display_request; the panic screen cannot stop the display')
-    if not any(base <= request and request + 4 <= base + size for base, size, _, _ in SEGMENTS):
-        raise SystemExit('Invalid _gta4l_panic_display_request')
-    definitions.append(f'-DPANIC_REQUEST={request:#x}UL')
+    if request is not None:
+        if not any(base <= request and request + 4 <= base + size
+                   for base, size, _, _ in SEGMENTS):
+            raise SystemExit('Invalid _gta4l_panic_display_request')
+        definitions.append(f'-DPANIC_REQUEST={request:#x}UL')
+    # Kernels without the display archive have no request flag; the screen
+    # compiles with PANIC_REQUEST 0 and only draws the message.
     subprocess.run([clang, '--target=aarch64-none-elf', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',
                     '-mgeneral-regs-only', '-fno-pic', '-mcmodel=tiny', '-Oz', f'-DVINFO={VINFO_VA:#x}UL',
                     *definitions, f'-I{font_dir}', '-c', source, '-o', obj], check=True)
@@ -376,6 +378,7 @@ def main():
     parser.add_argument('--no-reset', action='store_true', help='no reset probe at all')
     parser.add_argument('--no-stage2', action='store_true', help='do not paint the magenta bar; leaves its cave for the panic screen')
     parser.add_argument('--watchdog-wait', action='store_true', help='wait at kernel entry for the firmware watchdog, with a timed PSCI fallback')
+    parser.add_argument('--panic-cave', type=lambda value: int(value, 0), help='explicit zero cave VA for the panic screen')
     parser.add_argument('--occurrence', type=int, default=1, help='which call to SYMBOL (1 = first)')
     parser.add_argument('--in', dest='function', default='_arm_init', help='function that makes the call (default _arm_init)')
     args = parser.parse_args()
@@ -463,8 +466,17 @@ _start:
         struct.pack_into('<I', data, file_offset(site), branch(site, CAVES[stage]))
     if args.panic_screen:
         # Right after the last probe cave in use, so the padding is shared as tightly as possible.
-        PANIC_CAVE = max(CAVES[stage] for _, stage, _ in sites) + CAVE_SIZE
-        if word(PANIC_VA) in (0, 0xFFFFFFFF) or any(data[file_offset(PANIC_CAVE):file_offset(PANIC_CAVE_END)]):
+        PANIC_CAVE = (args.panic_cave if args.panic_cave
+                      else max(CAVES[stage] for _, stage, _ in sites) + CAVE_SIZE)
+        if args.panic_cave:
+            # Measure the zero run: the cave moves with the kernel build.
+            PANIC_END = PANIC_CAVE
+            while (PANIC_END - PANIC_CAVE < 0x4000 and
+                   data[file_offset(PANIC_END)] == 0):
+                PANIC_END += 1
+        else:
+            PANIC_END = PANIC_CAVE_END
+        if word(PANIC_VA) in (0, 0xFFFFFFFF) or any(data[file_offset(PANIC_CAVE):file_offset(PANIC_END)]):
             raise SystemExit('panic() or the panic screen padding is not as expected')
         with tempfile.TemporaryDirectory() as tmp:
             source = ROOT / 'scripts/gta4l-panic-screen.c'
@@ -472,8 +484,8 @@ _start:
                 source = ROOT / 'scripts/xnu-panic-screen.c'
             code, load, entry = assemble_c(source, PANIC_CAVE, Path(tmp), kernel_names)
             common_entry = panic_common_entry(Path(tmp), code, load)
-        if load + len(code) > PANIC_CAVE_END:
-            raise SystemExit(f'panic screen is {len(code):#x} bytes at {load:#x}, the padding ends at {PANIC_CAVE_END:#x}')
+        if load + len(code) > PANIC_END:
+            raise SystemExit(f'panic screen is {len(code):#x} bytes at {load:#x}, the padding ends at {PANIC_END:#x}')
         if any(data[file_offset(load):file_offset(load) + len(code)]):
             raise SystemExit(f'Padding at {load:#x} is not empty')
         data[file_offset(load):file_offset(load) + len(code)] = code
