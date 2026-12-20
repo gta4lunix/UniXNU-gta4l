@@ -1821,6 +1821,96 @@ const struct gta4l_wifi_firmware_pin gta4l_wifi_firmware_pins[] = {
 			0xcb, 0x85, 0xf2, 0xb8, 0x97, 0xa8, 0xea, 0x80,
 			0xa0, 0x92, 0x4b, 0x9b, 0xb9, 0xc1, 0xa3, 0xbf
 		}
+	},
+	{
+		.name = "modemr.jsn",
+		.bytes = 562u,
+		.sha256 = {
+			0xd9, 0xfb, 0x1c, 0xfc, 0x18, 0x04, 0x92, 0x36,
+			0x99, 0xb9, 0x71, 0xd0, 0xe0, 0x4d, 0x85, 0x81,
+			0x03, 0xec, 0x71, 0xff, 0x52, 0x8d, 0x9f, 0xd1,
+			0x51, 0xe4, 0x72, 0x5e, 0x0f, 0x35, 0x4e, 0xb7
+		}
+	},
+	{
+		.name = "modem_pr/mcfg/configs/mcfg_hw/mbn_hw.txt",
+		.bytes = 0u,
+		.sha256 = {
+			0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14,
+			0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
+			0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c,
+			0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55
+		}
+	},
+	{
+		.name = "modem_pr/mcfg/configs/mcfg_sw/mbn_sw.dig",
+		.bytes = 32u,
+		.sha256 = {
+			0x94, 0x46, 0xce, 0x0f, 0xc2, 0x23, 0x7e, 0x7f,
+			0x3b, 0x84, 0x6b, 0x6b, 0xf1, 0xae, 0xc7, 0xc9,
+			0xb3, 0x7d, 0xb6, 0xff, 0x46, 0x8d, 0x39, 0x9a,
+			0x5d, 0x91, 0x6a, 0x5f, 0x12, 0x0d, 0xaf, 0x44
+		}
+	},
+	{
+		.name = "modem_pr/mcfg/configs/mcfg_sw/mbn_sw.txt",
+		.bytes = 94u,
+		.sha256 = {
+			0x6e, 0xcc, 0xd3, 0x7a, 0x12, 0x8e, 0x46, 0xe9,
+			0xb0, 0x80, 0xeb, 0x05, 0xe8, 0x53, 0xcd, 0x34,
+			0x89, 0x82, 0xca, 0xe4, 0xff, 0xad, 0x4b, 0x2d,
+			0xba, 0xb4, 0xa5, 0x64, 0xa1, 0x04, 0x76, 0x0d
+		}
+	},
+	{
+		.name = "modem_pr/mcfg/configs/mcfg_sw/oem_ato.txt",
+		.bytes = 0u,
+		.sha256 = {
+			0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14,
+			0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
+			0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c,
+			0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55
+		}
+	},
+	{
+		.name = "modem_pr/mcfg/configs/mcfg_sw/generic/korea/lgu/commerci/mcfg_sw.mbn",
+		.bytes = 15532u,
+		.sha256 = {
+			0xbf, 0x9a, 0x23, 0x26, 0x27, 0x84, 0xa4, 0x4e,
+			0x8a, 0x5c, 0x33, 0xb5, 0x80, 0x0c, 0xf9, 0xee,
+			0x3d, 0x69, 0xe1, 0x8a, 0xa0, 0x17, 0x91, 0x43,
+			0x15, 0x83, 0x41, 0xe4, 0x52, 0x36, 0xe2, 0xd2
+		}
+	},
+	{
+		.name = "modem_pr/mcfg/configs/mcfg_sw/generic/korea/lgu/commerci/mcfg_sw.uns",
+		.bytes = 15532u,
+		.sha256 = {
+			0x0d, 0x74, 0xf6, 0x3f, 0x12, 0xa0, 0x87, 0x3b,
+			0x2b, 0x55, 0x8d, 0x4d, 0x37, 0xaf, 0x68, 0x88,
+			0xe4, 0x62, 0x8c, 0x71, 0x8f, 0xda, 0x3a, 0xd6,
+			0xe0, 0x21, 0x22, 0x07, 0x43, 0x54, 0xbd, 0x1e
+		}
+	},
+	{
+		.name = "modem_pr/mcfg/configs/mcfg_sw/generic/korea/tta/commerci/mcfg_sw.mbn",
+		.bytes = 15524u,
+		.sha256 = {
+			0xd8, 0x49, 0xd9, 0x65, 0xa8, 0xd3, 0x90, 0xf7,
+			0x8c, 0x6d, 0xff, 0x0f, 0x20, 0x9a, 0x90, 0xc1,
+			0x7a, 0x88, 0x56, 0xe2, 0x4d, 0x66, 0xf5, 0xc9,
+			0x28, 0xcb, 0xeb, 0x47, 0x0c, 0x13, 0xad, 0xdd
+		}
+	},
+	{
+		.name = "modem_pr/mcfg/configs/mcfg_sw/generic/korea/tta/commerci/mcfg_sw.uns",
+		.bytes = 15524u,
+		.sha256 = {
+			0x33, 0x4c, 0x16, 0x0a, 0xff, 0xfb, 0x19, 0x0b,
+			0x4b, 0xda, 0xd2, 0x90, 0x11, 0xa6, 0x7c, 0xa7,
+			0x57, 0x95, 0xd3, 0x6a, 0x42, 0x60, 0x59, 0x06,
+			0x85, 0xd0, 0x82, 0x27, 0x9c, 0xf7, 0x3f, 0x74
+		}
 	}
 };
 const size_t gta4l_wifi_firmware_pin_count =
@@ -2465,7 +2555,7 @@ static int
 wifi_fat_open(struct gta4l_wifi_fat_fs *fs, const char *path,
     struct gta4l_wifi_fat_file *file)
 {
-	char buffer[80];
+	char buffer[128];
 	size_t length;
 	size_t at = 0u;
 	int components = 0;
@@ -4139,12 +4229,12 @@ gta4l_wifi_scm_assign_mem(uint8_t *metadata, uint64_t metadata_pa,
 
 	if (metadata == NULL || call == NULL || from_vmids == NULL ||
 	    to == NULL || from_count == 0u || from_count > 4u ||
-	    to_count == 0u || to_count > 2u ||
+	    to_count == 0u || to_count > 4u ||
 	    (metadata_pa & 63u) != 0u ||
-	    metadata_pa > UINT64_MAX - 255u) {
+	    metadata_pa > UINT64_MAX - 511u) {
 		return GTA4L_WIFI_FORMAT;
 	}
-	memset(metadata, 0, 256u);
+	memset(metadata, 0, 512u);
 	for (i = 0; i < from_count; i++) {
 		wifi_put32(metadata + i * 4u, from_vmids[i]);
 	}
@@ -4158,10 +4248,12 @@ gta4l_wifi_scm_assign_mem(uint8_t *metadata, uint64_t metadata_pa,
 		wifi_put32(entry + 8u, 0u);
 		wifi_put32(entry + 12u, 0u);
 	}
-	wifi_put64(metadata + 192u, (uint64_t)from_count * 4u);
-	wifi_put64(metadata + 200u, metadata_pa + 128u);
-	wifi_put64(metadata + 208u, (uint64_t)to_count * 24u);
-	wifi_put64(metadata + 216u, 0u);
+	/* Destination entries now run through +224; keep the call arguments
+	 * page 64-byte aligned above them. */
+	wifi_put64(metadata + 256u, (uint64_t)from_count * 4u);
+	wifi_put64(metadata + 264u, metadata_pa + 128u);
+	wifi_put64(metadata + 272u, (uint64_t)to_count * 24u);
+	wifi_put64(metadata + 280u, 0u);
 	memset(call, 0, sizeof(*call));
 	call->function = gta4l_wifi_scm_function(GTA4L_WIFI_SCM_OWNER_SIP,
 	    GTA4L_WIFI_SCM_SVC_MP, GTA4L_WIFI_SCM_MP_ASSIGN, 0);
@@ -4169,7 +4261,7 @@ gta4l_wifi_scm_assign_mem(uint8_t *metadata, uint64_t metadata_pa,
 	call->args[0] = metadata_pa + 64u;
 	call->args[1] = 16u;
 	call->args[2] = metadata_pa;
-	call->args[3] = metadata_pa + 192u;
+	call->args[3] = metadata_pa + 256u;
 	return GTA4L_WIFI_OK;
 }
 
@@ -4489,7 +4581,7 @@ gta4l_wifi_glink_send(struct gta4l_wifi_glink *glink,
 	if (glink->failed != 0u) {
 		return GTA4L_WIFI_IO;
 	}
-	if (glink->channel_up == 0u) {
+	if (glink->channel_up == 0u || glink->pending_count != 0u) {
 		return GTA4L_WIFI_AGAIN;
 	}
 	if (length > UINT32_MAX) {
@@ -4840,7 +4932,32 @@ gta4l_wifi_glink_poll(struct gta4l_wifi_glink *glink)
 					break;
 				}
 				if (r == GTA4L_WIFI_GLINK_MAX_REMOTE_INTENTS) {
-					glink->rx_errors++;
+					size_t replace =
+					    GTA4L_WIFI_GLINK_MAX_REMOTE_INTENTS;
+
+					for (r = 0u; r <
+					    GTA4L_WIFI_GLINK_MAX_REMOTE_INTENTS;
+					    r++) {
+						if (glink->remote[r].busy != 0u ||
+						    glink->remote[r].size >= size) {
+							continue;
+						}
+						if (replace ==
+						    GTA4L_WIFI_GLINK_MAX_REMOTE_INTENTS ||
+						    glink->remote[r].size <
+						    glink->remote[replace].size) {
+							replace = r;
+						}
+					}
+					if (replace !=
+					    GTA4L_WIFI_GLINK_MAX_REMOTE_INTENTS) {
+						glink->remote[replace].valid = 1u;
+						glink->remote[replace].busy = 0u;
+						glink->remote[replace].size = size;
+						glink->remote[replace].id = id;
+					} else {
+						glink->rx_errors++;
+					}
 				}
 			}
 			status = wifi_glink_rx_advance(glink, padded);
@@ -5117,6 +5234,11 @@ gta4l_wifi_rmtfs_handle(struct gta4l_wifi_rmtfs *rmtfs,
 	rmtfs->last_result = 0u;
 	rmtfs->last_error = 0u;
 	rmtfs->last_caller = 0u;
+	rmtfs->last_direction = 0u;
+	rmtfs->last_entries = 0u;
+	rmtfs->last_first_sector = 0u;
+	rmtfs->last_first_count = 0u;
+	rmtfs->last_first_phys = 0u;
 	switch (message.message_id) {
 	case GTA4L_WIFI_RMTFS_CMD_OPEN:
 		if (gta4l_wifi_qmi_tlv(&message, 0x01u, &value,
@@ -5196,6 +5318,14 @@ gta4l_wifi_rmtfs_handle(struct gta4l_wifi_rmtfs *rmtfs,
 			} else {
 				entries = 0u;
 				valid = 0;
+			}
+			rmtfs->last_direction = direction;
+			rmtfs->last_entries = entries > 255u ? 255u :
+			    (uint8_t)entries;
+			if (entries >= 1u && valid != 0) {
+				rmtfs->last_first_sector = wifi_get32(iov + 1u);
+				rmtfs->last_first_phys = wifi_get32(iov + 5u);
+				rmtfs->last_first_count = wifi_get32(iov + 9u);
 			}
 			if (caller == 0u || caller > rmtfs->file_count) {
 				valid = 0;

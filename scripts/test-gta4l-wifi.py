@@ -44,6 +44,33 @@ PINS = {
     'modemuw.jsn': (
         713,
         'e75d94b61df3e86c5b3f7a976d93f726cb85f2b897a8ea80a0924b9bb9c1a3bf'),
+    'modemr.jsn': (
+        562,
+        'd9fb1cfc1804923699b971d0e04d858103ec71ff528d9fd151e4725e0f354eb7'),
+    'modem_pr/mcfg/configs/mcfg_hw/mbn_hw.txt': (
+        0,
+        'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'),
+    'modem_pr/mcfg/configs/mcfg_sw/mbn_sw.dig': (
+        32,
+        '9446ce0fc2237e7f3b846b6bf1aec7c9b37db6ff468d399a5d916a5f120daf44'),
+    'modem_pr/mcfg/configs/mcfg_sw/mbn_sw.txt': (
+        94,
+        '6eccd37a128e46e9b080eb05e853cd348982cae4ffad4b2dbab4a564a104760d'),
+    'modem_pr/mcfg/configs/mcfg_sw/oem_ato.txt': (
+        0,
+        'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'),
+    'modem_pr/mcfg/configs/mcfg_sw/generic/korea/lgu/commerci/mcfg_sw.mbn': (
+        15532,
+        'bf9a23262784a44e8a5c33b5800cf9ee3d69e18aa0179143158341e45236e2d2'),
+    'modem_pr/mcfg/configs/mcfg_sw/generic/korea/lgu/commerci/mcfg_sw.uns': (
+        15532,
+        '0d74f63f12a0873b2b558d4d37af6888e4628c718fda3ad6e02122074354bd1e'),
+    'modem_pr/mcfg/configs/mcfg_sw/generic/korea/tta/commerci/mcfg_sw.mbn': (
+        15524,
+        'd849d965a8d390f78c6dff0f209a90c17a8856e24d66f5c928cbeb470c13addd'),
+    'modem_pr/mcfg/configs/mcfg_sw/generic/korea/tta/commerci/mcfg_sw.uns': (
+        15524,
+        '334c160afffb190b4bdad29011a67ca75795d36a4260590685d082279cf73f74'),
 }
 
 
@@ -65,11 +92,17 @@ def check_static():
             '#define GTA4L_WIFI_RPM_SERVICE_REQUEST 0x00716572u',
             '#define GTA4L_WIFI_RPM_RES_MISC_CLK 0x306b6c63u',
             '#define GTA4L_WIFI_WLFW_SERVICE 0x45u',
+            '#define GTA4L_WIFI_SERVLOC_SERVICE 0x40u',
+            '#define GTA4L_WIFI_SERVLOC_GET_DOMAIN_LIST 0x21u',
+            '#define GTA4L_WIFI_SERVLOC_PFR 0x24u',
+            '#define GTA4L_WIFI_TFTP_SERVICE 4096u',
+            '#define GTA4L_WIFI_TFTP_VERSION 1u',
             '#define GTA4L_WIFI_WLFW_CLIENT_ID 0x4b4e454cu',
             '#define GTA4L_WIFI_WLFW_BDF_DOWNLOAD_REQ 0x0025u',
             '#define GTA4L_WIFI_WLFW_WLAN_CFG_REQ 0x0023u',
             '#define GTA4L_WIFI_SCM_MP_ASSIGN 0x16u',
             '#define GTA4L_WIFI_VMID_MSS_MSA 15u',
+            '#define GTA4L_WIFI_VMID_NAV 43u',
             '#define GTA4L_WIFI_GLINK_FIFO_BYTES 16384u',
             '#define GTA4L_WIFI_RMTFS_SERVICE 14u',
             '#define GTA4L_WIFI_SMMU_PTE_AF (1ull << 10)',
@@ -237,8 +270,9 @@ def check_static():
             'gta4l_wifi_rpm_glink_send',
             'gta4l_wifi_rpm_glink_poll',
             'gta4l_wifi_gpt_find',
-            'gta4l_wifi_fat_mount',
+            'gta4l_wifi_fat_mount(&w2->io',
             'gta4l_wifi_fat_read_pinned',
+            'w2->io.read = wp_fw_read_cb',
             'gta4l_wifi_mdt_parse',
             'gta4l_wifi_mdt_segment_place',
             'gta4l_wifi_scm_pas_init_image',
@@ -262,10 +296,21 @@ def check_static():
     for banned in ('"apnhlos"', '"fsg"', '"fsc"', '"modemst1"',
                    '"modemst2"', '"persist"', '"RECOVERY"', '"EFS"'):
         assert banned not in w2_code, banned
-    # W3 layer: GLINK/QRTR/rmtfs/WLFW over the booted MPSS, with the rmtfs
-    # shared window assigned to HLOS+MSS and EFS/BDF read-only preloaded.
+    # W3 layer: GLINK/QRTR/rmtfs/WLFW over the booted MPSS, with the fixed
+    # guarded rmtfs window assigned to HLOS+MSS+NAV and EFS/BDF preloaded.
     for needle in (
-            'IOMallocContiguous(WP_W3_RMTFS_SIZE, 4096u,',
+            '#define WP_W3_RMTFS_BASE 0x4a800000u',
+            '#define WP_W3_RMTFS_GUARD 0x1000u',
+            'WP_W3_RMTFS_MAP_SIZE',
+            '#define WP_W3_RMTFS_WCOMB 0x6u',
+            '#define WP_W3_RMTFS_LOG_MAX 16u',
+            'GTA4L_WIFI_VMID_NAV',
+            'wp_w3_ranges_overlap',
+            'wp_w3_rmtfs_clear',
+            'ml_io_map_unmappable',
+            'ml_io_unmap',
+            'w3-rmtfs region busy',
+            'w3-mpss',
             'WP_W3_QRTR_TRACE_MAX',
             'GTA4L_WIFI_GLINK_ITEM_DESC',
             'GTA4L_WIFI_GLINK_ITEM_TX',
@@ -295,15 +340,27 @@ def check_static():
             'gta4l_wifi_fat_read_pinned',
             'wp_fw_read_cb',
             'FlushPoC_DcacheRegion',
+            'GTA4L_WIFI_SERVLOC_SERVICE',
+            'GTA4L_WIFI_TFTP_SERVICE',
+            'WP_W3_QRTR_PORT_PD',
+            'WP_W3_QRTR_PORT_TFTP',
+            'wp_w3_servloc_rx',
+            'wp_w3_tftp_rx',
+            'wp_w3_tftp_poll',
+            'w3-tftp', 'servloc',
             'w3-efs', 'w3-bdf', 'w3-assign', 'w3 glink-up',
-            'wlfw-mission', 'rmtfs op=', 'qrtr server'):
+            'wlfw-mission', 'rmtfs op=', 'qrtr server',
+            'modem_pr/mcfg/configs', 'wp_w3_mcfg_specs',
+            'w3-tftp miss', 'w3-tftp unlink'):
         assert needle in w3_code, needle
     for needle in ('"apnhlos"', '"fsg"', '"fsc"', '"modemst1"',
                    '"modemst2"'):
         assert needle in w3_code, needle
     for banned in ('"RECOVERY"', '"EFS"', '"sec_efs"', '"persist"',
                    '"misc"', 'gta4l_emmc_wifi_write',
-                   'WP_W3_RMTFS_BASE', '0x4a800000'):
+                   'IOMallocContiguous(WP_W3_RMTFS_SIZE',
+                   'IOFreeContiguous(w3->shared',
+                   'FlushPoC_DcacheRegion((vm_offset_t)(uintptr_t)w3->shared'):
         assert banned not in w3_code, banned
     assert 'qrtr_trace <= 48u' not in w3_code
     assert 'WP_W3_QRTR_TRACE_MAX' in w3_code
@@ -393,6 +450,21 @@ typedef unsigned int boolean_t;
 """,
     'pexpert/pexpert.h': """#ifndef TEST_PEXPERT_H
 #define TEST_PEXPERT_H
+#include <stdint.h>
+typedef struct {
+    unsigned long v_baseAddr, v_rowBytes, v_width, v_height, v_depth;
+} PE_Video;
+typedef struct {
+    int initialized;
+    PE_Video video;
+    void *bootArgs;
+} PE_state_t;
+typedef struct {
+    uint64_t physBase;
+    uint64_t memSize;
+} boot_args;
+extern PE_state_t PE_state;
+int PE_current_console(PE_Video *info);
 int PE_parse_boot_argn(const char *arg, void *value, int max_len);
 #endif
 """,

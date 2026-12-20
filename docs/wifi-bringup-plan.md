@@ -170,10 +170,10 @@ Implemented in W2 (host-verified, 18-only diagnostic):
 - `package/Gta4lEmmcBlock.cpp` exports a read-only `gta4l_emmc_wifi_ready()` / `gta4l_emmc_wifi_read(firstSector, sectors, dst)` firmware reader used only by the W2 path; no write export exists.
 - `package/Gta4lWifiMpss.c` (`gta4l-wifi=2`) maps SMEM and the 105 MiB `0x4ab00000..0x51400000` modem window, issues RPM-GLINK XO/CX/LDOA votes, initializes SMP2P outbound item 428, loads all 29 ELF segments (25 file-backed verified against pinned SHA-256, 4 BSS-only zeroed), cleans the D-cache and calls TZ PAS `init_image(4)`, `mem_setup(4, 0x4ab00000, 0x6900000)` and `auth_and_reset(4)`, then polls SMP2P inbound item 435 for MPSS ready.
 
-Implemented in W3 (host-verified, 18-only diagnostic; hardware run pending):
-- `package/Gta4lWifiCore.{h,c}` adds SCM memory assignment, GLINK-native transport with channel-ID validation, ordered control-reply retry and bounded polling, QRTR v1 framing, the `rmtfs` service and WLFW QMI request/response helpers.
-- `package/Gta4lWifiMpss.c` (`gta4l-wifi=3`) preloads read-only EFS and BDF data, owns a 2 MiB contiguous `rmtfs` RAM window assigned to HLOS+MSS with cache maintenance, serves GLINK/QRTR/`rmtfs` while running the WLFW `IND_REGISTER` through `WLAN_MODE` mission sequence with monotonic deadlines, and keeps serving after mission completion.
-- `scripts/test-gta4l-wifi.py` runs the 1,479-check ASan/UBSan core suite plus 26 adapter regressions (`scripts/test-gta4l-wifi-adapter.c`) covering FIFO queue order, trace caps, backpressure retry, false-success rejection, timeouts and service lifetime; the host preflight gates pass on a rebuilt W3 image.
+Implemented in W3 (host-verified and hardware-verified on SM-T505N with the 18 diagnostic `gta4l-wifi=3` image):
+- `package/Gta4lWifiCore.{h,c}` adds SCM memory assignment, GLINK-native transport with channel-ID validation, ordered control-reply retry and bounded polling, QRTR v1 framing, the `rmtfs` service and WLFW QMI request/response helpers. FAT path handling allows 12 components and a 128-byte path so the modem's `modem_pr/mcfg/configs` tree opens (`modem` FAT pin hashes are in [wifi-w0-audit.md](wifi-w0-audit.md)).
+- `package/Gta4lWifiMpss.c` (`gta4l-wifi=3`) preloads read-only EFS, BDF and the 8 pinned `modem_pr/mcfg/configs` files, owns a persistent firmware block I/O and a 2 MiB contiguous `rmtfs` RAM window assigned to HLOS+MSS with cache maintenance, serves GLINK/QRTR/`rmtfs`/service-locator/TFTP (pinned WLAN files plus bounded `/readwrite` scratch with `unlink|0` handling) while running the WLFW `IND_REGISTER` through `WLAN_MODE` mission sequence with monotonic deadlines, and keeps serving after mission completion.
+- `scripts/test-gta4l-wifi.py` runs the 1,501-check ASan/UBSan core suite plus the 877-check adapter suite (`scripts/test-gta4l-wifi-adapter.c`) covering FIFO queue order, trace caps, backpressure retry, false-success rejection, timeouts, service lifetime, rmtfs/QRTR/service-locator and TFTP/mcfg handling; the host preflight gates pass on a rebuilt W3 image.
 
 Still to add for W4+:
 - `package/Gta4lWifiMpss.c`: `qsmmu-v500` stage-1 context bank setup and WCN3990 CE/HTC/WMI-TLV/HTT worker (`nw_wifi_*`).
@@ -214,11 +214,16 @@ Still to add for W4+:
 - **Exit criterion:** `smp2p-mpss` inbound (`435`) raises `ready` and `handover` without `err-fatal` or watchdog expiry (`SPI 307`).
 
 ### Stage W3 — GLINK + QRTR + RAM-Backed `rmtfs` + WLFW QMI (`gta4l-wifi=3`)
-- **Status:** Implemented and host-verified (1,479 core checks, 26 adapter regressions, static gates and all 16 host preflight gates on the rebuilt image). Not yet flashed or booted: the tablet was not enumerated after the earlier W3 diagnostic run, so the hardware exit criterion remains open.
+- **Status:** Implemented, host-verified and hardware-verified on SM-T505N. The exit criterion is met: WLFW returned `FW_READY` with chip/board IDs and entered mission mode cleanly, with no panic and a return to TWRP.
 - **Actions:**
   1. Bring up `glink-mpss` (`IPCRTR`, `apcs_glb` ch `12`, SPI `68`, SMEM `478`/`479`/`480`) and QRTR v1 mux/routing.
   2. Allocate a 2 MiB contiguous `rmtfs` buffer below `0x80000000`, `hyp_assign` it to `VMID_MSS_MSA`, preload `fsg`/`modemst1`/`modemst2` read-only from eMMC, and serve QMI `rmtfs` service `14` (keeping any modem EFS writes strictly in RAM — never touch eMMC writes). Add minimal `tqftpserv`/`pd-mapper` only if W0/W2 logs show MPSS blocking on them.
   3. Handle WLFW (`0x45`) QMI handshake (`0x20..0x38`): `IND_REGISTER`, `CAP`, `MSA_INFO` (`0x51900000+0x100000`, skipping `hyp_assign` per `qcom,msa-fixed-perm`), `MSA_READY`, `BDF_DOWNLOAD` (`bdwlan`), `WLAN_CFG`, and `WLAN_MODE` (mission mode).
+- **Hardware result:** With the 18 diagnostic image (`BOOT 155e542e`, kernel `30a67681`, payload `7796ac4c`, log generation 196, 371 blocks/125,455 B) flashed BOOT-only with full readback and protected-partition checks:
+  1. GLINK opened (`version=1/1 open-ack=1 rcid=2 features=0x1 local=8 remote=16 reserved=2`), QRTR announced services `66`, `43`, `51`, `69` and `4099`, and `rmtfs` served 8/8 ops with `rd=3073 wr=0`. The adapter served the service-locator queries and TFTP directly (pinned `modemr.jsn`, `modemuw.jsn`, `wlanmdsp.mbn` 945 blocks/3,834,560 B, `bdwlan.bin`, plus the 8 pinned `modem_pr/mcfg/configs` files and bounded `/readwrite` scratch including `unlink|0`); no external `pd-mapper`/`tqftpserv` daemon is required.
+  2. WLFW reported `registered fw-status=0x0`, `cap chip=0x150 family=0x4002 board=0x0`, BDF `segments=5 bytes=26328`, `fw-ready`, and `mission ok mode=0`. The post-mission 30 s service tail logged `wlfw=13/13/0 state=0x6` and no panic.
+  3. Serving the pinned mcfg tree fixed the post-mission `mcfg_utils.c:419` modem crash: the modem requested `/readwrite/mcfg.tmp` (miss, 1-byte write, unlink), then `mbn_sw.dig` (32 B) and `mbn_sw.txt` (94 B) were served while `mbn_hw.dig`/`oem_sw.txt` misses were logged, and the system stayed up to TWRP return at 116.1 s. Protected partitions, manifest and vroots matched; staging was removed.
+  4. Two adapter bugs found on the way were fixed: `gta4l_wifi_fat_mount()` now keeps a persistent block-I/O pointer in `wp_w2_state`, and FAT open handles the 10-component/74-character mcfg paths (limit 12 components, 128-byte buffer).
 - **Exit criterion:** WLFW returns `FW_READY`, valid chip/board IDs, and enters mission mode cleanly.
 
 ### Stage W4 — Stage-1 SMMU + WCN3990 CE / HTC / WMI-TLV / HTT + Passive Scan (`gta4l-wifi=4`)
@@ -254,7 +259,7 @@ Still to add for W4+:
 
 1. SM-T500 (`gta4lwifi`) delta: `SM-T505N` is resolved (`apnhlos` holds `bdwlan*`/`wlanmdsp.mbn`/`modemuw.jsn`; `modem` holds `modem.mdt`/`modem.b*`/`modemr.jsn`; `vendor` carries a different `wlanmdsp.mbn`/`bdwlan.bin` copy), while whether `SM-T500` differs in BDF selection or firmware remains `[U]`.
 2. Whether Samsung's SM6115 TrustZone accepts `pas_init_image(4)` and `hyp_assign` from XNU EL1 without extra SHMBridge setup (recall Clang/DXE `ShmBridgeDxeLA` in Mu-Silicium `[S]`).
-3. Whether SM6115 MPSS requires `pd-mapper` and/or `tqftpserv` alongside `rmtfs` to reach WLFW mission mode; stock `vendor` ships all three services (`pd-mapper`, `tftp_server`, `rmt_storage`), so runtime W2/W3 logs must confirm which ones MPSS waits on.
+3. Resolved in W3 hardware runs: SM6115 MPSS needs `rmtfs`, service-locator replies and TFTP service (including the `modem_pr/mcfg/configs` tree), all served directly by the adapter; no external `pd-mapper`/`tqftpserv` daemon is required.
 4. Whether XBL/ABL leaves any of `L8`/`L16`/`L17`/`L23` already enabled/configured at XNU entry, and exact `uv`/`ma` vote tolerances accepted by RPM.
 5. Exact `22H390` `IO80211.framework` ioctl struct sizes (`assoc_request`, `scan_result`) and `com.apple.wifid.plist` launch/matching keys.
 6. Final `BOOT` image and `owned_memory_size` budget once `com.apple.iokit.IONetworkingFamily` and the Wi-Fi module are prelinked alongside USB/display/touch.

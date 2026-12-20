@@ -470,6 +470,7 @@ wp_probe_scm(void)
 
 /* ---- W2 MPSS boot: RPM votes, modem firmware and TZ PAS ---------------- */
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
+extern void ml_io_unmap(vm_offset_t, vm_size_t);
 #define WP_W2_BOUNCE_BYTES 65536u
 #define WP_W2_META_BYTES 16384u
 #define WP_W2_RPM_WAIT_MS 3000u
@@ -498,6 +499,8 @@ struct wp_w2_state {
 	struct gta4l_wifi_smem_write_io smem_writer;
 	struct gta4l_wifi_smem_layout smem_layout;
 	struct wp_fw_read fw;
+	/* FAT mount stores a pointer to this I/O; it must outlive firmware(). */
+	struct gta4l_wifi_block_io io;
 	struct gta4l_wifi_fat_fs fat;
 	struct gta4l_wifi_mdt_image mdt;
 	uint8_t *meta;
@@ -999,7 +1002,6 @@ wp_w2_firmware(struct wp_w2_state *w2)
 	    GTA4L_WIFI_MDT_MAX_SEGMENTS];
 	uint32_t loaded_count = 0u;
 	struct gta4l_wifi_gpt_partition partition;
-	struct gta4l_wifi_block_io io;
 	struct gta4l_wifi_scm_call call;
 	uint64_t partition_bytes;
 	uint32_t bytes = 0u;
@@ -1030,10 +1032,10 @@ wp_w2_firmware(struct wp_w2_state *w2)
 	w2->fw.reads = 0u;
 	w2->fw.valid_mask = 0u;
 	w2->fw.last_slot = 0u;
-	io.context = &w2->fw;
-	io.bytes = 0u;
-	io.read = wp_fw_read_cb;
-	status = gta4l_wifi_gpt_find(&io, "modem", &partition);
+	w2->io.context = &w2->fw;
+	w2->io.bytes = 0u;
+	w2->io.read = wp_fw_read_cb;
+	status = gta4l_wifi_gpt_find(&w2->io, "modem", &partition);
 	if (status == GTA4L_WIFI_OK) {
 		partition_bytes = (partition.last_lba -
 		    partition.first_lba + 1u) * partition.sector_size;
@@ -1048,7 +1050,7 @@ wp_w2_firmware(struct wp_w2_state *w2)
 	if (status != GTA4L_WIFI_OK || partition_bytes == 0u) {
 		return 0;
 	}
-	status = gta4l_wifi_fat_mount(&io,
+	status = gta4l_wifi_fat_mount(&w2->io,
 	    partition.first_lba * partition.sector_size,
 	    partition_bytes, &w2->fat);
 	GTA4L_WIFI_LOG("fw-fat status=%d fat32=%u cluster=%u "
@@ -1321,14 +1323,36 @@ wp_w2_cleanup(struct wp_w2_state *w2)
 /* ---- W3 MPSS GLINK / QRTR / rmtfs / WLFW service ---------------------- */
 #define WP_W3_GLINK_WAIT_MS 5000u
 #define WP_W3_POLL_MS 1u
-#define WP_W3_MAX_LOOP 10000u
+#define WP_W3_MAX_LOOP 120000u
 #define WP_W3_WLFW_TIMEOUT_MS 10000u
 #define WP_W3_SERVICE_TAIL_MS 3000u
+/* The lower free run 0x46200000..0x4ab00000 is outside DarwinBoot's
+ * 0x80000000 window and clear of the framebuffer; keep 4 KiB guards around
+ * the assigned window as stock qcom,guard-memory does. */
+#define WP_W3_RMTFS_BASE 0x4a800000u
 #define WP_W3_RMTFS_SIZE 0x00200000u
-#define WP_W3_QRTR_TRACE_MAX 48u
+#define WP_W3_RMTFS_GUARD 0x1000u
+#define WP_W3_RMTFS_MAP_SIZE \
+	(WP_W3_RMTFS_SIZE - 2u * WP_W3_RMTFS_GUARD)
+#define WP_W3_RMTFS_WCOMB 0x6u
+#define WP_W3_RMTFS_LOG_MAX 16u
+#define WP_W3_QRTR_TRACE_MAX 256u
 #define WP_W3_RMTFS_TRACE_MAX 24u
+#define WP_W3_SUMMARY_MS 2000u
+#define WP_W3_ANNOUNCE_MS 2000u
+#define WP_W3_CRASH_REASON_ITEM 421u
+#define WP_W3_OTHER_LOG_MAX 64u
 #define WP_W3_QRTR_PORT_RMTFS 0x4000u
 #define WP_W3_QRTR_PORT_WLFW 0x4001u
+#define WP_W3_QRTR_PORT_PD 0x4002u
+#define WP_W3_QRTR_PORT_TFTP 0x4003u
+/* DATA QRTR frame 32+4+4060 fills a 4096-byte modem RX intent. */
+#define WP_W3_TFTP_MAX_BLKSIZE 4060u
+#define WP_W3_TFTP_MIN_BLKSIZE 8u
+#define WP_W3_TFTP_PACKET_BYTES (4u + WP_W3_TFTP_MAX_BLKSIZE)
+#define WP_W3_TFTP_OACK_BYTES 128u
+#define WP_W3_TFTP_RW_BYTES 16384u
+#define WP_W3_TFTP_RW_NAME 128u
 #define WP_W3_QRTR_BUF_BYTES (GTA4L_WIFI_QRTR_HEADER_SIZE + 8192u)
 #define WP_W3_WLFW_MSG_BYTES \
 	(GTA4L_WIFI_QMI_HEADER_SIZE + 64u + GTA4L_WIFI_WLFW_MAX_DATA)
@@ -1339,6 +1363,7 @@ wp_w2_cleanup(struct wp_w2_state *w2)
 #define WP_W3_PENDING_SLOTS 4u
 #define WP_W3_PENDING_BYTES WP_W3_QRTR_BUF_BYTES
 #define WP_W3_EFS_FILES 4u
+#define WP_W3_MCFG_FILES 8u
 #define WP_W3_RMTFS_REPLY_BYTES 128u
 
 enum wp_w3_wlfw_phase {
@@ -1372,6 +1397,31 @@ static const struct wp_w3_efs_spec wp_w3_efs_specs[WP_W3_EFS_FILES] = {
 	{ "fsg", "/boot/modem_fsg", 14221312u }
 };
 
+struct wp_w3_mcfg_spec {
+	const char *name;
+	const char *fat_path;
+};
+
+static const struct wp_w3_mcfg_spec
+    wp_w3_mcfg_specs[WP_W3_MCFG_FILES] = {
+	{ "modem_pr/mcfg/configs/mcfg_hw/mbn_hw.txt",
+	  "image/modem_pr/mcfg/configs/mcfg_hw/mbn_hw.txt" },
+	{ "modem_pr/mcfg/configs/mcfg_sw/mbn_sw.dig",
+	  "image/modem_pr/mcfg/configs/mcfg_sw/mbn_sw.dig" },
+	{ "modem_pr/mcfg/configs/mcfg_sw/mbn_sw.txt",
+	  "image/modem_pr/mcfg/configs/mcfg_sw/mbn_sw.txt" },
+	{ "modem_pr/mcfg/configs/mcfg_sw/oem_ato.txt",
+	  "image/modem_pr/mcfg/configs/mcfg_sw/oem_ato.txt" },
+	{ "modem_pr/mcfg/configs/mcfg_sw/generic/korea/lgu/commerci/mcfg_sw.mbn",
+	  "image/modem_pr/mcfg/configs/mcfg_sw/generic/korea/lgu/commerci/mcfg_sw.mbn" },
+	{ "modem_pr/mcfg/configs/mcfg_sw/generic/korea/lgu/commerci/mcfg_sw.uns",
+	  "image/modem_pr/mcfg/configs/mcfg_sw/generic/korea/lgu/commerci/mcfg_sw.uns" },
+	{ "modem_pr/mcfg/configs/mcfg_sw/generic/korea/tta/commerci/mcfg_sw.mbn",
+	  "image/modem_pr/mcfg/configs/mcfg_sw/generic/korea/tta/commerci/mcfg_sw.mbn" },
+	{ "modem_pr/mcfg/configs/mcfg_sw/generic/korea/tta/commerci/mcfg_sw.uns",
+	  "image/modem_pr/mcfg/configs/mcfg_sw/generic/korea/tta/commerci/mcfg_sw.uns" }
+};
+
 static const struct gta4l_wifi_ce_tgt_cfg wp_w3_wlan_tgt[] = {
 	{ 0u, 2u, 32u, 2048u, 0u },
 	{ 1u, 1u, 32u, 2048u, 0u },
@@ -1397,8 +1447,7 @@ static const struct gta4l_wifi_ce_svc_cfg wp_w3_wlan_svc[] = {
 	{ 0xfe00u, 2u, 0u }, { 0xfe00u, 1u, 2u },
 	{ 0x300u, 2u, 4u }, { 0x300u, 1u, 1u },
 	{ 0xfe00u, 2u, 5u }, { 0x301u, 1u, 9u },
-	{ 0x302u, 1u, 10u }, { 0x600u, 1u, 11u },
-	{ 0u, 0u, 0u }
+	{ 0x302u, 1u, 10u }, { 0x600u, 1u, 11u }
 };
 
 static const struct gta4l_wifi_shadow_reg wp_w3_wlan_shadow[] = {
@@ -1444,6 +1493,51 @@ struct wp_w3_state {
 	uint8_t *bdf;
 	uint32_t bdf_bytes;
 	uint8_t bdf_ready;
+	uint8_t *wlanmdsp;
+	uint32_t wlanmdsp_bytes;
+	uint8_t *modemuw;
+	uint32_t modemuw_bytes;
+	uint8_t *modemr;
+	uint32_t modemr_bytes;
+	uint8_t *mcfg_data[WP_W3_MCFG_FILES];
+	uint32_t mcfg_bytes[WP_W3_MCFG_FILES];
+	uint32_t tftp_missing;
+	uint8_t tftp_tx[WP_W3_TFTP_PACKET_BYTES];
+	uint8_t tftp_oack[WP_W3_TFTP_OACK_BYTES];
+	uint8_t tftp_rw[WP_W3_TFTP_RW_BYTES];
+	uint8_t tftp_rw_name[WP_W3_TFTP_RW_NAME];
+	uint32_t tftp_oack_len;
+	const uint8_t *tftp_data;
+	const char *tftp_name;
+	uint32_t tftp_node;
+	uint32_t tftp_port;
+	uint32_t tftp_base;
+	uint32_t tftp_bytes;
+	uint32_t tftp_blksize;
+	uint32_t tftp_total_blocks;
+	uint32_t tftp_requests;
+	uint32_t tftp_done;
+	uint32_t tftp_errors;
+	uint32_t tftp_rw_len;
+	uint32_t tftp_rw_name_len;
+	uint32_t tftp_write_node;
+	uint32_t tftp_write_port;
+	uint32_t tftp_write_blksize;
+	uint32_t tftp_wrq_rx;
+	uint32_t tftp_wrq_requests;
+	uint32_t tftp_wrq_done;
+	uint32_t tftp_rrq_rx;
+	uint16_t tftp_last_block;
+	uint16_t tftp_pending_block;
+	uint16_t tftp_write_next_block;
+	uint8_t tftp_active;
+	uint8_t tftp_await_oack;
+	uint8_t tftp_pending;
+	uint8_t tftp_rsize_set;
+	uint8_t tftp_write_active;
+	uint32_t servloc_requests;
+	uint32_t servloc_responses;
+	uint32_t servloc_logged;
 	uint8_t glink_up_logged;
 	uint8_t hello_logged;
 	uint32_t modem_node;
@@ -1457,10 +1551,16 @@ struct wp_w3_state {
 	uint32_t qrtr_other;
 	uint32_t qrtr_trace;
 	uint32_t rmtfs_trace;
-	uint8_t lookup_sent;
 	uint32_t rmtfs_responses;
 	uint32_t glink_errors;
 	uint32_t loop_ms;
+	uint32_t summary_ms;
+	uint32_t announce_ms;
+	uint8_t mpss_fatal;
+	uint8_t crash_logged;
+	uint32_t smp2p_checked_ms;
+	uint32_t smp2p_last_state;
+	uint8_t smp2p_seen;
 	uint8_t wlfw_phase;
 	uint16_t wlfw_txn;
 	uint16_t wlfw_want_id;
@@ -1584,8 +1684,11 @@ wp_w3_glink_send(struct wp_w3_state *w3, const uint8_t *data, size_t length)
 	}
 	if (w3->pending_count >= WP_W3_PENDING_SLOTS) {
 		w3->pending_drops++;
-		GTA4L_WIFI_LOG("glink queue full len=%u drops=%u",
-		    (unsigned)length, w3->pending_drops);
+		if (w3->pending_drops <= 4u ||
+		    (w3->pending_drops % 8192u) == 0u) {
+			GTA4L_WIFI_LOG("glink queue full len=%u drops=%u",
+			    (unsigned)length, w3->pending_drops);
+		}
 		return -1;
 	}
 	slot = w3->pending_count++;
@@ -1678,8 +1781,9 @@ wp_w3_qrtr_send(struct wp_w3_state *w3, uint32_t type, uint32_t src_port,
 }
 
 static int
-wp_w3_qrtr_ctrl(struct wp_w3_state *w3, uint32_t cmd, uint32_t a,
-    uint32_t b, uint32_t c, uint32_t d, uint32_t dst_node)
+wp_w3_qrtr_ctrl_to(struct wp_w3_state *w3, uint32_t cmd, uint32_t a,
+    uint32_t b, uint32_t c, uint32_t d, uint32_t dst_node,
+    uint32_t dst_port)
 {
 	uint8_t payload[GTA4L_WIFI_QRTR_CTRL_SIZE];
 
@@ -1689,7 +1793,41 @@ wp_w3_qrtr_ctrl(struct wp_w3_state *w3, uint32_t cmd, uint32_t a,
 	wp_put32le(payload + 12u, c);
 	wp_put32le(payload + 16u, d);
 	return wp_w3_qrtr_send(w3, cmd, GTA4L_WIFI_QRTR_PORT_CTRL,
-	    dst_node, GTA4L_WIFI_QRTR_PORT_CTRL, payload, sizeof(payload));
+	    dst_node, dst_port, payload, sizeof(payload));
+}
+
+static int
+wp_w3_qrtr_ctrl(struct wp_w3_state *w3, uint32_t cmd, uint32_t a,
+    uint32_t b, uint32_t c, uint32_t d, uint32_t dst_node)
+{
+	return wp_w3_qrtr_ctrl_to(w3, cmd, a, b, c, d, dst_node,
+	    GTA4L_WIFI_QRTR_PORT_CTRL);
+}
+
+static int
+wp_w3_announce_servers(struct wp_w3_state *w3, uint32_t node)
+{
+	int status = 0;
+
+	if (wp_w3_qrtr_ctrl(w3, GTA4L_WIFI_QRTR_TYPE_NEW_SERVER,
+	    GTA4L_WIFI_RMTFS_SERVICE, 1u,
+	    GTA4L_WIFI_QRTR_LOCAL_NODE, WP_W3_QRTR_PORT_RMTFS, node) != 0) {
+		w3->glink_errors++;
+		status = -1;
+	}
+	if (wp_w3_qrtr_ctrl(w3, GTA4L_WIFI_QRTR_TYPE_NEW_SERVER,
+	    GTA4L_WIFI_SERVLOC_SERVICE, GTA4L_WIFI_SERVLOC_VERSION,
+	    GTA4L_WIFI_QRTR_LOCAL_NODE, WP_W3_QRTR_PORT_PD, node) != 0) {
+		w3->glink_errors++;
+		status = -1;
+	}
+	if (wp_w3_qrtr_ctrl(w3, GTA4L_WIFI_QRTR_TYPE_NEW_SERVER,
+	    GTA4L_WIFI_TFTP_SERVICE, GTA4L_WIFI_TFTP_VERSION,
+	    GTA4L_WIFI_QRTR_LOCAL_NODE, WP_W3_QRTR_PORT_TFTP, node) != 0) {
+		w3->glink_errors++;
+		status = -1;
+	}
+	return status;
 }
 
 static uint64_t
@@ -1701,6 +1839,121 @@ wp_w3_now_ms(void)
 	clock_get_uptime(&abstime);
 	absolutetime_to_nanoseconds(abstime, &nanoseconds);
 	return nanoseconds / 1000000u;
+}
+
+static void
+wp_w3_log_crash_reason(struct wp_w2_state *w2)
+{
+	static const char *const where_names[2] = { "modem", "global" };
+	const uint16_t hosts[2][2] = {
+		{ GTA4L_WIFI_SMEM_HOST_MODEM, GTA4L_WIFI_SMEM_HOST_APPS },
+		{ GTA4L_WIFI_SMEM_HOST_GLOBAL, GTA4L_WIFI_SMEM_HOST_GLOBAL }
+	};
+	struct gta4l_wifi_smem_item item;
+	uint8_t raw[128];
+	unsigned int i;
+
+	if (w2 == NULL) {
+		return;
+	}
+	if (gta4l_wifi_smem_parse_layout(&w2->smem_reader,
+	    &w2->smem_layout) != GTA4L_WIFI_OK) {
+		GTA4L_WIFI_LOG("w3-crash relayout failed");
+		return;
+	}
+	for (i = 0u; i < 2u; i++) {
+		char text[81];
+		uint32_t bytes;
+		uint32_t j;
+		int status;
+
+		status = gta4l_wifi_smem_find_item(&w2->smem_reader,
+		    &w2->smem_layout, hosts[i][0], hosts[i][1],
+		    WP_W3_CRASH_REASON_ITEM, &item);
+		if (status != GTA4L_WIFI_OK) {
+			GTA4L_WIFI_LOG("w3-crash where=%s status=%d",
+			    where_names[i], status);
+			continue;
+		}
+		bytes = item.bytes < sizeof(raw) ? item.bytes :
+		    (uint32_t)sizeof(raw);
+		memset(raw, 0, sizeof(raw));
+		if (w2->smem_reader.read == NULL ||
+		    w2->smem_reader.read(w2->smem_reader.context,
+		    item.offset, raw, bytes) != 0) {
+			GTA4L_WIFI_LOG("w3-crash where=%s read failed "
+			    "off=0x%x bytes=%u", where_names[i],
+			    item.offset, item.bytes);
+			continue;
+		}
+		j = 0u;
+		while (j < bytes && j < 80u && raw[j] != 0u) {
+			uint8_t c = raw[j];
+
+			text[j] = (c >= 32u && c <= 126u) ? (char)c : '.';
+			j++;
+		}
+		text[j] = '\0';
+		GTA4L_WIFI_LOG("w3-crash where=%s off=0x%x bytes=%u "
+		    "text=%s first=0x%08x", where_names[i], item.offset,
+		    item.bytes, j != 0u ? text : "-",
+		    (unsigned)raw[0] | ((unsigned)raw[1] << 8) |
+		    ((unsigned)raw[2] << 16) | ((unsigned)raw[3] << 24));
+	}
+}
+
+static void
+wp_w3_check_mpss(struct wp_w3_state *w3)
+{
+	struct wp_w2_state *w2 = w3->w2;
+	struct gta4l_wifi_smem_item item;
+	struct gta4l_wifi_smp2p_state state;
+	uint32_t now = (uint32_t)wp_w3_now_ms();
+	int where = 0;
+	int status;
+	int parse;
+	uint32_t value;
+
+	if (w2 == NULL || now - w3->smp2p_checked_ms < 100u) {
+		return;
+	}
+	w3->smp2p_checked_ms = now;
+	status = gta4l_wifi_smem_parse_layout(&w2->smem_reader,
+	    &w2->smem_layout);
+	if (status != GTA4L_WIFI_OK) {
+		return;
+	}
+	status = gta4l_wifi_smem_find_item(&w2->smem_reader,
+	    &w2->smem_layout, GTA4L_WIFI_SMEM_HOST_MODEM,
+	    GTA4L_WIFI_SMEM_HOST_APPS, GTA4L_WIFI_SMP2P_ITEM_IN, &item);
+	if (status != GTA4L_WIFI_OK &&
+	    w2->smem_layout.has_global != 0u) {
+		status = gta4l_wifi_smem_find_item(&w2->smem_reader,
+		    &w2->smem_layout, GTA4L_WIFI_SMEM_HOST_GLOBAL,
+		    GTA4L_WIFI_SMEM_HOST_GLOBAL,
+		    GTA4L_WIFI_SMP2P_ITEM_IN, &item);
+		where = 1;
+	}
+	if (status != GTA4L_WIFI_OK) {
+		return;
+	}
+	parse = gta4l_wifi_smp2p_parse_inbound(&w2->smem_reader, &item,
+	    &state);
+	if (parse != GTA4L_WIFI_OK) {
+		return;
+	}
+	value = state.state;
+	if (w3->smp2p_seen != 0u && value == w3->smp2p_last_state) {
+		return;
+	}
+	w3->smp2p_seen = 1u;
+	w3->smp2p_last_state = value;
+	if ((value & 1u) != 0u) {
+		w3->mpss_fatal = 1u;
+	}
+	GTA4L_WIFI_LOG("w3-mpss where=%s state=0x%x ready=%u "
+	    "handover=%u fatal=%u", where != 0 ? "global" : "modem",
+	    value, (value >> 1) & 1u, (value >> 2) & 1u, value & 1u);
 }
 
 static void
@@ -1790,6 +2043,1153 @@ wp_w3_wlfw_rx(struct wp_w3_state *w3, const uint8_t *data, size_t length)
 	    (unsigned)length);
 }
 
+static uint16_t
+wp_get16be(const uint8_t *data)
+{
+	return (uint16_t)(((uint16_t)data[0] << 8) | data[1]);
+}
+
+static void
+wp_put16be(uint8_t *data, uint16_t value)
+{
+	data[0] = (uint8_t)(value >> 8);
+	data[1] = (uint8_t)value;
+}
+
+static int
+wp_w3_chars_equal(const uint8_t *data, size_t length, const char *text)
+{
+	size_t i;
+
+	for (i = 0u; i < length; i++) {
+		uint8_t a = data[i];
+		uint8_t b = (uint8_t)text[i];
+
+		if (b == 0u) {
+			return 0;
+		}
+		if (a >= 'A' && a <= 'Z') {
+			a = (uint8_t)(a + ('a' - 'A'));
+		}
+		if (b >= 'A' && b <= 'Z') {
+			b = (uint8_t)(b + ('a' - 'A'));
+		}
+		if (a != b) {
+			return 0;
+		}
+	}
+	return text[length] == '\0';
+}
+
+/* ---- QRTR service locator (service 64, instance 0x101) --------------- */
+struct wp_w3_pd_domain {
+	const char *name;
+	uint32_t instance;
+	const char *const *services;
+};
+
+static const char *const wp_w3_audio_services[] = {
+	"avs/audio", NULL
+};
+
+static const char *const wp_w3_root_services[] = {
+	"gps/gps_service", NULL
+};
+
+static const char *const wp_w3_wlan_services[] = {
+	"kernel/elf_loader", "wlan/fw", NULL
+};
+
+static const struct wp_w3_pd_domain wp_w3_pd_domains[] = {
+	{ "msm/adsp/audio_pd", 74u, wp_w3_audio_services },
+	{ "msm/adsp/root_pd", 74u, NULL },
+	{ "msm/adsp/sensor_pd", 74u, NULL },
+	{ "msm/cdsp/root_pd", 76u, NULL },
+	{ "msm/modem/root_pd", 180u, wp_w3_root_services },
+	{ "msm/modem/wlan_pd", 180u, wp_w3_wlan_services }
+};
+
+static int
+wp_w3_domain_provides(const struct wp_w3_pd_domain *domain,
+    const uint8_t *name, size_t length)
+{
+	size_t i;
+
+	if (wp_w3_chars_equal(name, length, "tms/servreg")) {
+		return 1;
+	}
+	if (domain->services == NULL) {
+		return 0;
+	}
+	for (i = 0u; domain->services[i] != NULL; i++) {
+		const char *service = domain->services[i];
+		size_t j;
+
+		for (j = 0u; j < length && service[j] != '\0'; j++) {
+			if ((uint8_t)service[j] != name[j]) {
+				break;
+			}
+		}
+		if (j == length && service[j] == '\0') {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static void
+wp_w3_servloc_rx(struct wp_w3_state *w3, uint32_t node, uint32_t port,
+    const uint8_t *payload, size_t length)
+{
+	struct gta4l_wifi_qmi_message message;
+	struct gta4l_wifi_qmi_builder builder;
+	uint8_t answer[320];
+	uint8_t result[4] = { 0u, 0u, 0u, 0u };
+	uint8_t list[256];
+	const uint8_t *name = NULL;
+	const uint8_t *offset_data = NULL;
+	uint16_t name_length = 0u;
+	uint16_t offset_length = 0u;
+	uint32_t first = 0u;
+	uint32_t total = 0u;
+	uint32_t listed = 0u;
+	size_t pos = 1u;
+	size_t answer_length;
+	size_t i;
+	int status;
+
+	if (gta4l_wifi_qmi_parse(payload, length, &message) !=
+	    GTA4L_WIFI_OK || message.type != GTA4L_WIFI_QMI_REQUEST) {
+		return;
+	}
+	w3->servloc_requests++;
+	gta4l_wifi_qmi_begin(&builder, answer, sizeof(answer),
+	    GTA4L_WIFI_QMI_RESPONSE, message.transaction,
+	    message.message_id);
+	gta4l_wifi_qmi_add_tlv(&builder, 0x02u, result, sizeof(result));
+	if (message.message_id == GTA4L_WIFI_SERVLOC_PFR) {
+		answer_length = gta4l_wifi_qmi_finish(&builder);
+		if (answer_length != 0u &&
+		    wp_w3_qrtr_send(w3, GTA4L_WIFI_QRTR_TYPE_DATA,
+		    WP_W3_QRTR_PORT_PD, node, port, answer,
+		    answer_length) == 0) {
+			w3->servloc_responses++;
+		}
+		if (w3->servloc_logged < 16u) {
+			w3->servloc_logged++;
+			GTA4L_WIFI_LOG("servloc pfr txn=%u",
+			    message.transaction);
+		}
+		return;
+	}
+	if (message.message_id != GTA4L_WIFI_SERVLOC_GET_DOMAIN_LIST) {
+		if (w3->servloc_logged < 32u) {
+			w3->servloc_logged++;
+			GTA4L_WIFI_LOG("servloc unhandled txn=%u id=0x%x "
+			    "len=%u node=%u port=0x%x",
+			    message.transaction, message.message_id,
+			    (unsigned)length, node, port);
+		}
+		return;
+	}
+	if (gta4l_wifi_qmi_tlv(&message, 0x01u, &name,
+	    &name_length) != GTA4L_WIFI_OK || name == NULL ||
+	    name_length > 64u) {
+		GTA4L_WIFI_LOG("servloc malformed txn=%u name_len=%u "
+		    "len=%u", message.transaction, name_length,
+		    (unsigned)length);
+		return;
+	}
+	while (name_length != 0u && name[name_length - 1u] == 0u) {
+		name_length--;
+	}
+	if (gta4l_wifi_qmi_tlv(&message, 0x10u, &offset_data,
+	    &offset_length) == GTA4L_WIFI_OK) {
+		if (offset_length != 4u) {
+			return;
+		}
+		first = (uint32_t)offset_data[0] |
+		    ((uint32_t)offset_data[1] << 8) |
+		    ((uint32_t)offset_data[2] << 16) |
+		    ((uint32_t)offset_data[3] << 24);
+	}
+	list[0] = 0u;
+	for (i = 0u; i < sizeof(wp_w3_pd_domains) /
+	    sizeof(wp_w3_pd_domains[0]); i++) {
+		const struct wp_w3_pd_domain *domain =
+		    &wp_w3_pd_domains[i];
+		size_t name_bytes = strlen(domain->name);
+
+		if (!wp_w3_domain_provides(domain, name, name_length)) {
+			continue;
+		}
+		if (total++ < first) {
+			continue;
+		}
+		if (name_bytes > 255u ||
+		    pos + 1u + name_bytes + 9u > sizeof(list)) {
+			break;
+		}
+		list[pos++] = (uint8_t)name_bytes;
+		memcpy(list + pos, domain->name, name_bytes);
+		pos += name_bytes;
+		wp_put32le(list + pos, domain->instance);
+		pos += 4u;
+		list[pos++] = 0u;
+		wp_put32le(list + pos, 0u);
+		pos += 4u;
+		listed++;
+	}
+	list[0] = (uint8_t)listed;
+	gta4l_wifi_qmi_add_u16(&builder, 0x10u, (uint16_t)total);
+	gta4l_wifi_qmi_add_u16(&builder, 0x11u, 1u);
+	if (total != 0u) {
+		gta4l_wifi_qmi_add_tlv(&builder, 0x12u, list,
+		    (uint16_t)pos);
+	}
+	answer_length = gta4l_wifi_qmi_finish(&builder);
+	if (answer_length == 0u) {
+		return;
+	}
+	status = wp_w3_qrtr_send(w3, GTA4L_WIFI_QRTR_TYPE_DATA,
+	    WP_W3_QRTR_PORT_PD, node, port, answer, answer_length);
+	if (status == 0) {
+		w3->servloc_responses++;
+	}
+	if (w3->servloc_logged < 32u) {
+		char service[17];
+		size_t copy = name_length < 16u ? name_length : 16u;
+
+		memcpy(service, name, copy);
+		service[copy] = '\0';
+		w3->servloc_logged++;
+		GTA4L_WIFI_LOG("servloc svc=%s off=%u total=%u listed=%u "
+		    "len=%u", service, first, total, listed,
+		    (unsigned)answer_length);
+	}
+}
+
+/* ---- QRTR TFTP server (service 4096, version 1) ---------------------- */
+struct wp_w3_tftp_opts {
+	uint32_t blksize;
+	uint32_t timeout_value;
+	uint32_t tsize;
+	uint32_t rsize;
+	uint32_t seek;
+	uint8_t have_blksize;
+	uint8_t have_timeoutms;
+	uint8_t have_timeout;
+	uint8_t have_tsize;
+	uint8_t have_rsize;
+	uint8_t have_seek;
+	uint8_t have_wsize;
+	uint8_t have_unlink;
+	uint8_t have_any;
+};
+
+static int
+wp_w3_tftp_next_string(const uint8_t *payload, size_t length, size_t *at,
+    const uint8_t **string, size_t *string_length)
+{
+	size_t start = *at;
+
+	while (*at < length && payload[*at] != 0u) {
+		(*at)++;
+	}
+	if (*at >= length) {
+		return -1;
+	}
+	*string = payload + start;
+	*string_length = *at - start;
+	(*at)++;
+	return 0;
+}
+
+static int
+wp_w3_tftp_parse_number(const uint8_t *data, size_t length,
+    uint32_t *value)
+{
+	uint32_t parsed = 0u;
+	size_t i;
+
+	if (length == 0u) {
+		return -1;
+	}
+	for (i = 0u; i < length; i++) {
+		uint32_t digit;
+
+		if (data[i] < '0' || data[i] > '9') {
+			return -1;
+		}
+		digit = (uint32_t)(data[i] - '0');
+		if (parsed > (0xffffffffu - digit) / 10u) {
+			return -1;
+		}
+		parsed = parsed * 10u + digit;
+	}
+	*value = parsed;
+	return 0;
+}
+
+static int
+wp_w3_tftp_oack_add(uint8_t *buffer, size_t capacity, size_t *at,
+    const char *name, uint32_t value)
+{
+	uint8_t digits[10];
+	size_t name_length = strlen(name);
+	unsigned int count = 0u;
+
+	if (*at + name_length + 1u + 11u > capacity) {
+		return -1;
+	}
+	memcpy(buffer + *at, name, name_length);
+	*at += name_length;
+	buffer[(*at)++] = 0u;
+	do {
+		digits[count++] = (uint8_t)('0' + (value % 10u));
+		value /= 10u;
+	} while (value != 0u);
+	while (count != 0u) {
+		buffer[(*at)++] = digits[--count];
+	}
+	buffer[(*at)++] = 0u;
+	return 0;
+}
+
+static const uint8_t *
+wp_w3_tftp_strip_readonly_prefix(const uint8_t *filename, size_t *length)
+{
+	static const char *const prefixes[] = {
+		"/readonly/firmware/image/",
+		"/readonly/firmware/",
+		"/readonly/vendor/firmware_mnt/image/",
+		"/readonly/vendor/firmware/"
+	};
+	unsigned int p;
+
+	for (p = 0u; p < sizeof(prefixes) / sizeof(prefixes[0]); p++) {
+		size_t prefix_length = strlen(prefixes[p]);
+		size_t i;
+
+		if (*length < prefix_length) {
+			continue;
+		}
+		for (i = 0u; i < prefix_length; i++) {
+			uint8_t a = filename[i];
+			uint8_t b = (uint8_t)prefixes[p][i];
+
+			if (a >= 'A' && a <= 'Z') {
+				a = (uint8_t)(a + ('a' - 'A'));
+			}
+			if (b >= 'A' && b <= 'Z') {
+				b = (uint8_t)(b + ('a' - 'A'));
+			}
+			if (a != b) {
+				break;
+			}
+		}
+		if (i == prefix_length) {
+			*length -= prefix_length;
+			return filename + prefix_length;
+		}
+	}
+	return NULL;
+}
+
+static int
+wp_w3_tftp_find(struct wp_w3_state *w3, const uint8_t *filename,
+    size_t length, const uint8_t **data, uint32_t *bytes,
+    const char **name)
+{
+	const uint8_t *base = filename;
+	size_t base_length;
+	size_t i;
+
+	for (i = 0u; i < length; i++) {
+		if (filename[i] == '/') {
+			base = filename + i + 1u;
+		}
+	}
+	base_length = (size_t)((filename + length) - base);
+	if (wp_w3_chars_equal(base, base_length, "wlanmdsp.mbn") &&
+	    w3->wlanmdsp != NULL) {
+		*data = w3->wlanmdsp;
+		*bytes = w3->wlanmdsp_bytes;
+		*name = "wlanmdsp.mbn";
+		return 1;
+	}
+	if (wp_w3_chars_equal(base, base_length, "modemuw.jsn") &&
+	    w3->modemuw != NULL) {
+		*data = w3->modemuw;
+		*bytes = w3->modemuw_bytes;
+		*name = "modemuw.jsn";
+		return 1;
+	}
+	if (wp_w3_chars_equal(base, base_length, "modemr.jsn") &&
+	    w3->modemr != NULL) {
+		*data = w3->modemr;
+		*bytes = w3->modemr_bytes;
+		*name = "modemr.jsn";
+		return 1;
+	}
+	if (wp_w3_chars_equal(base, base_length, "bdwlan.bin") &&
+	    w3->bdf != NULL) {
+		*data = w3->bdf;
+		*bytes = w3->bdf_bytes;
+		*name = "bdwlan.bin";
+		return 1;
+	}
+	if (w3->tftp_rw_name_len == length &&
+	    length <= sizeof(w3->tftp_rw_name) &&
+	    memcmp(filename, w3->tftp_rw_name, length) == 0) {
+		*data = w3->tftp_rw;
+		*bytes = w3->tftp_rw_len;
+		*name = "readwrite";
+		return 1;
+	}
+	{
+		size_t relative_length = length;
+		const uint8_t *relative =
+		    wp_w3_tftp_strip_readonly_prefix(filename,
+		    &relative_length);
+
+		if (relative != NULL) {
+			for (i = 0u; i < WP_W3_MCFG_FILES; i++) {
+				if (wp_w3_chars_equal(relative,
+				    relative_length,
+				    wp_w3_mcfg_specs[i].name) &&
+				    w3->mcfg_data[i] != NULL) {
+					*data = w3->mcfg_data[i];
+					*bytes = w3->mcfg_bytes[i];
+					*name = wp_w3_mcfg_specs[i].name;
+					return 1;
+				}
+			}
+		}
+	}
+	return 0;
+}
+
+static void
+wp_w3_tftp_send_error(struct wp_w3_state *w3, uint32_t node,
+    uint32_t port, uint16_t code, const char *message)
+{
+	size_t message_length = strlen(message);
+	size_t total;
+
+	if (message_length > sizeof(w3->tftp_tx) - 5u) {
+		message_length = sizeof(w3->tftp_tx) - 5u;
+	}
+	w3->tftp_tx[0] = 0u;
+	w3->tftp_tx[1] = 5u;
+	wp_put16be(w3->tftp_tx + 2u, code);
+	memcpy(w3->tftp_tx + 4u, message, message_length);
+	w3->tftp_tx[4u + message_length] = 0u;
+	total = 5u + message_length;
+	if (wp_w3_qrtr_send(w3, GTA4L_WIFI_QRTR_TYPE_DATA,
+	    WP_W3_QRTR_PORT_TFTP, node, port, w3->tftp_tx,
+	    total) != 0) {
+		w3->tftp_errors++;
+	}
+}
+
+static int
+wp_w3_tftp_send_ack(struct wp_w3_state *w3, uint32_t node, uint32_t port,
+    uint16_t block)
+{
+	uint8_t ack[4];
+
+	ack[0] = 0u;
+	ack[1] = 4u;
+	wp_put16be(ack + 2u, block);
+	if (wp_w3_qrtr_send(w3, GTA4L_WIFI_QRTR_TYPE_DATA,
+	    WP_W3_QRTR_PORT_TFTP, node, port, ack, sizeof(ack)) != 0) {
+		w3->tftp_errors++;
+		return -1;
+	}
+	return 0;
+}
+
+static void
+wp_w3_tftp_log_packet(const char *kind, uint32_t node, uint32_t port,
+    const uint8_t *payload, size_t length)
+{
+	static const char digits[] = "0123456789abcdef";
+	char hex[65];
+	char text[81];
+	size_t hex_bytes = length > 32u ? 32u : length;
+	size_t i;
+	unsigned int text_at = 0u;
+	unsigned int segment = 0u;
+
+	for (i = 0u; i < hex_bytes; i++) {
+		hex[i * 2u] = digits[payload[i] >> 4];
+		hex[i * 2u + 1u] = digits[payload[i] & 0x0fu];
+	}
+	hex[hex_bytes * 2u] = '\0';
+	for (i = 2u; i < length && text_at + 2u < sizeof(text); i++) {
+		uint8_t c = payload[i];
+
+		if (c == 0u) {
+			if (segment != 0u) {
+				text[text_at++] = '|';
+				segment = 0u;
+			}
+		} else if (c >= 0x20u && c < 0x7fu) {
+			text[text_at++] = (char)c;
+			segment = 1u;
+		}
+	}
+	text[text_at] = '\0';
+	GTA4L_WIFI_LOG("w3-tftp %s len=%u node=%u port=0x%x hex=%s txt=%s",
+	    kind, (unsigned)length, node, port, hex, text);
+}
+
+static int
+wp_w3_tftp_parse_options(struct wp_w3_state *w3,
+    const uint8_t *payload, size_t length, size_t at,
+    struct wp_w3_tftp_opts *opts, uint32_t node, uint32_t port)
+{
+	memset(opts, 0, sizeof(*opts));
+	opts->blksize = 512u;
+	opts->timeout_value = 1000u;
+	while (at < length) {
+		const uint8_t *option = NULL;
+		const uint8_t *value = NULL;
+		size_t option_length = 0u;
+		size_t value_length = 0u;
+		uint32_t parsed = 0u;
+		int recognized = 0;
+
+		if (payload[at] == 0u) {
+			at++;
+			continue;
+		}
+		if (wp_w3_tftp_next_string(payload, length, &at, &option,
+		    &option_length) != 0 ||
+		    wp_w3_tftp_next_string(payload, length, &at, &value,
+		    &value_length) != 0) {
+			wp_w3_tftp_send_error(w3, node, port, 8u,
+			    "Option negotiation failed");
+			return -1;
+		}
+		opts->have_any = 1u;
+		if (wp_w3_chars_equal(option, option_length,
+		    "blksize") ||
+		    wp_w3_chars_equal(option, option_length,
+		    "timeoutms") ||
+		    wp_w3_chars_equal(option, option_length,
+		    "timeout") ||
+		    wp_w3_chars_equal(option, option_length,
+		    "tsize") ||
+		    wp_w3_chars_equal(option, option_length,
+		    "rsize") ||
+		    wp_w3_chars_equal(option, option_length,
+		    "seek") ||
+		    wp_w3_chars_equal(option, option_length,
+		    "wsize") ||
+		    wp_w3_chars_equal(option, option_length,
+		    "unlink")) {
+			recognized = 1;
+		}
+		if (recognized != 0 &&
+		    wp_w3_tftp_parse_number(value, value_length,
+		    &parsed) != 0) {
+			wp_w3_tftp_send_error(w3, node, port, 8u,
+			    "Option negotiation failed");
+			return -1;
+		}
+		if (wp_w3_chars_equal(option, option_length,
+		    "blksize")) {
+			if (parsed < WP_W3_TFTP_MIN_BLKSIZE ||
+			    parsed > 65464u) {
+				wp_w3_tftp_send_error(w3, node, port, 8u,
+				    "Option negotiation failed");
+				return -1;
+			}
+			opts->blksize = parsed > WP_W3_TFTP_MAX_BLKSIZE ?
+			    WP_W3_TFTP_MAX_BLKSIZE : parsed;
+			opts->have_blksize = 1u;
+		} else if (wp_w3_chars_equal(option, option_length,
+		    "timeoutms")) {
+			if (parsed < 1u || parsed > 255000u) {
+				wp_w3_tftp_send_error(w3, node, port, 8u,
+				    "Option negotiation failed");
+				return -1;
+			}
+			opts->timeout_value = parsed;
+			opts->have_timeoutms = 1u;
+		} else if (wp_w3_chars_equal(option, option_length,
+		    "timeout")) {
+			if (parsed < 1u || parsed > 255u) {
+				wp_w3_tftp_send_error(w3, node, port, 8u,
+				    "Option negotiation failed");
+				return -1;
+			}
+			opts->timeout_value = parsed;
+			opts->have_timeout = 1u;
+		} else if (wp_w3_chars_equal(option, option_length,
+		    "tsize")) {
+			opts->tsize = parsed;
+			opts->have_tsize = 1u;
+		} else if (wp_w3_chars_equal(option, option_length,
+		    "rsize")) {
+			if (parsed < 1u) {
+				wp_w3_tftp_send_error(w3, node, port, 8u,
+				    "Option negotiation failed");
+				return -1;
+			}
+			opts->rsize = parsed;
+			opts->have_rsize = 1u;
+		} else if (wp_w3_chars_equal(option, option_length,
+		    "seek")) {
+			opts->seek = parsed;
+			opts->have_seek = 1u;
+		} else if (wp_w3_chars_equal(option, option_length,
+		    "wsize")) {
+			if (parsed < 1u || parsed > 65535u) {
+				wp_w3_tftp_send_error(w3, node, port, 8u,
+				    "Option negotiation failed");
+				return -1;
+			}
+			opts->have_wsize = 1u;
+		} else if (wp_w3_chars_equal(option, option_length,
+		    "unlink")) {
+			opts->have_unlink = 1u;
+		}
+	}
+	return 0;
+}
+
+static int
+wp_w3_tftp_send_oack(struct wp_w3_state *w3)
+{
+	int status;
+
+	status = wp_w3_qrtr_send(w3, GTA4L_WIFI_QRTR_TYPE_DATA,
+	    WP_W3_QRTR_PORT_TFTP, w3->tftp_node, w3->tftp_port,
+	    w3->tftp_oack, w3->tftp_oack_len);
+	if (status != 0) {
+		w3->tftp_pending = 1u;
+		return -1;
+	}
+	w3->tftp_pending = 0u;
+	w3->tftp_await_oack = 1u;
+	return 0;
+}
+
+static int
+wp_w3_tftp_send_block(struct wp_w3_state *w3, uint16_t block)
+{
+	uint64_t offset = (uint64_t)(uint32_t)(block - 1u) *
+	    w3->tftp_blksize;
+	uint32_t data_length = 0u;
+
+	if (offset < w3->tftp_bytes) {
+		uint64_t remaining = w3->tftp_bytes - offset;
+
+		data_length = remaining > w3->tftp_blksize ?
+		    w3->tftp_blksize : (uint32_t)remaining;
+		memcpy(w3->tftp_tx + 4u,
+		    w3->tftp_data + w3->tftp_base + (uint32_t)offset,
+		    data_length);
+	} else if (offset > w3->tftp_bytes) {
+		return -1;
+	}
+	w3->tftp_tx[0] = 0u;
+	w3->tftp_tx[1] = 3u;
+	wp_put16be(w3->tftp_tx + 2u, block);
+	if (wp_w3_qrtr_send(w3, GTA4L_WIFI_QRTR_TYPE_DATA,
+	    WP_W3_QRTR_PORT_TFTP, w3->tftp_node, w3->tftp_port,
+	    w3->tftp_tx, 4u + data_length) != 0) {
+		w3->tftp_pending = 2u;
+		w3->tftp_pending_block = block;
+		return -1;
+	}
+	w3->tftp_pending = 0u;
+	w3->tftp_last_block = block;
+	return 0;
+}
+
+static void
+wp_w3_tftp_poll(struct wp_w3_state *w3)
+{
+	if (w3->tftp_active == 0u || w3->tftp_pending == 0u) {
+		return;
+	}
+	if (w3->tftp_pending == 1u) {
+		(void)wp_w3_tftp_send_oack(w3);
+	} else if (w3->tftp_pending == 2u) {
+		(void)wp_w3_tftp_send_block(w3, w3->tftp_pending_block);
+	}
+}
+
+static void
+wp_w3_tftp_log_missing(struct wp_w3_state *w3, const uint8_t *filename,
+    size_t length)
+{
+	char path[97];
+	size_t i;
+
+	if (w3->tftp_missing >= 8u) {
+		return;
+	}
+	w3->tftp_missing++;
+	for (i = 0u; i < length && i + 1u < sizeof(path); i++) {
+		uint8_t c = filename[i];
+
+		path[i] = (c >= 0x20u && c < 0x7fu) ? (char)c : '?';
+	}
+	path[i] = '\0';
+	GTA4L_WIFI_LOG("w3-tftp miss path=%s len=%u", path,
+	    (unsigned)length);
+}
+
+static void
+wp_w3_tftp_rrq(struct wp_w3_state *w3, uint32_t node, uint32_t port,
+    const uint8_t *payload, size_t length)
+{
+	struct wp_w3_tftp_opts opts;
+	const uint8_t *filename = NULL;
+	const uint8_t *mode = NULL;
+	const uint8_t *data = NULL;
+	const char *name = NULL;
+	size_t filename_length = 0u;
+	size_t mode_length = 0u;
+	size_t at = 2u;
+	uint32_t file_bytes = 0u;
+	uint32_t base;
+	uint32_t available;
+	uint32_t transfer_bytes;
+	uint32_t total_blocks;
+	uint8_t rsize_set = 0u;
+	size_t oack_at = 2u;
+	int status;
+
+	if (wp_w3_tftp_next_string(payload, length, &at, &filename,
+	    &filename_length) != 0 ||
+	    wp_w3_tftp_next_string(payload, length, &at, &mode,
+	    &mode_length) != 0) {
+		wp_w3_tftp_send_error(w3, node, port, 4u,
+		    "Malformed request");
+		return;
+	}
+	if (!wp_w3_chars_equal(mode, mode_length, "octet")) {
+		wp_w3_tftp_send_error(w3, node, port, 4u,
+		    "Only octet mode supported");
+		return;
+	}
+	if (wp_w3_tftp_parse_options(w3, payload, length, at, &opts,
+	    node, port) != 0) {
+		return;
+	}
+	if (!wp_w3_tftp_find(w3, filename, filename_length, &data,
+	    &file_bytes, &name)) {
+		wp_w3_tftp_log_missing(w3, filename, filename_length);
+		wp_w3_tftp_send_error(w3, node, port, 1u, "File not found");
+		return;
+	}
+	base = opts.have_seek != 0u ? opts.seek : 0u;
+	if (base > file_bytes) {
+		wp_w3_tftp_send_error(w3, node, port, 0u,
+		    "Seek out of range");
+		return;
+	}
+	available = file_bytes - base;
+	if (opts.have_rsize != 0u) {
+		if (opts.rsize > available) {
+			opts.rsize = available;
+		}
+		transfer_bytes = opts.rsize;
+		rsize_set = 1u;
+	} else {
+		transfer_bytes = available;
+	}
+	if (transfer_bytes == 0u) {
+		total_blocks = 1u;
+	} else {
+		total_blocks = (transfer_bytes + opts.blksize - 1u) /
+		    opts.blksize;
+		if (rsize_set == 0u &&
+		    (transfer_bytes % opts.blksize) == 0u) {
+			total_blocks++;
+		}
+	}
+	if (total_blocks > 65535u) {
+		wp_w3_tftp_send_error(w3, node, port, 0u,
+		    "Transfer too large");
+		return;
+	}
+	w3->tftp_active = 1u;
+	w3->tftp_write_active = 0u;
+	w3->tftp_await_oack = 0u;
+	w3->tftp_pending = 0u;
+	w3->tftp_node = node;
+	w3->tftp_port = port;
+	w3->tftp_data = data;
+	w3->tftp_name = name;
+	w3->tftp_base = base;
+	w3->tftp_bytes = transfer_bytes;
+	w3->tftp_blksize = opts.blksize;
+	w3->tftp_total_blocks = total_blocks;
+	w3->tftp_last_block = 0u;
+	w3->tftp_pending_block = 0u;
+	w3->tftp_rsize_set = rsize_set;
+	w3->tftp_requests++;
+	if (w3->tftp_requests <= 16u) {
+		GTA4L_WIFI_LOG("w3-tftp rrq file=%s bytes=%u blk=%u "
+		    "seek=%u rsize=%u opts=%u", name, transfer_bytes,
+		    opts.blksize, base,
+		    opts.have_rsize != 0u ? opts.rsize : 0u,
+		    opts.have_any);
+	}
+	if (opts.have_any != 0u) {
+		w3->tftp_oack[0] = 0u;
+		w3->tftp_oack[1] = 6u;
+		if (wp_w3_tftp_oack_add(w3->tftp_oack,
+		    sizeof(w3->tftp_oack), &oack_at, "blksize",
+		    opts.blksize) != 0 ||
+		    wp_w3_tftp_oack_add(w3->tftp_oack,
+		    sizeof(w3->tftp_oack), &oack_at,
+		    opts.have_timeout != 0u ? "timeout" : "timeoutms",
+		    opts.timeout_value) != 0 ||
+		    (opts.have_tsize != 0u &&
+		    wp_w3_tftp_oack_add(w3->tftp_oack,
+		    sizeof(w3->tftp_oack), &oack_at, "tsize",
+		    file_bytes) != 0) ||
+		    (opts.have_rsize != 0u &&
+		    wp_w3_tftp_oack_add(w3->tftp_oack,
+		    sizeof(w3->tftp_oack), &oack_at, "rsize",
+		    opts.rsize) != 0) ||
+		    (opts.have_seek != 0u &&
+		    wp_w3_tftp_oack_add(w3->tftp_oack,
+		    sizeof(w3->tftp_oack), &oack_at, "seek", base) !=
+		    0) ||
+		    (opts.have_wsize != 0u &&
+		    wp_w3_tftp_oack_add(w3->tftp_oack,
+		    sizeof(w3->tftp_oack), &oack_at, "wsize", 1u) !=
+		    0)) {
+			w3->tftp_active = 0u;
+			wp_w3_tftp_send_error(w3, node, port, 8u,
+			    "Option negotiation failed");
+			return;
+		}
+		w3->tftp_oack_len = (uint32_t)oack_at;
+		status = wp_w3_tftp_send_oack(w3);
+		if (status != 0) {
+			GTA4L_WIFI_LOG("w3-tftp oack queued");
+		}
+	} else {
+		status = wp_w3_tftp_send_block(w3, 1u);
+		if (status != 0) {
+			GTA4L_WIFI_LOG("w3-tftp data queued");
+		}
+	}
+}
+
+static void
+wp_w3_tftp_ack(struct wp_w3_state *w3, uint32_t node, uint32_t port,
+    uint16_t block)
+{
+	if (w3->tftp_active == 0u || node != w3->tftp_node ||
+	    port != w3->tftp_port) {
+		return;
+	}
+	if (w3->tftp_await_oack != 0u) {
+		if (block == 0u) {
+			w3->tftp_await_oack = 0u;
+			(void)wp_w3_tftp_send_block(w3, 1u);
+		}
+		return;
+	}
+	if (w3->tftp_last_block == 0u) {
+		return;
+	}
+	if (block == w3->tftp_last_block) {
+		if (w3->tftp_last_block >= w3->tftp_total_blocks) {
+			w3->tftp_active = 0u;
+			w3->tftp_done++;
+			if (w3->tftp_done <= 16u) {
+				GTA4L_WIFI_LOG("w3-tftp done file=%s "
+				    "blocks=%u bytes=%u", w3->tftp_name,
+				    w3->tftp_total_blocks, w3->tftp_bytes);
+			}
+		} else {
+			(void)wp_w3_tftp_send_block(w3,
+			    (uint16_t)(w3->tftp_last_block + 1u));
+		}
+	} else if (block == (uint16_t)(w3->tftp_last_block - 1u) ||
+	    (w3->tftp_last_block == 1u && block == 0u)) {
+		if (w3->tftp_pending == 0u) {
+			(void)wp_w3_tftp_send_block(w3,
+			    w3->tftp_last_block);
+		}
+	}
+}
+
+static int
+wp_w3_tftp_path_is_readwrite(const uint8_t *filename, size_t length)
+{
+	static const char prefix[] = "/readwrite/";
+	size_t i;
+
+	if (length <= sizeof(prefix) - 1u ||
+	    length >= WP_W3_TFTP_RW_NAME ||
+	    memcmp(filename, prefix, sizeof(prefix) - 1u) != 0) {
+		return 0;
+	}
+	for (i = 0u; i < length; i++) {
+		if (filename[i] < 0x20u || filename[i] >= 0x7fu ||
+		    filename[i] == '\\') {
+			return 0;
+		}
+		if (filename[i] == '.' && i + 1u < length &&
+		    filename[i + 1u] == '.') {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+static int
+wp_w3_tftp_wrq_oack(struct wp_w3_state *w3, uint32_t node, uint32_t port,
+    const struct wp_w3_tftp_opts *opts)
+{
+	size_t oack_at = 2u;
+	int status;
+
+	w3->tftp_oack[0] = 0u;
+	w3->tftp_oack[1] = 6u;
+	if (wp_w3_tftp_oack_add(w3->tftp_oack, sizeof(w3->tftp_oack),
+	    &oack_at, "blksize", opts->blksize) != 0 ||
+	    wp_w3_tftp_oack_add(w3->tftp_oack, sizeof(w3->tftp_oack),
+	    &oack_at, opts->have_timeout != 0u ? "timeout" : "timeoutms",
+	    opts->timeout_value) != 0 ||
+	    (opts->have_tsize != 0u &&
+	    wp_w3_tftp_oack_add(w3->tftp_oack, sizeof(w3->tftp_oack),
+	    &oack_at, "tsize", opts->tsize) != 0) ||
+	    (opts->have_rsize != 0u &&
+	    wp_w3_tftp_oack_add(w3->tftp_oack, sizeof(w3->tftp_oack),
+	    &oack_at, "rsize", opts->rsize) != 0) ||
+	    (opts->have_wsize != 0u &&
+	    wp_w3_tftp_oack_add(w3->tftp_oack, sizeof(w3->tftp_oack),
+	    &oack_at, "wsize", 1u) != 0)) {
+		wp_w3_tftp_send_error(w3, node, port, 8u,
+		    "Option negotiation failed");
+		return -1;
+	}
+	w3->tftp_oack_len = (uint32_t)oack_at;
+	status = wp_w3_qrtr_send(w3, GTA4L_WIFI_QRTR_TYPE_DATA,
+	    WP_W3_QRTR_PORT_TFTP, node, port, w3->tftp_oack,
+	    w3->tftp_oack_len);
+	if (status != 0) {
+		w3->tftp_errors++;
+		GTA4L_WIFI_LOG("w3-tftp wrq oack fail");
+		return -1;
+	}
+	return 0;
+}
+
+static void
+wp_w3_tftp_wrq(struct wp_w3_state *w3, uint32_t node, uint32_t port,
+    const uint8_t *payload, size_t length)
+{
+	struct wp_w3_tftp_opts opts;
+	const uint8_t *filename = NULL;
+	const uint8_t *mode = NULL;
+	size_t filename_length = 0u;
+	size_t mode_length = 0u;
+	size_t at = 2u;
+	int log = w3->tftp_wrq_rx <= 4u ||
+	    (w3->tftp_wrq_rx % 1024u) == 0u;
+
+	if (wp_w3_tftp_next_string(payload, length, &at, &filename,
+	    &filename_length) != 0 ||
+	    wp_w3_tftp_next_string(payload, length, &at, &mode,
+	    &mode_length) != 0) {
+		wp_w3_tftp_send_error(w3, node, port, 4u,
+		    "Malformed request");
+		return;
+	}
+	if (!wp_w3_chars_equal(mode, mode_length, "octet")) {
+		wp_w3_tftp_send_error(w3, node, port, 4u,
+		    "Only octet mode supported");
+		return;
+	}
+	if (!wp_w3_tftp_path_is_readwrite(filename, filename_length)) {
+		if (log != 0) {
+			GTA4L_WIFI_LOG("w3-tftp wrq reject node=%u "
+			    "port=0x%x len=%u", node, port,
+			    (unsigned)length);
+		}
+		wp_w3_tftp_send_error(w3, node, port, 2u,
+		    "Access violation");
+		return;
+	}
+	if (wp_w3_tftp_parse_options(w3, payload, length, at, &opts,
+	    node, port) != 0) {
+		return;
+	}
+	if (opts.have_unlink != 0u) {
+		if (w3->tftp_rw_name_len == filename_length &&
+		    filename_length <= sizeof(w3->tftp_rw_name) &&
+		    memcmp(w3->tftp_rw_name, filename,
+		    filename_length) == 0) {
+			w3->tftp_rw_name_len = 0u;
+			w3->tftp_rw_len = 0u;
+		}
+		w3->tftp_write_active = 0u;
+		w3->tftp_active = 0u;
+		w3->tftp_pending = 0u;
+		w3->tftp_wrq_requests++;
+		if (log != 0) {
+			GTA4L_WIFI_LOG("w3-tftp unlink len=%u",
+			    (unsigned)filename_length);
+		}
+		if (opts.have_any != 0u) {
+			(void)wp_w3_tftp_wrq_oack(w3, node, port, &opts);
+		} else {
+			(void)wp_w3_tftp_send_ack(w3, node, port, 0u);
+		}
+		return;
+	}
+	memcpy(w3->tftp_rw_name, filename, filename_length);
+	w3->tftp_rw_name[filename_length] = 0u;
+	w3->tftp_rw_name_len = (uint32_t)filename_length;
+	w3->tftp_rw_len = 0u;
+	w3->tftp_write_node = node;
+	w3->tftp_write_port = port;
+	w3->tftp_write_blksize = opts.blksize;
+	w3->tftp_write_next_block = 1u;
+	w3->tftp_write_active = 1u;
+	w3->tftp_active = 0u;
+	w3->tftp_pending = 0u;
+	w3->tftp_wrq_requests++;
+	if (log != 0) {
+		GTA4L_WIFI_LOG("w3-tftp wrq file=%s blk=%u tsize=%u "
+		    "opts=%u", w3->tftp_rw_name, opts.blksize,
+		    opts.have_tsize != 0u ? opts.tsize : 0u,
+		    opts.have_any);
+	}
+	if (opts.have_any != 0u) {
+		if (wp_w3_tftp_wrq_oack(w3, node, port, &opts) != 0) {
+			w3->tftp_write_active = 0u;
+		}
+	} else {
+		(void)wp_w3_tftp_send_ack(w3, node, port, 0u);
+	}
+}
+
+static void
+wp_w3_tftp_data(struct wp_w3_state *w3, uint32_t node, uint32_t port,
+    const uint8_t *payload, size_t length)
+{
+	uint16_t block;
+	size_t data_length;
+	int log = w3->tftp_wrq_rx <= 8u ||
+	    (w3->tftp_wrq_rx % 1024u) == 0u;
+
+	if (w3->tftp_write_active == 0u || node != w3->tftp_write_node ||
+	    port != w3->tftp_write_port) {
+		if (log != 0) {
+			GTA4L_WIFI_LOG("w3-tftp unexpected data len=%u",
+			    (unsigned)length);
+		}
+		return;
+	}
+	if (length < 4u) {
+		wp_w3_tftp_send_error(w3, node, port, 4u,
+		    "Malformed packet");
+		return;
+	}
+	block = wp_get16be(payload + 2u);
+	data_length = length - 4u;
+	if (block == w3->tftp_write_next_block) {
+		if (data_length > w3->tftp_write_blksize ||
+		    w3->tftp_rw_len + data_length >
+		    sizeof(w3->tftp_rw)) {
+			w3->tftp_write_active = 0u;
+			w3->tftp_errors++;
+			GTA4L_WIFI_LOG("w3-tftp wrq overflow file=%s "
+			    "len=%u block=%u", w3->tftp_rw_name,
+			    w3->tftp_rw_len, block);
+			wp_w3_tftp_send_error(w3, node, port, 3u,
+			    "Disk full");
+			return;
+		}
+		if (data_length != 0u) {
+			memcpy(w3->tftp_rw + w3->tftp_rw_len,
+			    payload + 4u, data_length);
+		}
+		w3->tftp_rw_len += (uint32_t)data_length;
+		w3->tftp_write_next_block++;
+		(void)wp_w3_tftp_send_ack(w3, node, port, block);
+		if (data_length < w3->tftp_write_blksize) {
+			w3->tftp_write_active = 0u;
+			w3->tftp_wrq_done++;
+			GTA4L_WIFI_LOG("w3-tftp wrq done file=%s bytes=%u",
+			    w3->tftp_rw_name, w3->tftp_rw_len);
+		}
+		return;
+	}
+	if (block == (uint16_t)(w3->tftp_write_next_block - 1u)) {
+		(void)wp_w3_tftp_send_ack(w3, node, port, block);
+		return;
+	}
+	if (log != 0) {
+		GTA4L_WIFI_LOG("w3-tftp wrq bad block=%u want=%u", block,
+		    w3->tftp_write_next_block);
+	}
+	wp_w3_tftp_send_error(w3, node, port, 4u,
+	    "Block out of sequence");
+}
+
+static void
+wp_w3_tftp_rx(struct wp_w3_state *w3, uint32_t node, uint32_t port,
+    const uint8_t *payload, size_t length)
+{
+	uint16_t opcode;
+
+	if (length < 2u) {
+		GTA4L_WIFI_LOG("w3-tftp short len=%u", (unsigned)length);
+		return;
+	}
+	opcode = wp_get16be(payload);
+	if (opcode == 1u) {
+		w3->tftp_rrq_rx++;
+		if (w3->tftp_rrq_rx <= 4u ||
+		    (w3->tftp_rrq_rx % 1024u) == 0u) {
+			wp_w3_tftp_log_packet("rrq", node, port, payload,
+			    length);
+		}
+		wp_w3_tftp_rrq(w3, node, port, payload, length);
+	} else if (opcode == 2u) {
+		w3->tftp_wrq_rx++;
+		if (w3->tftp_wrq_rx <= 4u ||
+		    (w3->tftp_wrq_rx % 1024u) == 0u) {
+			wp_w3_tftp_log_packet("wrq", node, port, payload,
+			    length);
+		}
+		wp_w3_tftp_wrq(w3, node, port, payload, length);
+	} else if (opcode == 4u) {
+		if (length >= 4u) {
+			wp_w3_tftp_ack(w3, node, port,
+			    wp_get16be(payload + 2u));
+		}
+	} else if (opcode == 3u) {
+		wp_w3_tftp_data(w3, node, port, payload, length);
+	} else if (opcode == 5u) {
+		GTA4L_WIFI_LOG("w3-tftp remote error len=%u code=%u",
+		    (unsigned)length,
+		    length >= 4u ? (unsigned)wp_get16be(payload + 2u) : 0u);
+	} else {
+		GTA4L_WIFI_LOG("w3-tftp illegal opcode=%u len=%u",
+		    opcode, (unsigned)length);
+		wp_w3_tftp_send_error(w3, node, port, 4u,
+		    "Illegal TFTP operation");
+	}
+}
+
 static void
 wp_w3_glink_data_cb(void *context, const uint8_t *data, size_t length)
 {
@@ -1803,7 +3203,7 @@ wp_w3_glink_data_cb(void *context, const uint8_t *data, size_t length)
 
 	if (gta4l_wifi_qrtr_parse(data, length, &header, &payload,
 	    &payload_length) != GTA4L_WIFI_OK) {
-		GTA4L_WIFI_TRACE("qrtr parse failed len=%u",
+		GTA4L_WIFI_LOG("qrtr parse failed len=%u",
 		    (unsigned)length);
 		w3->glink_errors++;
 		return;
@@ -1825,27 +3225,31 @@ wp_w3_glink_data_cb(void *context, const uint8_t *data, size_t length)
 			if (w3->rmtfs_trace < WP_W3_RMTFS_TRACE_MAX &&
 			    payload_length >= GTA4L_WIFI_QMI_HEADER_SIZE) {
 				w3->rmtfs_trace++;
-				GTA4L_WIFI_TRACE("rmtfs rx n=%u txn=%u "
-				    "id=0x%x len=%u", w3->rmtfs_trace,
-				    (uint32_t)payload[1] |
-				    ((uint32_t)payload[2] << 8),
-				    (uint32_t)payload[3] |
-				    ((uint32_t)payload[4] << 8),
-				    (unsigned)payload_length);
+				if (w3->rmtfs_trace <=
+				    WP_W3_RMTFS_LOG_MAX) {
+					GTA4L_WIFI_LOG("rmtfs rx n=%u txn=%u "
+					    "id=0x%x len=%u",
+					    w3->rmtfs_trace,
+					    (uint32_t)payload[1] |
+					    ((uint32_t)payload[2] << 8),
+					    (uint32_t)payload[3] |
+					    ((uint32_t)payload[4] << 8),
+					    (unsigned)payload_length);
+				} else {
+					GTA4L_WIFI_TRACE("rmtfs rx n=%u "
+					    "txn=%u id=0x%x len=%u",
+					    w3->rmtfs_trace,
+					    (uint32_t)payload[1] |
+					    ((uint32_t)payload[2] << 8),
+					    (uint32_t)payload[3] |
+					    ((uint32_t)payload[4] << 8),
+					    (unsigned)payload_length);
+				}
 			}
-			if (w3->shared != NULL) {
-				FlushPoC_DcacheRegion(
-				    (vm_offset_t)(uintptr_t)w3->shared,
-				    WP_W3_RMTFS_SIZE);
-			}
+			wp_dsb();
 			status = gta4l_wifi_rmtfs_handle(&w3->rmtfs,
 			    payload, payload_length, w3->rmtfs_reply,
 			    sizeof(w3->rmtfs_reply), &reply_length);
-			if (w3->shared != NULL) {
-				FlushPoC_DcacheRegion(
-				    (vm_offset_t)(uintptr_t)w3->shared,
-				    WP_W3_RMTFS_SIZE);
-			}
 			wp_dsb();
 			if (status == GTA4L_WIFI_OK) {
 				uint32_t op = w3->rmtfs.last_message_id;
@@ -1860,18 +3264,41 @@ wp_w3_glink_data_cb(void *context, const uint8_t *data, size_t length)
 					GTA4L_WIFI_LOG("rmtfs reply send "
 					    "failed op=%u", op);
 				}
-				if (w3->rmtfs.requests <= 12u ||
-				    (op != GTA4L_WIFI_RMTFS_CMD_RW_IOVEC &&
-				    op != GTA4L_WIFI_RMTFS_CMD_CLOSE) ||
-				    (w3->rmtfs.requests % 64u) == 0u ||
-				    w3->rmtfs.last_result != 0u) {
-					GTA4L_WIFI_TRACE("rmtfs op=%u req=%u "
+				if (w3->rmtfs.requests <=
+				    WP_W3_RMTFS_LOG_MAX) {
+					GTA4L_WIFI_LOG("rmtfs op=%u req=%u "
 					    "caller=%u result=%u error=%u "
-					    "read=%u write=%u",
+					    "dir=%u ent=%u s0=0x%x n0=%u "
+					    "p0=0x%x read=%u write=%u",
 					    op, w3->rmtfs.requests,
 					    w3->rmtfs.last_caller,
 					    w3->rmtfs.last_result,
 					    w3->rmtfs.last_error,
+					    w3->rmtfs.last_direction,
+					    w3->rmtfs.last_entries,
+					    w3->rmtfs.last_first_sector,
+					    w3->rmtfs.last_first_count,
+					    w3->rmtfs.last_first_phys,
+					    w3->rmtfs.sectors_read,
+					    w3->rmtfs.sectors_written);
+				} else if ((op !=
+				    GTA4L_WIFI_RMTFS_CMD_RW_IOVEC &&
+				    op != GTA4L_WIFI_RMTFS_CMD_CLOSE) ||
+				    (w3->rmtfs.requests % 64u) == 0u ||
+				    w3->rmtfs.last_result != 0u) {
+					GTA4L_WIFI_LOG("rmtfs op=%u req=%u "
+					    "caller=%u result=%u error=%u "
+					    "dir=%u ent=%u s0=0x%x n0=%u "
+					    "p0=0x%x read=%u write=%u",
+					    op, w3->rmtfs.requests,
+					    w3->rmtfs.last_caller,
+					    w3->rmtfs.last_result,
+					    w3->rmtfs.last_error,
+					    w3->rmtfs.last_direction,
+					    w3->rmtfs.last_entries,
+					    w3->rmtfs.last_first_sector,
+					    w3->rmtfs.last_first_count,
+					    w3->rmtfs.last_first_phys,
 					    w3->rmtfs.sectors_read,
 					    w3->rmtfs.sectors_written);
 				}
@@ -1887,11 +3314,20 @@ wp_w3_glink_data_cb(void *context, const uint8_t *data, size_t length)
 			}
 		} else if (dst_port == WP_W3_QRTR_PORT_WLFW) {
 			wp_w3_wlfw_rx(w3, payload, payload_length);
-		} else if (w3->qrtr_other < 8u) {
-			GTA4L_WIFI_TRACE("qrtr data port=0x%x node=%u "
-			    "port=0x%x len=%u", dst_port, header.src_node,
-			    header.src_port, (unsigned)payload_length);
+		} else if (dst_port == WP_W3_QRTR_PORT_PD) {
+			wp_w3_servloc_rx(w3, header.src_node,
+			    header.src_port, payload, payload_length);
+		} else if (dst_port == WP_W3_QRTR_PORT_TFTP) {
+			wp_w3_tftp_rx(w3, header.src_node,
+			    header.src_port, payload, payload_length);
+		} else {
 			w3->qrtr_other++;
+			if (w3->qrtr_other <= WP_W3_OTHER_LOG_MAX) {
+				GTA4L_WIFI_LOG("qrtr data port=0x%x node=%u "
+				    "port=0x%x len=%u", dst_port,
+				    header.src_node, header.src_port,
+				    (unsigned)payload_length);
+			}
 		}
 		if (header.confirm_rx != 0u) {
 			uint8_t resume[GTA4L_WIFI_QRTR_CTRL_SIZE];
@@ -1931,23 +3367,7 @@ wp_w3_glink_data_cb(void *context, const uint8_t *data, size_t length)
 				w3->hello_sent = 1u;
 			}
 		}
-		if (wp_w3_qrtr_ctrl(w3, GTA4L_WIFI_QRTR_TYPE_NEW_SERVER,
-		    GTA4L_WIFI_RMTFS_SERVICE,
-		    1u,
-		    GTA4L_WIFI_QRTR_LOCAL_NODE,
-		    WP_W3_QRTR_PORT_RMTFS, header.src_node) != 0) {
-			w3->glink_errors++;
-		}
-		if (w3->lookup_sent == 0u) {
-			if (wp_w3_qrtr_ctrl(w3,
-			    GTA4L_WIFI_QRTR_TYPE_NEW_LOOKUP,
-			    GTA4L_WIFI_WLFW_SERVICE, 1u, 0u, 0u,
-			    header.src_node) == 0) {
-				w3->lookup_sent = 1u;
-				GTA4L_WIFI_LOG("qrtr lookup-sent svc=%u",
-				    GTA4L_WIFI_WLFW_SERVICE);
-			}
-		}
+		(void)wp_w3_announce_servers(w3, header.src_node);
 		return;
 	}
 	if (header.type == GTA4L_WIFI_QRTR_TYPE_NEW_SERVER ||
@@ -1962,7 +3382,7 @@ wp_w3_glink_data_cb(void *context, const uint8_t *data, size_t length)
 		if (gta4l_wifi_qrtr_parse_server(data, length, &service,
 		    &version, &instance, &node, &port, &up) !=
 		    GTA4L_WIFI_OK) {
-			GTA4L_WIFI_TRACE("qrtr server parse failed len=%u",
+			GTA4L_WIFI_LOG("qrtr server parse failed len=%u",
 			    (unsigned)length);
 			w3->glink_errors++;
 			return;
@@ -1984,25 +3404,94 @@ wp_w3_glink_data_cb(void *context, const uint8_t *data, size_t length)
 		return;
 	}
 	if (header.type == GTA4L_WIFI_QRTR_TYPE_NEW_LOOKUP) {
-		if (w3->qrtr_other < 8u) {
-			uint32_t service = payload_length >= 20u ?
-			    (uint32_t)payload[4] |
+		static const uint32_t lookup_service[3] = {
+			GTA4L_WIFI_RMTFS_SERVICE,
+			GTA4L_WIFI_SERVLOC_SERVICE,
+			GTA4L_WIFI_TFTP_SERVICE
+		};
+		static const uint32_t lookup_instance[3] = {
+			1u,
+			GTA4L_WIFI_SERVLOC_VERSION,
+			GTA4L_WIFI_TFTP_VERSION
+		};
+		static const uint32_t lookup_port[3] = {
+			WP_W3_QRTR_PORT_RMTFS,
+			WP_W3_QRTR_PORT_PD,
+			WP_W3_QRTR_PORT_TFTP
+		};
+		uint32_t service = 0u;
+		uint32_t instance = 0u;
+		unsigned int i;
+
+		w3->qrtr_other++;
+		if (payload_length >= GTA4L_WIFI_QRTR_CTRL_SIZE) {
+			service = (uint32_t)payload[4] |
 			    ((uint32_t)payload[5] << 8) |
 			    ((uint32_t)payload[6] << 16) |
-			    ((uint32_t)payload[7] << 24) : 0u;
-
-			GTA4L_WIFI_TRACE("qrtr lookup svc=%u node=%u "
-			    "port=0x%x", service, header.src_node,
-			    header.src_port);
-			w3->qrtr_other++;
+			    ((uint32_t)payload[7] << 24);
+			instance = (uint32_t)payload[8] |
+			    ((uint32_t)payload[9] << 8) |
+			    ((uint32_t)payload[10] << 16) |
+			    ((uint32_t)payload[11] << 24);
 		}
+		if (w3->qrtr_other <= WP_W3_OTHER_LOG_MAX) {
+			GTA4L_WIFI_LOG("qrtr lookup svc=%u inst=0x%x "
+			    "node=%u port=0x%x len=%u", service, instance,
+			    header.src_node, header.src_port,
+			    (unsigned)payload_length);
+		}
+		if (payload_length != GTA4L_WIFI_QRTR_CTRL_SIZE) {
+			return;
+		}
+		for (i = 0u; i < 3u; i++) {
+			if (service != 0u &&
+			    service != lookup_service[i]) {
+				continue;
+			}
+			if (instance != 0u &&
+			    instance != lookup_instance[i]) {
+				continue;
+			}
+			(void)wp_w3_qrtr_ctrl_to(w3,
+			    GTA4L_WIFI_QRTR_TYPE_NEW_SERVER,
+			    lookup_service[i], lookup_instance[i],
+			    GTA4L_WIFI_QRTR_LOCAL_NODE, lookup_port[i],
+			    header.src_node, header.src_port);
+		}
+		(void)wp_w3_qrtr_ctrl_to(w3,
+		    GTA4L_WIFI_QRTR_TYPE_NEW_SERVER, 0u, 0u, 0u, 0u,
+		    header.src_node, header.src_port);
 		return;
 	}
-	if (w3->qrtr_other < 8u) {
-		GTA4L_WIFI_TRACE("qrtr ctrl type=%u node=%u port=0x%x "
-		    "len=%u", header.type, header.src_node,
-		    header.src_port, (unsigned)payload_length);
-		w3->qrtr_other++;
+	w3->qrtr_other++;
+	if (w3->qrtr_other <= WP_W3_OTHER_LOG_MAX) {
+		uint32_t a = 0u;
+		uint32_t b = 0u;
+		uint32_t c = 0u;
+		uint32_t d = 0u;
+
+		if (payload_length >= GTA4L_WIFI_QRTR_CTRL_SIZE) {
+			a = (uint32_t)payload[4] |
+			    ((uint32_t)payload[5] << 8) |
+			    ((uint32_t)payload[6] << 16) |
+			    ((uint32_t)payload[7] << 24);
+			b = (uint32_t)payload[8] |
+			    ((uint32_t)payload[9] << 8) |
+			    ((uint32_t)payload[10] << 16) |
+			    ((uint32_t)payload[11] << 24);
+			c = (uint32_t)payload[12] |
+			    ((uint32_t)payload[13] << 8) |
+			    ((uint32_t)payload[14] << 16) |
+			    ((uint32_t)payload[15] << 24);
+			d = (uint32_t)payload[16] |
+			    ((uint32_t)payload[17] << 8) |
+			    ((uint32_t)payload[18] << 16) |
+			    ((uint32_t)payload[19] << 24);
+		}
+		GTA4L_WIFI_LOG("qrtr ctrl type=%u node=%u port=0x%x "
+		    "len=%u a=0x%x b=0x%x c=0x%x d=0x%x", header.type,
+		    header.src_node, header.src_port,
+		    (unsigned)payload_length, a, b, c, d);
 	}
 }
 
@@ -2429,37 +3918,82 @@ wp_w3_fat_read_cb(void *context, uint64_t offset, void *destination,
 }
 
 static int
+wp_w3_ranges_overlap(uint64_t a, uint64_t a_bytes, uint64_t b,
+    uint64_t b_bytes)
+{
+	if (a_bytes == 0u || b_bytes == 0u) {
+		return 0;
+	}
+	return a <= b ? a_bytes > b - a : b_bytes > a - b;
+}
+
+static int
+wp_w3_rmtfs_clear(const boot_args *args, const PE_Video *video)
+{
+	uint64_t video_bytes;
+
+	if (args == NULL || args->memSize == 0u) {
+		return 0;
+	}
+	if (wp_w3_ranges_overlap(WP_W3_RMTFS_BASE, WP_W3_RMTFS_SIZE,
+	    args->physBase, args->memSize)) {
+		return 0;
+	}
+	if (video == NULL || video->v_baseAddr == 0u ||
+	    video->v_rowBytes == 0u || video->v_height == 0u) {
+		return 1;
+	}
+	if (video->v_rowBytes > UINT64_MAX / video->v_height) {
+		return 0;
+	}
+	video_bytes = (uint64_t)video->v_rowBytes * video->v_height;
+	return !wp_w3_ranges_overlap(WP_W3_RMTFS_BASE,
+	    WP_W3_RMTFS_SIZE, video->v_baseAddr, video_bytes);
+}
+
+static int
 wp_w3_assign_rmtfs(struct wp_w3_state *w3)
 {
 	static const uint32_t from[1] = { GTA4L_WIFI_VMID_HLOS };
-	struct gta4l_wifi_scm_vmperm to[2];
+	struct gta4l_wifi_scm_vmperm to[3];
 	struct gta4l_wifi_scm_call call;
 	struct wp_smc_result result;
+	PE_Video video;
 	int ok = 0;
 	int status;
 
+	memset(&video, 0, sizeof(video));
+	(void)PE_current_console(&video);
+	if (!wp_w3_rmtfs_clear((const boot_args *)PE_state.bootArgs,
+	    &video)) {
+		GTA4L_WIFI_LOG("w3-rmtfs region busy");
+		return 0;
+	}
 	to[0].vmid = GTA4L_WIFI_VMID_HLOS;
 	to[0].perm = GTA4L_WIFI_SCM_PERM_RW;
 	to[1].vmid = GTA4L_WIFI_VMID_MSS_MSA;
 	to[1].perm = GTA4L_WIFI_SCM_PERM_RW;
+	to[2].vmid = GTA4L_WIFI_VMID_NAV;
+	to[2].perm = GTA4L_WIFI_SCM_PERM_RW;
 	w3->scm_page = IOMallocContiguous(4096u, 4096u, &w3->scm_pa);
 	if (w3->scm_page == NULL || w3->scm_pa == 0u) {
 		GTA4L_WIFI_LOG("w3-assign meta-alloc=0");
 		return 0;
 	}
-	w3->shared = IOMallocContiguous(WP_W3_RMTFS_SIZE, 4096u,
-	    &w3->shared_pa);
-	if (w3->shared == NULL || w3->shared_pa == 0u) {
-		GTA4L_WIFI_LOG("w3-rmtfs alloc=0");
+	w3->shared_pa = (uint64_t)WP_W3_RMTFS_BASE + WP_W3_RMTFS_GUARD;
+	w3->shared = (uint8_t *)(uintptr_t)ml_io_map_unmappable(
+	    (vm_offset_t)w3->shared_pa, WP_W3_RMTFS_MAP_SIZE,
+	    WP_W3_RMTFS_WCOMB);
+	if (w3->shared == NULL) {
+		GTA4L_WIFI_LOG("w3-rmtfs map=0");
 		return 0;
 	}
 	memset(w3->scm_page, 0, 4096u);
-	memset(w3->shared, 0, WP_W3_RMTFS_SIZE);
-	FlushPoC_DcacheRegion((vm_offset_t)(uintptr_t)w3->shared,
-	    WP_W3_RMTFS_SIZE);
+	memset(w3->shared, 0, WP_W3_RMTFS_MAP_SIZE);
 	wp_dsb();
 	status = gta4l_wifi_scm_assign_mem(w3->scm_page, w3->scm_pa,
-	    w3->shared_pa, WP_W3_RMTFS_SIZE, from, 1u, to, 2u, &call);
+	    w3->shared_pa, WP_W3_RMTFS_MAP_SIZE, from, 1u, to, 3u,
+	    &call);
 	if (status != GTA4L_WIFI_OK) {
 		GTA4L_WIFI_LOG("w3-assign build=%d", status);
 		return 0;
@@ -2473,7 +4007,7 @@ wp_w3_assign_rmtfs(struct wp_w3_state *w3)
 	    (unsigned long long)call.function,
 	    (unsigned long long)call.arginfo, (int)result.x0,
 	    (unsigned long long)result.x1, ok,
-	    (unsigned long long)w3->shared_pa, WP_W3_RMTFS_SIZE);
+	    (unsigned long long)w3->shared_pa, WP_W3_RMTFS_MAP_SIZE);
 	if (!ok) {
 		return 0;
 	}
@@ -2498,23 +4032,83 @@ wp_w3_cleanup(struct wp_w3_state *w3)
 		w3->bdf_bytes = 0u;
 		w3->bdf_ready = 0u;
 	}
+	if (w3->wlanmdsp != NULL) {
+		IOFreeAligned(w3->wlanmdsp, w3->wlanmdsp_bytes);
+		w3->wlanmdsp = NULL;
+		w3->wlanmdsp_bytes = 0u;
+	}
+	if (w3->modemuw != NULL) {
+		IOFreeAligned(w3->modemuw, w3->modemuw_bytes);
+		w3->modemuw = NULL;
+		w3->modemuw_bytes = 0u;
+	}
+	if (w3->modemr != NULL) {
+		IOFreeAligned(w3->modemr, w3->modemr_bytes);
+		w3->modemr = NULL;
+		w3->modemr_bytes = 0u;
+	}
+	for (i = 0u; i < WP_W3_MCFG_FILES; i++) {
+		if (w3->mcfg_data[i] != NULL) {
+			IOFreeAligned(w3->mcfg_data[i],
+			    w3->mcfg_bytes[i] != 0u ?
+			    w3->mcfg_bytes[i] : 1u);
+			w3->mcfg_data[i] = NULL;
+			w3->mcfg_bytes[i] = 0u;
+		}
+	}
 	if (w3->scm_page != NULL) {
 		IOFreeContiguous(w3->scm_page, 4096u);
 		w3->scm_page = NULL;
 		w3->scm_pa = 0u;
 	}
 	if (w3->shared != NULL) {
-		IOFreeContiguous(w3->shared, WP_W3_RMTFS_SIZE);
+		ml_io_unmap((vm_offset_t)(uintptr_t)w3->shared,
+		    WP_W3_RMTFS_MAP_SIZE);
 		w3->shared = NULL;
 		w3->shared_pa = 0u;
 	}
 }
 
 static int
+wp_w3_preload_pin(struct wp_w2_state *w2,
+    struct gta4l_wifi_fat_fs *fs, const char *name, const char *path,
+    uint8_t **out_data, uint32_t *out_bytes)
+{
+	const struct gta4l_wifi_firmware_pin *pin;
+	uint32_t alloc_bytes;
+	uint32_t got = 0u;
+	int status;
+
+	(void)w2;
+	pin = gta4l_wifi_firmware_pin_find(name);
+	if (pin == NULL) {
+		GTA4L_WIFI_LOG("w3-tftp file=%s pin=0", name);
+		return 0;
+	}
+	alloc_bytes = pin->bytes != 0u ? pin->bytes : 1u;
+	*out_data = IOMallocAligned(alloc_bytes, 4096u);
+	if (*out_data == NULL) {
+		GTA4L_WIFI_LOG("w3-tftp file=%s alloc=0", name);
+		return 0;
+	}
+	status = gta4l_wifi_fat_read_pinned(fs, path, *out_data,
+	    pin->bytes, pin, &got);
+	GTA4L_WIFI_LOG("w3-tftp file=%s status=%d bytes=%u pin=%u",
+	    name, status, got, pin->bytes);
+	if (status != GTA4L_WIFI_OK) {
+		IOFreeAligned(*out_data, alloc_bytes);
+		*out_data = NULL;
+		return 0;
+	}
+	*out_bytes = pin->bytes;
+	return 1;
+}
+
+static int
 wp_w3_preload(struct wp_w2_state *w2, struct wp_w3_state *w3)
 {
 	const struct gta4l_wifi_firmware_pin *pin;
-	struct gta4l_wifi_block_io io;
+	struct gta4l_wifi_fat_fs modem_fat;
 	struct gta4l_wifi_gpt_partition partition;
 	uint64_t partition_bytes;
 	uint32_t got = 0u;
@@ -2524,21 +4118,19 @@ wp_w3_preload(struct wp_w2_state *w2, struct wp_w3_state *w3)
 
 	memset(w3, 0, sizeof(*w3));
 	w3->w2 = w2;
-	io.context = &w2->fw;
-	io.bytes = 0u;
-	io.read = wp_fw_read_cb;
+	modem_fat = w2->fat;
 	if (wp_w3_assign_rmtfs(w3) == 0) {
 		GTA4L_WIFI_LOG("w3-preload assign failed");
 		wp_w3_cleanup(w3);
 		return 0;
 	}
 	gta4l_wifi_rmtfs_init(&w3->rmtfs, w3->shared, w3->shared_pa,
-	    WP_W3_RMTFS_SIZE);
+	    WP_W3_RMTFS_MAP_SIZE);
 	for (i = 0u; i < WP_W3_EFS_FILES; i++) {
 		const struct wp_w3_efs_spec *spec =
 		    &wp_w3_efs_specs[i];
 
-		status = gta4l_wifi_gpt_find(&io, spec->partition,
+		status = gta4l_wifi_gpt_find(&w2->io, spec->partition,
 		    &partition);
 		if (status != GTA4L_WIFI_OK) {
 			GTA4L_WIFI_LOG("w3-efs part=%s gpt=%d",
@@ -2582,7 +4174,12 @@ wp_w3_preload(struct wp_w2_state *w2, struct wp_w3_state *w3)
 			return 0;
 		}
 	}
-	status = gta4l_wifi_gpt_find(&io, "apnhlos", &partition);
+	if (wp_w3_preload_pin(w2, &modem_fat, "modemr.jsn",
+	    "image/modemr.jsn", &w3->modemr, &w3->modemr_bytes) == 0) {
+		wp_w3_cleanup(w3);
+		return 0;
+	}
+	status = gta4l_wifi_gpt_find(&w2->io, "apnhlos", &partition);
 	if (status != GTA4L_WIFI_OK) {
 		GTA4L_WIFI_LOG("w3-bdf gpt=%d", status);
 		wp_w3_cleanup(w3);
@@ -2661,9 +4258,29 @@ wp_w3_preload(struct wp_w2_state *w2, struct wp_w3_state *w3)
 		return 0;
 	}
 	w3->bdf_ready = 1u;
-	GTA4L_WIFI_LOG("w3-preload ok efs=%u bdf=%u rmtfs=0x%llx+0x%x",
-	    WP_W3_EFS_FILES, w3->bdf_bytes,
-	    (unsigned long long)w3->shared_pa, WP_W3_RMTFS_SIZE);
+	if (wp_w3_preload_pin(w2, &w2->fat, "wlanmdsp.mbn",
+	    "image/wlanmdsp.mbn", &w3->wlanmdsp,
+	    &w3->wlanmdsp_bytes) == 0 ||
+	    wp_w3_preload_pin(w2, &w2->fat, "modemuw.jsn",
+	    "image/modemuw.jsn", &w3->modemuw,
+	    &w3->modemuw_bytes) == 0) {
+		wp_w3_cleanup(w3);
+		return 0;
+	}
+	for (i = 0u; i < WP_W3_MCFG_FILES; i++) {
+		if (wp_w3_preload_pin(w2, &modem_fat,
+		    wp_w3_mcfg_specs[i].name,
+		    wp_w3_mcfg_specs[i].fat_path,
+		    &w3->mcfg_data[i], &w3->mcfg_bytes[i]) == 0) {
+			wp_w3_cleanup(w3);
+			return 0;
+		}
+	}
+	GTA4L_WIFI_LOG("w3-preload ok efs=%u bdf=%u tftp=%u mcfg=%u "
+	    "rmtfs=0x%llx+0x%x", WP_W3_EFS_FILES, w3->bdf_bytes,
+	    w3->wlanmdsp_bytes + w3->modemuw_bytes + w3->modemr_bytes,
+	    WP_W3_MCFG_FILES, (unsigned long long)w3->shared_pa,
+	    WP_W3_RMTFS_MAP_SIZE);
 	return 1;
 }
 
@@ -2713,6 +4330,10 @@ wp_w3_run(struct wp_w2_state *w2, struct wp_w3_state *w3)
 	uint64_t wait_started;
 	uint64_t loop_started;
 	uint32_t elapsed = 0u;
+	uint32_t remote_valid = 0u;
+	uint32_t remote_busy = 0u;
+	uint32_t remote_max = 0u;
+	uint32_t ri;
 	uint32_t i;
 	int found = 0;
 	int status;
@@ -2780,6 +4401,7 @@ wp_w3_run(struct wp_w2_state *w2, struct wp_w3_state *w3)
 		return 0;
 	}
 	loop_started = wp_w3_now_ms();
+	w3->smp2p_checked_ms = (uint32_t)loop_started;
 	for (;;) {
 		status = gta4l_wifi_glink_poll(&w3->glink);
 		if (status != GTA4L_WIFI_OK &&
@@ -2791,6 +4413,15 @@ wp_w3_run(struct wp_w2_state *w2, struct wp_w3_state *w3)
 			break;
 		}
 		wp_w3_retry_pending(w3);
+		wp_w3_tftp_poll(w3);
+		wp_w3_check_mpss(w3);
+		if (w3->mpss_fatal != 0u) {
+			if (w3->crash_logged == 0u) {
+				w3->crash_logged = 1u;
+				wp_w3_log_crash_reason(w2);
+			}
+			break;
+		}
 		if (w3->glink.channel_up != 0u &&
 		    w3->glink_up_logged == 0u) {
 			w3->glink_up_logged = 1u;
@@ -2813,10 +4444,65 @@ wp_w3_run(struct wp_w2_state *w2, struct wp_w3_state *w3)
 					    "bcast=1");
 				}
 			}
+			(void)wp_w3_announce_servers(w3,
+			    GTA4L_WIFI_QRTR_NODE_BCAST);
+			w3->announce_ms = (uint32_t)wp_w3_now_ms();
+			GTA4L_WIFI_LOG("qrtr servers-announced bcast=1");
 		}
 		wp_w3_wlfw_step(w3);
 		w3->loop_ms = (uint32_t)(wp_w3_now_ms() -
 		    loop_started);
+		if (w3->glink.channel_up != 0u &&
+		    w3->glink.failed == 0u &&
+		    (uint32_t)wp_w3_now_ms() - w3->announce_ms >=
+		    WP_W3_ANNOUNCE_MS &&
+		    w3->wlfw_known == 0u) {
+			(void)wp_w3_announce_servers(w3,
+			    GTA4L_WIFI_QRTR_NODE_BCAST);
+			w3->announce_ms = (uint32_t)wp_w3_now_ms();
+		}
+		if (w3->loop_ms - w3->summary_ms >= WP_W3_SUMMARY_MS) {
+			w3->summary_ms = w3->loop_ms;
+			remote_valid = 0u;
+			remote_busy = 0u;
+			remote_max = 0u;
+			for (ri = 0u; ri <
+			    GTA4L_WIFI_GLINK_MAX_REMOTE_INTENTS; ri++) {
+				if (w3->glink.remote[ri].valid != 0u) {
+					remote_valid++;
+				}
+				if (w3->glink.remote[ri].busy != 0u) {
+					remote_busy++;
+				}
+				if (w3->glink.remote[ri].valid != 0u &&
+				    w3->glink.remote[ri].size > remote_max) {
+					remote_max =
+					    w3->glink.remote[ri].size;
+				}
+			}
+			GTA4L_WIFI_LOG("w3-sum t=%u qrx=%u qtx=%u qsrv=%u "
+			    "qoth=%u rmtfs=%u/%u/%u rd=%u wr=%u "
+			    "servloc=%u/%u tftp=%u/%u/%u wrq=%u/%u/%u "
+			    "wlfw=%u/%u/%u state=0x%x pend=%u drop=%u "
+			    "gerr=%u rv=%u rb=%u rmax=%u cp=%u tp=%u "
+			    "ta=%u tl=%u",
+			    w3->loop_ms, w3->qrtr_rx, w3->qrtr_tx,
+			    w3->qrtr_servers, w3->qrtr_other,
+			    w3->rmtfs.requests, w3->rmtfs_responses,
+			    w3->rmtfs.errors, w3->rmtfs.sectors_read,
+			    w3->rmtfs.sectors_written,
+			    w3->servloc_requests, w3->servloc_responses,
+			    w3->tftp_requests, w3->tftp_done,
+			    w3->tftp_errors, w3->tftp_wrq_rx,
+			    w3->tftp_wrq_requests, w3->tftp_wrq_done,
+			    w3->wlfw_requests, w3->wlfw_responses,
+			    w3->wlfw_errors, w3->smp2p_last_state,
+			    w3->pending_count, w3->pending_drops,
+			    w3->glink_errors, remote_valid, remote_busy,
+			    remote_max, (unsigned)w3->glink.pending_count,
+			    w3->tftp_pending, w3->tftp_await_oack,
+			    w3->tftp_last_block);
+		}
 		if (w3->wlfw_phase != WP_W3_PH_DONE &&
 		    w3->wlfw_phase != WP_W3_PH_FAILED &&
 		    w3->loop_ms >= WP_W3_MAX_LOOP) {
@@ -2829,20 +4515,26 @@ wp_w3_run(struct wp_w2_state *w2, struct wp_w3_state *w3)
 	}
 	GTA4L_WIFI_LOG("w3 done glink=%u version=%u/%u open=%u "
 	    "rcid=%u features=0x%x rx=%u tx=%u kicks=%u qrtr-rx=%u "
-	    "qrtr-tx=%u servers=%u rmtfs-req=%u rmtfs-resp=%u "
+	    "qrtr-tx=%u servers=%u other=%u rmtfs-req=%u rmtfs-resp=%u "
 	    "rmtfs-err=%u sectors-read=%u sectors-written=%u "
+	    "servloc=%u/%u tftp=%u/%u/%u wrq=%u/%u/%u "
 	    "wlfw-phase=%u wlfw-req=%u wlfw-resp=%u wlfw-err=%u "
-	    "mission=%u drops=%u glink-err=%u loop=%u",
+	    "mission=%u fatal=%u drops=%u glink-err=%u loop=%u",
 	    w3->glink.channel_up, w3->glink.version_acked,
 	    w3->glink.remote_version_seen, w3->glink.open_ack_received,
 	    w3->glink.rcid, w3->glink.features, w3->glink.rx_messages,
 	    w3->glink.tx_messages, w3->glink.tx_kicks, w3->qrtr_rx,
-	    w3->qrtr_tx, w3->qrtr_servers, w3->rmtfs.requests,
-	    w3->rmtfs_responses, w3->rmtfs.errors,
+	    w3->qrtr_tx, w3->qrtr_servers, w3->qrtr_other,
+	    w3->rmtfs.requests, w3->rmtfs_responses, w3->rmtfs.errors,
 	    w3->rmtfs.sectors_read, w3->rmtfs.sectors_written,
+	    w3->servloc_requests, w3->servloc_responses,
+	    w3->tftp_requests, w3->tftp_done, w3->tftp_errors,
+	    w3->tftp_wrq_rx, w3->tftp_wrq_requests,
+	    w3->tftp_wrq_done,
 	    w3->wlfw_phase, w3->wlfw_requests, w3->wlfw_responses,
 	    w3->wlfw_errors,
 	    w3->wlfw_phase == WP_W3_PH_DONE ? 1u : 0u,
+	    w3->mpss_fatal != 0u ? 1u : 0u,
 	    w3->pending_drops, w3->glink_errors, w3->loop_ms);
 	if (wp_w3_complete(w3)) {
 		result = 1;

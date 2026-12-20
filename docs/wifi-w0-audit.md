@@ -126,6 +126,21 @@ files); it has no WLAN or `bdwlan` files. `modemr.jsn` names `root_pd` with prov
 | `modemr.jsn` | 562 | `d9fb1cfc1804923699b971d0e04d858103ec71ff528d9fd151e4725e0f354eb7` |
 | `qdsp6m.qdb` | 5207192 | `6bc00d5eafea430215d51810a8e8efbb892d8fde2c94990f330bd5e3fa3ced5e` |
 
+The `modem_pr/mcfg/configs` tree is served to the modem through TFTP under
+`/readonly/firmware/image/modem_pr/...`; these eight files are pinned read-only
+from the modem FAT:
+
+| File | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `modem_pr/mcfg/configs/mcfg_hw/mbn_hw.txt` | 0 | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` |
+| `modem_pr/mcfg/configs/mcfg_sw/mbn_sw.dig` | 32 | `9446ce0fc2237e7f3b846b6bf1aec7c9b37db6ff468d399a5d916a5f120daf44` |
+| `modem_pr/mcfg/configs/mcfg_sw/mbn_sw.txt` | 94 | `6eccd37a128e46e9b080eb05e853cd348982cae4ffad4b2dbab4a564a104760d` |
+| `modem_pr/mcfg/configs/mcfg_sw/oem_ato.txt` | 0 | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` |
+| `modem_pr/mcfg/configs/mcfg_sw/generic/korea/lgu/commerci/mcfg_sw.mbn` | 15532 | `bf9a23262784a44e8a5c33b5800cf9ee3d69e18aa0179143158341e45236e2d2` |
+| `modem_pr/mcfg/configs/mcfg_sw/generic/korea/lgu/commerci/mcfg_sw.uns` | 15532 | `0d74f63f12a0873b2b558d4d37af6888e4628c718fda3ad6e02122074354bd1e` |
+| `modem_pr/mcfg/configs/mcfg_sw/generic/korea/tta/commerci/mcfg_sw.mbn` | 15524 | `d849d965a8d390f78c6dff0f209a90c17a8856e24d66f5c928cbeb470c13addd` |
+| `modem_pr/mcfg/configs/mcfg_sw/generic/korea/tta/commerci/mcfg_sw.uns` | 15524 | `334c160afffb190b4bdad29011a67ca75795d36a4260590685d082279cf73f74` |
+
 ### 2.3 `super` (p73) and `vendor`
 
 The linear-layout metadata has geometry magic `0x616c4467`, header magic

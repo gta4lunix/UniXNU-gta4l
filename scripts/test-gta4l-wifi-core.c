@@ -998,12 +998,16 @@ test_sha_and_pins(void)
 		CHECK_BYTES(digest, reference, 32u);
 	}
 
-	CHECK_EQ(gta4l_wifi_firmware_pin_count, 3u);
+	CHECK_EQ(gta4l_wifi_firmware_pin_count, 12u);
 	CHECK(gta4l_wifi_firmware_pin_find("WLANMDSP.MBN") != NULL);
 	CHECK(gta4l_wifi_firmware_pin_find("Bdwlan.Bin") != NULL);
 	CHECK(gta4l_wifi_firmware_pin_find("modemuw.jsn") != NULL);
+	CHECK(gta4l_wifi_firmware_pin_find("modemr.jsn") != NULL);
 	CHECK(gta4l_wifi_firmware_pin_find("modemuw.jsn2") == NULL);
 	CHECK(gta4l_wifi_firmware_pin_find(NULL) == NULL);
+	found = gta4l_wifi_firmware_pin_find(
+	    "modem_pr/mcfg/configs/mcfg_sw/mbn_sw.txt");
+	CHECK(found != NULL && found->bytes == 94u);
 	found = gta4l_wifi_firmware_pin_find("wlanmdsp.mbn");
 	CHECK(found != NULL);
 	CHECK_EQ(found->bytes, 3834560u);
@@ -1346,7 +1350,9 @@ test_gpt_fat16(void)
 	uint8_t *root = part + 41u * 512u;
 	uint8_t content[700];
 	uint8_t small[17];
+	uint8_t deep[4] = { 0xde, 0xad, 0xbe, 0xef };
 	uint8_t output[700];
+	uint8_t deep_output[4];
 	uint8_t *scratch = calloc(1u, disk_bytes);
 	struct test_block_disk backing;
 	struct gta4l_wifi_block_io io;
@@ -1402,6 +1408,9 @@ test_gpt_fat16(void)
 	put16(fat + 4u * 2u, 5u);      /* cluster 4 -> 5 */
 	put16(fat + 5u * 2u, 0xffffu);
 	put16(fat + 6u * 2u, 0xffffu);
+	for (i = 7u; i <= 15u; i++) {
+		put16(fat + i * 2u, 0xffffu);
+	}
 	test_fat_dirent(root + 0, "IMAGE      ", 0x10u, 2u, 0u);
 	test_fat_dirent(root + 32, "README  TXT", 0x20u, 3u, 5u);
 	memcpy(part + (data_start + 1u) * 512u, "hello", 5u);
@@ -1410,6 +1419,28 @@ test_gpt_fat16(void)
 	    0x20u, 4u, sizeof(content));
 	test_fat_dirent(part + data_start * 512u + 32u, "MODEM   B00",
 	    0x20u, 6u, sizeof(small));
+	test_fat_dirent(part + data_start * 512u + 64u, "MODEM_PR   ",
+	    0x10u, 7u, 0u);
+	test_fat_dirent(part + data_start * 512u + 96u, "EMPTY   TXT",
+	    0x20u, 0u, 0u);
+	/* Deep mcfg-style directory chain: 10 components, 74 characters. */
+	test_fat_dirent(part + (data_start + 5u) * 512u, "MCFG       ",
+	    0x10u, 8u, 0u);
+	test_fat_dirent(part + (data_start + 6u) * 512u, "CONFIGS    ",
+	    0x10u, 9u, 0u);
+	test_fat_dirent(part + (data_start + 7u) * 512u, "MCFG_SW    ",
+	    0x10u, 10u, 0u);
+	test_fat_dirent(part + (data_start + 8u) * 512u, "GENERIC    ",
+	    0x10u, 11u, 0u);
+	test_fat_dirent(part + (data_start + 9u) * 512u, "KOREA      ",
+	    0x10u, 12u, 0u);
+	test_fat_dirent(part + (data_start + 10u) * 512u, "LGU        ",
+	    0x10u, 13u, 0u);
+	test_fat_dirent(part + (data_start + 11u) * 512u, "COMMERCI   ",
+	    0x10u, 14u, 0u);
+	test_fat_dirent(part + (data_start + 12u) * 512u, "MCFG_SW MBN",
+	    0x20u, 15u, sizeof(deep));
+	memcpy(part + (data_start + 13u) * 512u, deep, sizeof(deep));
 	for (i = 0u; i < sizeof(content); i++) {
 		content[i] = (uint8_t)(i * 37u + 11u);
 	}
@@ -1440,6 +1471,29 @@ test_gpt_fat16(void)
 	    GTA4L_WIFI_ABSENT);
 	CHECK_EQ(gta4l_wifi_fat_find(&fs, "readme.txt/x", &file),
 	    GTA4L_WIFI_ABSENT);
+	CHECK_EQ(gta4l_wifi_fat_find(&fs,
+	    "image/modem_pr/mcfg/configs/mcfg_sw/generic/korea/lgu/"
+	    "commerci/mcfg_sw.mbn", &file), GTA4L_WIFI_OK);
+	CHECK_EQ(file.first_cluster, 15u);
+	CHECK_EQ(file.bytes, sizeof(deep));
+	memset(&pin, 0, sizeof(pin));
+	pin.name = "mcfg_sw.mbn";
+	pin.bytes = sizeof(deep);
+	gta4l_wifi_sha256(deep, sizeof(deep), pin.sha256);
+	memset(deep_output, 0xcc, sizeof(deep_output));
+	CHECK_EQ(gta4l_wifi_fat_read_pinned(&fs,
+	    "image/modem_pr/mcfg/configs/mcfg_sw/generic/korea/lgu/"
+	    "commerci/mcfg_sw.mbn", deep_output, sizeof(deep_output),
+	    &pin, &out_bytes), GTA4L_WIFI_OK);
+	CHECK_EQ(out_bytes, sizeof(deep));
+	CHECK_BYTES(deep_output, deep, sizeof(deep));
+	memset(&pin, 0, sizeof(pin));
+	pin.name = "empty.txt";
+	pin.bytes = 0u;
+	gta4l_wifi_sha256(deep, 0u, pin.sha256);
+	CHECK_EQ(gta4l_wifi_fat_read_pinned(&fs, "image/empty.txt",
+	    NULL, 0u, &pin, &out_bytes), GTA4L_WIFI_OK);
+	CHECK_EQ(out_bytes, 0u);
 
 	memset(&pin, 0, sizeof(pin));
 	pin.name = "modem.mdt";
@@ -2664,7 +2718,7 @@ test_scm_assign_and_wlfw_additions(void)
 	static uint8_t page[4096];
 	static uint8_t message_bytes[128];
 	struct gta4l_wifi_scm_call call;
-	struct gta4l_wifi_scm_vmperm to[2];
+	struct gta4l_wifi_scm_vmperm to[4];
 	const uint32_t from[1] = { GTA4L_WIFI_VMID_HLOS };
 	struct gta4l_wifi_qmi_builder builder;
 	struct gta4l_wifi_qmi_message message;
@@ -2679,15 +2733,19 @@ test_scm_assign_and_wlfw_additions(void)
 	to[0].perm = GTA4L_WIFI_SCM_PERM_RW;
 	to[1].vmid = GTA4L_WIFI_VMID_MSS_MSA;
 	to[1].perm = GTA4L_WIFI_SCM_PERM_RW;
+	to[2].vmid = GTA4L_WIFI_VMID_NAV;
+	to[2].perm = GTA4L_WIFI_SCM_PERM_RW;
+	to[3].vmid = 0x18u;
+	to[3].perm = GTA4L_WIFI_SCM_PERM_RW;
 	CHECK_EQ(gta4l_wifi_scm_assign_mem(page, 0x12340000ull,
-	    0x4a800000ull, 0x200000ull, from, 1u, to, 2u, &call),
+	    0x4a800000ull, 0x200000ull, from, 1u, to, 3u, &call),
 	    GTA4L_WIFI_OK);
 	CHECK_EQ(call.function, 0x42000c16ull);
 	CHECK_EQ(call.arginfo, 0x1117u);
 	CHECK_EQ(call.args[0], 0x12340040ull);
 	CHECK_EQ(call.args[1], 16u);
 	CHECK_EQ(call.args[2], 0x12340000ull);
-	CHECK_EQ(call.args[3], 0x123400c0ull);
+	CHECK_EQ(call.args[3], 0x12340100ull);
 	CHECK_EQ(get32(page + 0u), 3u);
 	CHECK_EQ(get32(page + 64u), 0x4a800000u);
 	CHECK_EQ(get32(page + 68u), 0u);
@@ -2697,17 +2755,31 @@ test_scm_assign_and_wlfw_additions(void)
 	CHECK_EQ(get32(page + 132u), 6u);
 	CHECK_EQ(get32(page + 152u), 15u);
 	CHECK_EQ(get32(page + 156u), 6u);
-	CHECK_EQ(get32(page + 192u), 4u);
-	CHECK_EQ(get32(page + 200u), 0x12340080u);
-	CHECK_EQ(get32(page + 208u), 48u);
-	CHECK_EQ(get32(page + 216u), 0u);
+	CHECK_EQ(get32(page + 176u), 43u);
+	CHECK_EQ(get32(page + 180u), 6u);
+	CHECK_EQ(get32(page + 192u), 0u);
+	CHECK_EQ(get32(page + 200u), 0u);
+	CHECK_EQ(get32(page + 256u), 4u);
+	CHECK_EQ(get32(page + 264u), 0x12340080u);
+	CHECK_EQ(get32(page + 272u), 72u);
+	CHECK_EQ(get32(page + 280u), 0u);
+	CHECK_EQ(page[511], 0u);
 	CHECK_EQ(gta4l_wifi_scm_assign_mem(page, 0x12340000ull,
-	    0x4a800000ull, 0x200000ull, from, 5u, to, 2u, &call),
+	    0x4a800000ull, 0x200000ull, from, 1u, to, 4u, &call),
+	    GTA4L_WIFI_OK);
+	CHECK_EQ(get32(page + 200u), 0x18u);
+	CHECK_EQ(get32(page + 256u), 4u);
+	CHECK_EQ(get32(page + 272u), 96u);
+	CHECK_EQ(gta4l_wifi_scm_assign_mem(page, 0x12340000ull,
+	    0x4a800000ull, 0x200000ull, from, 5u, to, 3u, &call),
 	    GTA4L_WIFI_FORMAT);
 	CHECK_EQ(gta4l_wifi_scm_assign_mem(page, 0x12340004ull,
-	    0x4a800000ull, 0x200000ull, from, 1u, to, 2u, &call),
+	    0x4a800000ull, 0x200000ull, from, 1u, to, 3u, &call),
 	    GTA4L_WIFI_FORMAT);
 	CHECK_EQ(gta4l_wifi_scm_assign_mem(page, 0x12340000ull,
+	    0x4a800000ull, 0x200000ull, from, 1u, to, 5u, &call),
+	    GTA4L_WIFI_FORMAT);
+	CHECK_EQ(gta4l_wifi_scm_assign_mem(page, 0xffffffffffffffc0ull,
 	    0x4a800000ull, 0x200000ull, from, 1u, to, 3u, &call),
 	    GTA4L_WIFI_FORMAT);
 
@@ -2912,6 +2984,7 @@ test_glink_regressions(void)
 	struct gta4l_wifi_glink_io live_io;
 	uint8_t message[64];
 	const uint8_t *sent;
+	size_t i;
 
 	/* Channel routing and CLOSE use the remote channel id. */
 	memset(memory_bytes, 0, sizeof(memory_bytes));
@@ -2964,6 +3037,25 @@ test_glink_regressions(void)
 	CHECK_EQ(gta4l_wifi_glink_poll(&glink), GTA4L_WIFI_OK);
 	CHECK_EQ(glink.remote[0].valid, 1u);
 	CHECK_EQ(glink.remote[0].id, 77u);
+
+	/* A larger remote intent replaces an idle smaller one when full. */
+	for (i = 0u; i < GTA4L_WIFI_GLINK_MAX_REMOTE_INTENTS; i++) {
+		glink.remote[i].valid = 1u;
+		glink.remote[i].busy = 0u;
+		glink.remote[i].size = 128u;
+		glink.remote[i].id = 100u + (uint32_t)i;
+	}
+	memset(message, 0, sizeof(message));
+	put16(message + 0u, GTA4L_WIFI_GLINK_CMD_INTENT);
+	put16(message + 2u, 5u);
+	put32(message + 4u, 1u);
+	put32(message + 8u, 4096u);
+	put32(message + 12u, 200u);
+	test_glink_push_rx(&memory, &glink, message, 16u);
+	CHECK_EQ(gta4l_wifi_glink_poll(&glink), GTA4L_WIFI_OK);
+	CHECK_EQ(glink.remote[0].size, 4096u);
+	CHECK_EQ(glink.remote[0].id, 200u);
+	CHECK_EQ(glink.rx_errors, 1u);
 
 	/* Wrong-channel DATA is dropped without touching the data callback. */
 	memset(&sink, 0, sizeof(sink));

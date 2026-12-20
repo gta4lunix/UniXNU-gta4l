@@ -106,6 +106,7 @@ enum gta4l_wifi_status {
 #define GTA4L_WIFI_SCM_MP_ASSIGN 0x16u
 #define GTA4L_WIFI_VMID_HLOS 3u
 #define GTA4L_WIFI_VMID_MSS_MSA 15u
+#define GTA4L_WIFI_VMID_NAV 43u
 #define GTA4L_WIFI_SCM_PERM_RW 6u
 #define GTA4L_WIFI_SCM_INTERRUPTED 1
 #define GTA4L_WIFI_SCM_WAITQ_SLEEP 2
@@ -170,7 +171,7 @@ enum gta4l_wifi_status {
 /* W2 firmware, MDT and SMP2P constants. */
 #define GTA4L_WIFI_SECTOR_BYTES 512u
 #define GTA4L_WIFI_GPT_MAX_ENTRIES 4096u
-#define GTA4L_WIFI_FAT_MAX_PATH_COMPONENTS 4u
+#define GTA4L_WIFI_FAT_MAX_PATH_COMPONENTS 12u
 #define GTA4L_WIFI_FAT_CACHE_BYTES 512u
 #define GTA4L_WIFI_MDT_MAX_SEGMENTS 64u
 #define GTA4L_WIFI_MDT_RELOCATABLE 0x08000000u
@@ -230,6 +231,12 @@ enum gta4l_wifi_status {
 #define GTA4L_WIFI_QMI_RESULT_SUCCESS 0u
 #define GTA4L_WIFI_WLFW_SERVICE 0x45u
 #define GTA4L_WIFI_WLFW_VERSION 1u
+#define GTA4L_WIFI_SERVLOC_SERVICE 0x40u
+#define GTA4L_WIFI_SERVLOC_VERSION 0x101u
+#define GTA4L_WIFI_SERVLOC_GET_DOMAIN_LIST 0x21u
+#define GTA4L_WIFI_SERVLOC_PFR 0x24u
+#define GTA4L_WIFI_TFTP_SERVICE 4096u
+#define GTA4L_WIFI_TFTP_VERSION 1u
 #define GTA4L_WIFI_RMTFS_SERVICE 14u
 #define GTA4L_WIFI_WLFW_CLIENT_ID 0x4b4e454cu
 #define GTA4L_WIFI_WLFW_MAX_DATA 6144u
@@ -988,6 +995,11 @@ struct gta4l_wifi_rmtfs {
 	uint16_t last_result;
 	uint16_t last_error;
 	uint32_t last_caller;
+	uint8_t last_direction;
+	uint8_t last_entries;
+	uint32_t last_first_sector;
+	uint32_t last_first_count;
+	uint32_t last_first_phys;
 };
 
 void gta4l_wifi_rmtfs_init(struct gta4l_wifi_rmtfs *rmtfs,
