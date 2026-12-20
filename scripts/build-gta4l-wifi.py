@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Build the gta4l Wi-Fi W1/W2 MPSS archives.
+"""Build the gta4l Wi-Fi W1/W2/W3 MPSS archives.
 
-Compiles the portable control-plane core and the SMEM/SMMU/TZ-PAS-W2 adapter
+Compiles the portable control-plane core and the SMEM/SMMU/TZ-PAS-W2/W3 adapter
 with the exact compile record of bsd_init.o into build/gta4l-wifi/libGta4lWifi.a.
-The code is inert unless gta4l-wifi=1 (read-only W1 probe) or gta4l-wifi=2
-(RPM votes, modem PAS cold boot and SMP2P wait) is present.
+The code is inert unless gta4l-wifi=1 (read-only W1 probe), gta4l-wifi=2
+(RPM votes, modem PAS cold boot and SMP2P wait) or gta4l-wifi=3 (W2 plus
+GLINK/QRTR/rmtfs/WLFW) is present.
 """
 import hashlib
 import json
@@ -99,7 +100,7 @@ subprocess.run(['ar', 'rcs', str(ARCHIVE), *[str(o) for o in objects]],
 report = {
     'sources': source_records,
     'archive_sha256': hashlib.sha256(ARCHIVE.read_bytes()).hexdigest(),
-    'mode': 'W1 read-only probe plus W2 RPM-GLINK, FAT/MDT loader, SMP2P and PAS MPSS boot',
+    'mode': 'W1 read-only probe plus W2 MPSS boot and W3 GLINK/QRTR/rmtfs/WLFW link',
     'runtime_qualified': False,
 }
 (OUT / 'build-report.json').write_text(json.dumps(report, indent=2) + '\n')

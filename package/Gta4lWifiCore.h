@@ -24,7 +24,8 @@ enum gta4l_wifi_status {
 	GTA4L_WIFI_IO = 4,
 	GTA4L_WIFI_REMOTE = 5,
 	GTA4L_WIFI_UNSUPPORTED = 6,
-	GTA4L_WIFI_MISMATCH = 7
+	GTA4L_WIFI_MISMATCH = 7,
+	GTA4L_WIFI_AGAIN = 8
 };
 
 /* SM6115 / gta4l WCN3990 board contract (stock DT and mainline sm6115). */
@@ -102,6 +103,10 @@ enum gta4l_wifi_status {
 #define GTA4L_WIFI_SCM_PAS_IS_SUPPORTED 0x07u
 #define GTA4L_WIFI_SCM_PAS_AUTH_AND_RESET 0x05u
 #define GTA4L_WIFI_SCM_MP_SHM_BRIDGE_ENABLE 0x1cu
+#define GTA4L_WIFI_SCM_MP_ASSIGN 0x16u
+#define GTA4L_WIFI_VMID_HLOS 3u
+#define GTA4L_WIFI_VMID_MSS_MSA 15u
+#define GTA4L_WIFI_SCM_PERM_RW 6u
 #define GTA4L_WIFI_SCM_INTERRUPTED 1
 #define GTA4L_WIFI_SCM_WAITQ_SLEEP 2
 #define GTA4L_WIFI_SCM_BUSY (-12)
@@ -248,6 +253,23 @@ enum gta4l_wifi_status {
 #define GTA4L_WIFI_WLFW_MSA_READY_FLAG 0x04u
 #define GTA4L_WIFI_WLFW_MODE_MISSION 0u
 #define GTA4L_WIFI_WLFW_MODE_OFF 4u
+#define GTA4L_WIFI_QMI_ERR_MALFORMED_MSG 0x5au
+#define GTA4L_WIFI_QMI_ERR_NOT_SUPPORTED 0x5eu
+
+/* rmtfs QMI service 14 and GLINK native transport. */
+#define GTA4L_WIFI_GLINK_FIFO_BYTES 16384u
+#define GTA4L_WIFI_GLINK_FEATURE_REUSE 1u
+#define GTA4L_WIFI_GLINK_LCID 1u
+#define GTA4L_WIFI_GLINK_MAX_LOCAL_INTENTS 8u
+#define GTA4L_WIFI_GLINK_MAX_REMOTE_INTENTS 16u
+#define GTA4L_WIFI_RMTFS_CMD_OPEN 1u
+#define GTA4L_WIFI_RMTFS_CMD_CLOSE 2u
+#define GTA4L_WIFI_RMTFS_CMD_RW_IOVEC 3u
+#define GTA4L_WIFI_RMTFS_CMD_ALLOC_BUFF 4u
+#define GTA4L_WIFI_RMTFS_CMD_GET_DEV_ERROR 5u
+#define GTA4L_WIFI_RMTFS_MAX_FILES 4u
+#define GTA4L_WIFI_RMTFS_SECTOR_BYTES 512u
+#define GTA4L_WIFI_RMTFS_MAX_REQUEST 2048u
 
 /* ---- SMEM v12 restricted parser --------------------------------------- */
 struct gta4l_wifi_smem_reader {
@@ -839,6 +861,143 @@ int gta4l_wifi_smem_alloc_uncached(
 size_t gta4l_wifi_smp2p_build_outbound(uint8_t *out, size_t capacity,
     uint16_t local_pid, uint16_t remote_pid, const char *entry,
     uint8_t version, uint32_t features);
+
+/* ---- W3 GLINK native transport, rmtfs and SCM assign helpers ---------- */
+size_t gta4l_wifi_wlfw_cal_report(uint8_t *out, size_t capacity,
+    uint16_t transaction);
+
+struct gta4l_wifi_wlfw_msa_region {
+	uint64_t address;
+	uint32_t size;
+	uint8_t secure;
+};
+
+int gta4l_wifi_wlfw_parse_msa_info(
+    const struct gta4l_wifi_qmi_message *message, uint64_t base,
+    uint32_t size, struct gta4l_wifi_wlfw_msa_region *regions,
+    size_t capacity, size_t *count);
+
+struct gta4l_wifi_scm_vmperm {
+	uint32_t vmid;
+	uint32_t perm;
+};
+
+int gta4l_wifi_scm_assign_mem(uint8_t *metadata, uint64_t metadata_pa,
+    uint64_t address, uint64_t size, const uint32_t *from_vmids,
+    size_t from_count, const struct gta4l_wifi_scm_vmperm *to,
+    size_t to_count, struct gta4l_wifi_scm_call *call);
+
+struct gta4l_wifi_glink_io {
+	void *context;
+	uint32_t (*read32)(void *context, uint32_t offset);
+	void (*write32)(void *context, uint32_t offset, uint32_t value);
+	void (*barrier)(void *context);
+	void (*kick)(void *context);
+};
+
+struct gta4l_wifi_glink_local_intent {
+	uint8_t *data;
+	uint32_t size;
+	uint32_t id;
+	uint32_t fill;
+};
+
+struct gta4l_wifi_glink_remote_intent {
+	uint32_t id;
+	uint32_t size;
+	uint8_t busy;
+	uint8_t valid;
+};
+
+#define GTA4L_WIFI_GLINK_PENDING_BYTES 32u
+#define GTA4L_WIFI_GLINK_MAX_PENDING 8u
+struct gta4l_wifi_glink_pending {
+	uint8_t frame[GTA4L_WIFI_GLINK_PENDING_BYTES];
+	uint32_t length;
+};
+
+struct gta4l_wifi_glink {
+	const struct gta4l_wifi_glink_io *io;
+	uint32_t desc_offset;
+	uint32_t tx_offset;
+	uint32_t tx_bytes;
+	uint32_t rx_offset;
+	uint32_t rx_bytes;
+	uint16_t lcid;
+	uint16_t rcid;
+	uint32_t features;
+	uint32_t next_local_id;
+	struct gta4l_wifi_glink_local_intent
+	    local[GTA4L_WIFI_GLINK_MAX_LOCAL_INTENTS];
+	size_t local_count;
+	struct gta4l_wifi_glink_remote_intent
+	    remote[GTA4L_WIFI_GLINK_MAX_REMOTE_INTENTS];
+	struct gta4l_wifi_glink_pending
+	    pending[GTA4L_WIFI_GLINK_MAX_PENDING];
+	size_t pending_count;
+	void (*data_cb)(void *context, const uint8_t *data, size_t length);
+	void *data_context;
+	uint32_t rx_messages;
+	uint32_t tx_messages;
+	uint32_t rx_data_bytes;
+	uint32_t rx_errors;
+	uint32_t tx_kicks;
+	uint32_t last_command;
+	uint8_t version_sent;
+	uint8_t remote_version_seen;
+	uint8_t version_acked;
+	uint8_t remote_open_seen;
+	uint8_t local_open_sent;
+	uint8_t open_ack_received;
+	uint8_t reserved;
+	uint8_t channel_up;
+	uint8_t failed;
+};
+
+int gta4l_wifi_glink_init(struct gta4l_wifi_glink *glink,
+    const struct gta4l_wifi_glink_io *io, uint32_t desc_offset,
+    uint32_t tx_offset, uint32_t tx_bytes, uint32_t rx_offset,
+    uint32_t rx_bytes);
+int gta4l_wifi_glink_config_intents(struct gta4l_wifi_glink *glink,
+    uint8_t *const *buffers, const uint32_t *sizes, size_t count);
+int gta4l_wifi_glink_start(struct gta4l_wifi_glink *glink);
+int gta4l_wifi_glink_send(struct gta4l_wifi_glink *glink,
+    const uint8_t *data, size_t length);
+int gta4l_wifi_glink_request_intent(struct gta4l_wifi_glink *glink,
+    uint32_t size);
+int gta4l_wifi_glink_poll(struct gta4l_wifi_glink *glink);
+
+struct gta4l_wifi_rmtfs_file {
+	char path[24];
+	uint8_t *data;
+	uint32_t bytes;
+};
+
+struct gta4l_wifi_rmtfs {
+	struct gta4l_wifi_rmtfs_file files[GTA4L_WIFI_RMTFS_MAX_FILES];
+	size_t file_count;
+	uint8_t *shared;
+	uint64_t shared_pa;
+	uint32_t shared_size;
+	uint32_t opened[GTA4L_WIFI_RMTFS_MAX_FILES];
+	uint32_t requests;
+	uint32_t errors;
+	uint32_t sectors_read;
+	uint32_t sectors_written;
+	uint16_t last_message_id;
+	uint16_t last_result;
+	uint16_t last_error;
+	uint32_t last_caller;
+};
+
+void gta4l_wifi_rmtfs_init(struct gta4l_wifi_rmtfs *rmtfs,
+    uint8_t *shared, uint64_t shared_pa, uint32_t shared_size);
+int gta4l_wifi_rmtfs_add_file(struct gta4l_wifi_rmtfs *rmtfs,
+    const char *path, uint8_t *data, uint32_t bytes);
+int gta4l_wifi_rmtfs_handle(struct gta4l_wifi_rmtfs *rmtfs,
+    const uint8_t *request, size_t length, uint8_t *response,
+    size_t capacity, size_t *response_length);
+
 
 #ifdef __cplusplus
 }

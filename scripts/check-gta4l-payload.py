@@ -50,6 +50,9 @@ DIAGNOSTIC_NAMES = {
     'emmc-block-1': 'gta4l-emmc-block=1',
     'emmc-block-3': 'gta4l-emmc-block=3',
     'emmc-block-3-scratch': 'gta4l-emmc-scratch=1',
+    'wifi-w1': 'gta4l-wifi=1',
+    'wifi-w2': 'gta4l-wifi=2',
+    'wifi-w3': 'gta4l-wifi=3',
 }
 
 # Derived from the name map so a new stage cannot be added to one list and

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Static and host tests for the gta4l WCN3990 Wi-Fi core and W1 probe.
+"""Static and host tests for the gta4l WCN3990 Wi-Fi core and W1/W2/W3 wiring.
 
 Compiles package/Gta4lWifiCore.c with scripts/test-gta4l-wifi-core.c under
 ASan/UBSan (clang), runs byte-level SMEM/SMP2P/RPM/GLINK/QRTR/QMI/WLFW/SMMU/
-SHA-256/SCM/PAS and fuzz tests, checks the firmware pin manifest and W0 audit
-document, and verifies the read-only W1 MPSS probe wiring. No kernel, image or
-device is touched.
+SHA-256/SCM/PAS/assign/GLINK-native/rmtfs and fuzz tests, checks the firmware
+pin manifest and W0 audit document, and verifies the W1 read-only probe, W2
+MPSS boot and W3 link wiring. No kernel, image or device is touched.
 """
 import argparse
 import re
@@ -21,6 +21,7 @@ CORE = ROOT / 'package' / 'Gta4lWifiCore.c'
 MPSS = ROOT / 'package' / 'Gta4lWifiMpss.c'
 EMMC = ROOT / 'package' / 'Gta4lEmmcBlock.cpp'
 TEST_C = ROOT / 'scripts' / 'test-gta4l-wifi-core.c'
+ADAPTER_TEST = ROOT / 'scripts' / 'test-gta4l-wifi-adapter.c'
 BUILD = ROOT / 'scripts' / 'build-gta4l-wifi.py'
 PATCH = ROOT / 'patches' / 'xnu' / 'gta4l-wifi-probe.patch'
 INVENTORY = ROOT / 'scripts' / 'inventory-gta4l-wifi-firmware.py'
@@ -67,6 +68,10 @@ def check_static():
             '#define GTA4L_WIFI_WLFW_CLIENT_ID 0x4b4e454cu',
             '#define GTA4L_WIFI_WLFW_BDF_DOWNLOAD_REQ 0x0025u',
             '#define GTA4L_WIFI_WLFW_WLAN_CFG_REQ 0x0023u',
+            '#define GTA4L_WIFI_SCM_MP_ASSIGN 0x16u',
+            '#define GTA4L_WIFI_VMID_MSS_MSA 15u',
+            '#define GTA4L_WIFI_GLINK_FIFO_BYTES 16384u',
+            '#define GTA4L_WIFI_RMTFS_SERVICE 14u',
             '#define GTA4L_WIFI_SMMU_PTE_AF (1ull << 10)',
             '#define GTA4L_WIFI_SMMU_PTE_ADDR_MASK 0x0000fffffffff000ull'):
         assert needle in header, needle
@@ -111,7 +116,19 @@ def check_static():
             'gta4l_wifi_scm_call_ok',
             'gta4l_wifi_smem_alloc_uncached',
             'gta4l_wifi_smp2p_build_outbound',
-            'gta4l_wifi_modem_pin_find'):
+            'gta4l_wifi_modem_pin_find',
+            'gta4l_wifi_glink_init',
+            'gta4l_wifi_glink_config_intents',
+            'gta4l_wifi_glink_start',
+            'gta4l_wifi_glink_send',
+            'gta4l_wifi_glink_request_intent',
+            'gta4l_wifi_glink_poll',
+            'gta4l_wifi_rmtfs_init',
+            'gta4l_wifi_rmtfs_add_file',
+            'gta4l_wifi_rmtfs_handle',
+            'gta4l_wifi_scm_assign_mem',
+            'gta4l_wifi_wlfw_cal_report',
+            'gta4l_wifi_wlfw_parse_msa_info'):
         assert needle in header and needle in core + header, needle
     for needle in (
             '#define GTA4L_WIFI_SMMU_REG_SMR(index)',
@@ -176,14 +193,22 @@ def check_static():
             'GTA4L_WIFI_SCM_INTERRUPTED',
             'smem status=', 'smmu-hdr', 'smmu-scan',
             'tz info-pil-supported', 'tz pas-supported',
-            'mode != 1u && mode != 2u', 'mode == 2u',
+            'mode != 1u && mode != 2u && mode != 3u', 'mode == 3u',
             'gta4l_wifi_probe_start'):
         assert needle in mpss, needle
     w2_marker = '/* ---- W2 MPSS boot: RPM votes, modem firmware and TZ PAS'
+    w3_marker = '/* ---- W3 MPSS GLINK / QRTR / rmtfs / WLFW service'
     assert w2_marker in mpss
+    assert w3_marker in mpss
     w1_code = mpss.split(w2_marker, 1)[0]
-    w2_code = mpss.split(w2_marker, 1)[1]
-    for label, code in (('W1', w1_code), ('W2', w2_code)):
+    w23_code = mpss.split(w2_marker, 1)[1]
+    w2_before_w3 = w23_code.split(w3_marker, 1)[0]
+    w3_and_run = w23_code.split(w3_marker, 1)[1]
+    run_marker = 'static void\nwp_run_w2(int with_w3)'
+    assert run_marker in w3_and_run
+    w3_code, run_tail = w3_and_run.split(run_marker, 1)
+    w2_code = w2_before_w3 + run_marker + run_tail
+    for label, code in (('W1', w1_code), ('W2', w2_code), ('W3', w3_code)):
         code = re.sub(r'/\*.*?\*/', '', code, flags=re.S)
         code = re.sub(r'//[^\n]*', '', code)
         for banned in ('0x003d3000', '3d3000', 'TCSR', 'tcsr',
@@ -237,6 +262,55 @@ def check_static():
     for banned in ('"apnhlos"', '"fsg"', '"fsc"', '"modemst1"',
                    '"modemst2"', '"persist"', '"RECOVERY"', '"EFS"'):
         assert banned not in w2_code, banned
+    # W3 layer: GLINK/QRTR/rmtfs/WLFW over the booted MPSS, with the rmtfs
+    # shared window assigned to HLOS+MSS and EFS/BDF read-only preloaded.
+    for needle in (
+            'IOMallocContiguous(WP_W3_RMTFS_SIZE, 4096u,',
+            'WP_W3_QRTR_TRACE_MAX',
+            'GTA4L_WIFI_GLINK_ITEM_DESC',
+            'GTA4L_WIFI_GLINK_ITEM_TX',
+            'GTA4L_WIFI_GLINK_ITEM_RX',
+            'gta4l_wifi_glink_init',
+            'gta4l_wifi_glink_config_intents',
+            'gta4l_wifi_glink_start',
+            'gta4l_wifi_glink_send',
+            'gta4l_wifi_glink_request_intent',
+            'gta4l_wifi_glink_poll',
+            'gta4l_wifi_rmtfs_init',
+            'gta4l_wifi_rmtfs_add_file',
+            'gta4l_wifi_rmtfs_handle',
+            'gta4l_wifi_scm_assign_mem',
+            'gta4l_wifi_wlfw_ind_register',
+            'gta4l_wifi_wlfw_host_cap',
+            'gta4l_wifi_wlfw_msa_info',
+            'gta4l_wifi_wlfw_msa_ready',
+            'gta4l_wifi_wlfw_parse_cap',
+            'gta4l_wifi_wlfw_bdf_download',
+            'gta4l_wifi_wlfw_cal_report',
+            'gta4l_wifi_wlfw_wlan_cfg',
+            'gta4l_wifi_wlfw_wlan_mode',
+            'gta4l_wifi_qrtr_build',
+            'gta4l_wifi_qrtr_parse',
+            'gta4l_wifi_qrtr_parse_server',
+            'gta4l_wifi_fat_read_pinned',
+            'wp_fw_read_cb',
+            'FlushPoC_DcacheRegion',
+            'w3-efs', 'w3-bdf', 'w3-assign', 'w3 glink-up',
+            'wlfw-mission', 'rmtfs op=', 'qrtr server'):
+        assert needle in w3_code, needle
+    for needle in ('"apnhlos"', '"fsg"', '"fsc"', '"modemst1"',
+                   '"modemst2"'):
+        assert needle in w3_code, needle
+    for banned in ('"RECOVERY"', '"EFS"', '"sec_efs"', '"persist"',
+                   '"misc"', 'gta4l_emmc_wifi_write',
+                   'WP_W3_RMTFS_BASE', '0x4a800000'):
+        assert banned not in w3_code, banned
+    assert 'qrtr_trace <= 48u' not in w3_code
+    assert 'WP_W3_QRTR_TRACE_MAX' in w3_code
+    assert 'GTA4L_WIFI_GLINK_MAX_PENDING' in header
+    assert 'GTA4L_WIFI_GLINK_POLL_MAX' in core
+    assert 'GTA4L_WIFI_TRACE' in mpss
+    assert 'gta4l_emmc_wifi_write' not in mpss
     # Raw eMMC firmware export is read-only and aligned.
     for needle in ('gta4l_emmc_wifi_ready', 'gta4l_emmc_wifi_read',
                    'firmwareRead'):
@@ -302,6 +376,77 @@ def check_binary(binary):
         raise SystemExit(f'pin manifest mismatch: {seen!r}')
 
 
+ADAPTER_STUBS = {
+    'sys/types.h': """#ifndef TEST_SYS_TYPES_H
+#define TEST_SYS_TYPES_H
+#include_next <sys/types.h>
+#include <stdint.h>
+typedef uintptr_t vm_offset_t;
+typedef size_t vm_size_t;
+typedef void *vm_map_t;
+typedef void *thread_t;
+typedef int wait_result_t;
+typedef int kern_return_t;
+typedef unsigned int boolean_t;
+#define KERN_SUCCESS 0
+#endif
+""",
+    'pexpert/pexpert.h': """#ifndef TEST_PEXPERT_H
+#define TEST_PEXPERT_H
+int PE_parse_boot_argn(const char *arg, void *value, int max_len);
+#endif
+""",
+    'machine/machine_routines.h': """#ifndef TEST_MACHINE_ROUTINES_H
+#define TEST_MACHINE_ROUTINES_H
+#endif
+""",
+    'kern/thread.h': """#ifndef TEST_KERN_THREAD_H
+#define TEST_KERN_THREAD_H
+#include <sys/types.h>
+thread_t current_thread(void);
+kern_return_t kernel_thread_start(void (*start)(void *, wait_result_t),
+    void *arg, thread_t *thread);
+void thread_deallocate(thread_t thread);
+#endif
+""",
+    'kern/debug.h': """#ifndef TEST_KERN_DEBUG_H
+#define TEST_KERN_DEBUG_H
+int kprintf(const char *format, ...);
+#endif
+""",
+    'kern/clock.h': """#ifndef TEST_KERN_CLOCK_H
+#define TEST_KERN_CLOCK_H
+#include <stdint.h>
+void clock_get_uptime(uint64_t *abstime);
+void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *nanoseconds);
+#endif
+""",
+}
+
+
+def check_adapter(scratch):
+    include = scratch / 'adapter-include'
+    for name, text in ADAPTER_STUBS.items():
+        path = include / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    binary = scratch / 'test-wifi-adapter'
+    command = ['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
+               '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
+               '-I', str(include), '-I', str(ROOT / 'package'),
+               str(CORE), str(ADAPTER_TEST), '-o', str(binary)]
+    result = run(command)
+    if result.returncode != 0:
+        raise SystemExit('adapter compile failed:\n' + result.stdout +
+                         result.stderr)
+    result = run([str(binary)])
+    if result.returncode != 0:
+        raise SystemExit(result.stdout + result.stderr)
+    if not re.search(r'^PASS gta4l wifi adapter \(\d+ checks\)$',
+                     result.stdout, flags=re.M):
+        raise SystemExit('unexpected adapter test output: ' + result.stdout)
+
+
 def check_inventory(scratch):
     plain = scratch / 'plain'
     plain.mkdir()
@@ -327,8 +472,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--require', action='store_true')
     args = parser.parse_args()
-    inputs = [HEADER, CORE, MPSS, TEST_C, BUILD, PATCH, INVENTORY, AUDIT,
-              PLAN, BOARD, DEFCONFIG, DEFAULTS, *SERIES18, *SERIES17]
+    inputs = [HEADER, CORE, MPSS, TEST_C, ADAPTER_TEST, BUILD, PATCH,
+              INVENTORY, AUDIT, PLAN, BOARD, DEFCONFIG, DEFAULTS,
+              *SERIES18, *SERIES17]
     for path in inputs:
         if not path.is_file():
             if args.require:
@@ -348,9 +494,10 @@ def main():
         if result.returncode != 0:
             raise SystemExit('compile failed:\n' + result.stdout + result.stderr)
         check_binary(binary)
+        check_adapter(scratch)
         check_inventory(scratch)
-    print('PASS gta4l wifi host core + W1 probe wiring (static, ASan/UBSan '
-          'wire tests, fuzz, pins, audit, inventory)')
+    print('PASS gta4l wifi host core + W1/W2/W3 wiring (static, ASan/UBSan '
+          'wire and adapter tests, fuzz, pins, audit, inventory)')
 
 
 if __name__ == '__main__':

@@ -115,7 +115,7 @@ for a trace boot. The volatile T3a image in `docs/building.md` section 6 adds
 | `gta4l-emmc-gpt-line=1` | With `gta4l-emmc-block=3 gta4l-emmc-windows=1`: discover `userdata` from the verified GPT, then leave the windows path without a panic. The Novatek panic line carries `gpt=<first>+<blocks> v=<0|1>`, so one boot reports both diagnostics |
 | `gta4l-touch-nt=1` | Bring up the Novatek NT36523, identify it and panic with `gta4l nt: st=... id=... match=... parts=... fw=... frame=...`; then downloads, boots the selected panel image and reads one frame. Diagnostic only; see [touch.md](touch.md#novatek-nt36523-first-stage) |
 | `gta4l-touch-nt-hid=1` | Run the Novatek driver instead: download, boot, poll the event buffer and publish contacts through the HID ring. Takes the panel image from the firmware container the installer wrote, or from `out/gta4l/firmware-novatek/` in an embedded build; uses the default-on `gta4l-touch-hid` |
-| `gta4l-wifi=1\|2` | 18.7.12 diagnostic only, off by default: `1` runs the read-only SMEM/SMMU/TZ probe; `2` adds RPM-GLINK votes, read-only `modem` firmware load, TZ PAS MPSS boot and SMP2P ready poll |
+| `gta4l-wifi=1\|2\|3` | 18.7.12 diagnostic only, off by default: `1` runs the read-only SMEM/SMMU/TZ probe; `2` adds RPM-GLINK votes, read-only `modem` firmware load, TZ PAS MPSS boot and SMP2P ready poll; `3` adds GLINK/QRTR, RAM-only `rmtfs` with read-only EFS/BDF preload and the WLFW QMI mission-mode handshake |
 
 The 17.7.11 `board.toml` command line still carries its explicit hardware
 switches; the 18.7.12 command line carries only system policy, while confirmed

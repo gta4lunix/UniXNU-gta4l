@@ -170,8 +170,13 @@ Implemented in W2 (host-verified, 18-only diagnostic):
 - `package/Gta4lEmmcBlock.cpp` exports a read-only `gta4l_emmc_wifi_ready()` / `gta4l_emmc_wifi_read(firstSector, sectors, dst)` firmware reader used only by the W2 path; no write export exists.
 - `package/Gta4lWifiMpss.c` (`gta4l-wifi=2`) maps SMEM and the 105 MiB `0x4ab00000..0x51400000` modem window, issues RPM-GLINK XO/CX/LDOA votes, initializes SMP2P outbound item 428, loads all 29 ELF segments (25 file-backed verified against pinned SHA-256, 4 BSS-only zeroed), cleans the D-cache and calls TZ PAS `init_image(4)`, `mem_setup(4, 0x4ab00000, 0x6900000)` and `auth_and_reset(4)`, then polls SMP2P inbound item 435 for MPSS ready.
 
-Still to add for W3+:
-- `package/Gta4lWifiMpss.c`: MLINK/QRTR/QMI transport with `rmtfs` RAM buffer, WLFW handshake, `qsmmu-v500` stage-1 context bank setup, WCN3990 CE/HTC/WMI/HTT worker (`nw_wifi_*`).
+Implemented in W3 (host-verified, 18-only diagnostic; hardware run pending):
+- `package/Gta4lWifiCore.{h,c}` adds SCM memory assignment, GLINK-native transport with channel-ID validation, ordered control-reply retry and bounded polling, QRTR v1 framing, the `rmtfs` service and WLFW QMI request/response helpers.
+- `package/Gta4lWifiMpss.c` (`gta4l-wifi=3`) preloads read-only EFS and BDF data, owns a 2 MiB contiguous `rmtfs` RAM window assigned to HLOS+MSS with cache maintenance, serves GLINK/QRTR/`rmtfs` while running the WLFW `IND_REGISTER` through `WLAN_MODE` mission sequence with monotonic deadlines, and keeps serving after mission completion.
+- `scripts/test-gta4l-wifi.py` runs the 1,479-check ASan/UBSan core suite plus 26 adapter regressions (`scripts/test-gta4l-wifi-adapter.c`) covering FIFO queue order, trace caps, backpressure retry, false-success rejection, timeouts and service lifetime; the host preflight gates pass on a rebuilt W3 image.
+
+Still to add for W4+:
+- `package/Gta4lWifiMpss.c`: `qsmmu-v500` stage-1 context bank setup and WCN3990 CE/HTC/WMI-TLV/HTT worker (`nw_wifi_*`).
 - `package/Gta4lWifiNet.cpp`: `IO80211Controller` / `IONetworkController` / Apple80211 / `en0` / BPF adapter (`22H390` ABI).
 
 ### Stage W0 — Read-Only Firmware, Partition & `22H390` ABI Inventory (Host + 1 TWRP RO Pass)
@@ -209,6 +214,7 @@ Still to add for W3+:
 - **Exit criterion:** `smp2p-mpss` inbound (`435`) raises `ready` and `handover` without `err-fatal` or watchdog expiry (`SPI 307`).
 
 ### Stage W3 — GLINK + QRTR + RAM-Backed `rmtfs` + WLFW QMI (`gta4l-wifi=3`)
+- **Status:** Implemented and host-verified (1,479 core checks, 26 adapter regressions, static gates and all 16 host preflight gates on the rebuilt image). Not yet flashed or booted: the tablet was not enumerated after the earlier W3 diagnostic run, so the hardware exit criterion remains open.
 - **Actions:**
   1. Bring up `glink-mpss` (`IPCRTR`, `apcs_glb` ch `12`, SPI `68`, SMEM `478`/`479`/`480`) and QRTR v1 mux/routing.
   2. Allocate a 2 MiB contiguous `rmtfs` buffer below `0x80000000`, `hyp_assign` it to `VMID_MSS_MSA`, preload `fsg`/`modemst1`/`modemst2` read-only from eMMC, and serve QMI `rmtfs` service `14` (keeping any modem EFS writes strictly in RAM — never touch eMMC writes). Add minimal `tqftpserv`/`pd-mapper` only if W0/W2 logs show MPSS blocking on them.
