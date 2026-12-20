@@ -34,11 +34,12 @@ if is18:
     keys = [argument.split("=", 1)[0] for argument in args]
     if len(set(keys)) != len(keys):
         raise SystemExit(f"{source}: duplicate default argument keys")
-    if "gta4l-cpufreq=1" not in args:
-        raise SystemExit(f"{source}: gta4l-cpufreq=1 must stay in effect")
-    if any(argument.split("=", 1)[0] in ("gta4l-log", "gta4l-data-persist")
-           for argument in args):
-        raise SystemExit(f"{source}: gta4l-log and gta4l-data-persist stay on the command line")
+    if any(argument.split("=", 1)[0] in
+           ("gta4l-cpufreq", "gta4l-log", "gta4l-data-persist",
+            "gta4l-boot-logo") for argument in args):
+        raise SystemExit(
+            f"{source}: confirmed hardware defaults live in code; "
+            "gta4l-log, gta4l-data-persist and gta4l-boot-logo stay on the command line")
 line = " ".join(args)
 if len(line) > 1000:
     raise SystemExit(f"boot-argument defaults are {len(line)} bytes; limit is 1000")

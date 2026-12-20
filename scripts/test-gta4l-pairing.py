@@ -4,7 +4,7 @@
 
 Covers the ADT identity a Mac looks up in MobileDevice's device map (chip-id
 from [payload.adt], board-id and security-domain from /chosen), the lock state
-default (aks-sls=3), the one-fsid statfs patch and the 18 prelink roots for
+default (aks-sls=3, hardcoded in Gta4lKeyStoreProbe.cpp), the one-fsid statfs patch and the 18 prelink roots for
 IOUSBDeviceFamily and AppleUSBDeviceMux. No kernel or device is touched.
 """
 import argparse
@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BOARD = ROOT / 'board.toml'
 DEFAULTS = ROOT / 'configs' / 'gta4l_18_bootargs'
 PATCH = ROOT / 'patches' / 'xnu' / 'gta4l-union-statfs-fsid.patch'
+PATCH18 = ROOT / 'patches' / 'xnu-11417' / 'gta4l-union-one-volume.patch'
 SERIES = [ROOT / 'patches' / 'xnu' / 'series-18',
           ROOT / 'patches' / 'xnu' / 'series-18-core']
 SERIES17 = [ROOT / 'patches' / 'xnu' / 'series']
@@ -27,7 +28,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--require', action='store_true')
     args = parser.parse_args()
-    for path in (BOARD, DEFAULTS, PATCH, *SERIES, *SERIES17):
+    for path in (BOARD, DEFAULTS, PATCH, PATCH18, *SERIES, *SERIES17):
         if not path.is_file():
             if args.require:
                 raise SystemExit(f'missing input: {path}')
@@ -43,7 +44,11 @@ def main():
     o18chosen = o18['adt']['chosen']['u32']
     assert o18chosen['board-id'] == 28 and o18chosen['security-domain'] == 1, o18chosen
     defaults = [line.split('#', 1)[0].strip() for line in DEFAULTS.read_text().splitlines()]
-    assert 'aks-sls=3' in defaults and any(x.startswith('aks-sls=') for x in defaults)
+    assert not any(x.startswith(('aks=', 'aks-sls=', 'offline-key-events='))
+                   for x in defaults), 'keystore defaults are hardcoded in code'
+    keystore = (ROOT / 'package' / 'Gta4lKeyStoreProbe.cpp').read_text()
+    assert 'unsigned value = 1;' in keystore and 'unsigned value = 3;' in keystore
+    assert 'unsigned enabled = 1, state = 1, original = 0;' in keystore
     cmd17 = board['payload']['kernel_args']
     assert 'aks-sls=3' in cmd17
     assert any(x.startswith('disable-jobs=') and 'com.apple.fairplayd.A2' in x
@@ -68,11 +73,16 @@ def main():
     patch = PATCH.read_text()
     assert 'sfs->f_fsid = mp->mnt_vnodecovered->v_mount->mnt_vfsstat.f_fsid;' in patch
     assert 'MNT_UNION' in patch and 'MNT_ROOTFS' in patch
+    patch18 = PATCH18.read_text()
+    assert 'native_union_identity' in patch18
+    assert 'native_apps_view_mount' in patch18 and 'mp == native_apps_view_mount' in patch18
+    assert 'MNT_UNION' in patch18 and 'MNT_ROOTFS' in patch18
     for series in SERIES:
         lines = series.read_text().splitlines()
-        assert 'device:patches/xnu/gta4l-union-statfs-fsid.patch' in lines, series.name
+        assert 'device:patches/xnu-11417/gta4l-union-one-volume.patch' in lines, series.name
+        assert 'device:patches/xnu/gta4l-union-statfs-fsid.patch' not in lines, series.name
         assert lines[-1].endswith('gta4l-usb.patch'), f'{series.name}: USB patch must be last'
-        assert lines.index('device:patches/xnu/gta4l-union-statfs-fsid.patch') < lines.index(
+        assert lines.index('device:patches/xnu-11417/gta4l-union-one-volume.patch') < lines.index(
             'device:patches/xnu/gta4l-reset.patch'), series.name
     for series in SERIES17:
         lines = [l for l in series.read_text().splitlines()

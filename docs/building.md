@@ -175,6 +175,53 @@ header; without it the splash compiles to a stub and normal boot is
 unchanged. The 17.7.11 and 18.7.12 kernel archives and defconfigs remain
 distinct.
 
+### 2b. 18.7.12 seven-app visibility
+
+The 18.7.12 kernel copies only the selected removable system apps from the
+OS volume's `/private/var/staged_system_apps` into Data before `launchd`
+starts. The selected Apple bundles are App Store, Camera, Files, Safari,
+Messages, Photos and Voice Memos. Compass is not shipped by iPadOS 18 on iPad
+and is intentionally not included; no third-party app, payload addon or
+extra trust-cache entry is added by this board. Every boot mounts the SystemOS
+cryptex view at `/System/Cryptexes/OS` (the same read-only binds used for
+WebKit) before `launchd`, then overlays the Data
+`/private/var/staged_system_apps` directory read-only and root-owned over
+`/Applications` with a bindfs union. `lsd` scans `/Applications` but never
+`/private/var/staged_system_apps`, so the overlay exposes the real bundles
+alongside the sealed system apps; stale LaunchServices caches are removed
+once so `lsd` rebuilds with both the cryptex view and the staged apps visible
+under `/Applications`. The kernel reports that overlay mount as part of the
+root union volume, so `lsd` does not treat `/Applications` as an ephemeral
+container and drop its records on the next boot. Bindfs also reports the
+mountpoint component (`Applications`) as its root directory's `ATTR_CMN_NAME`;
+iPadOS 18.7 `realpath()` combines that name with the `getattrlist` device id,
+and the backing directory name would make it resolve to
+`/staged_system_apps/...`. It also binds an empty read-only directory over
+`/System/Library/AppPlaceholders`, so the placeholder scan cannot replace the
+real app records.
+
+Both 18 kernel series apply `patches/xnu-11417/gta4l-union-one-volume.patch`
+instead of the one-sided `gta4l-union-statfs-fsid.patch` (kept by the 17
+series): the SystemOS union at `/` reports one device/fsid across `getfsstat`,
+`statfs`, `stat`, `getattrlist` and `getattrlistbulk`, with the covered root
+mount omitted from the fsid list, so CoreServices can resolve the volumes of
+both upper and lower files. If a diagnostic run left
+`/private/var/staged_system_apps.off`, the kernel restores that directory on
+each boot before the overlay.
+
+`gta4l-staged-apps.patch` is in both 18 kernel series and not in the 17
+series. The 18 boot argument `staged-apps=1` stays in
+`configs/gta4l_18_bootargs`. `GTA4L-APPS:` in the boot log reports the copy
+counts, LaunchServices-store drops, cryptex mount stage, `/Applications`
+overlay status and hidden AppPlaceholders status; `GTA4L-UNION:` and
+`GTA4L-LSIDS:` report the effective union fsid and the resolved paths,
+including `/Applications/AppStore.app` (reported under the root union) and
+`/Applications/Preferences.app`. The app copy happens once
+(`/private/var/db/.gta4l-apps-18-v1`) and the store rebuild happens once
+(`/private/var/db/.gta4l-apps-18-ls-v7`), both persisting in Data while the
+cryptex view, `/Applications` union and empty AppPlaceholders bind are mounted
+on every boot.
+
 ## 3. Board inputs
 
 The kernel archive builders read these files from the ignored `out/gta4l/`

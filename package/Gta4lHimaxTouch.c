@@ -1107,19 +1107,11 @@ gta4l_himax_read_info(uint32_t *panel, uint32_t *fw, uint32_t *cid,
 void
 gta4l_himax_preflight(void)
 {
-	int value = 0;
-	int tokens;
+	int value = 1;
 	int parsed;
 
-	tokens = 0;
-	if (PE_parse_boot_argn(GTA4L_HIMAX_ARG, &value, sizeof(value))) {
-		tokens = 1;
-	}
-	if (tokens == 0) {
-		gta4l_touch_enabled = 0u;
-		return;
-	}
-	if (value != 1) {
+	parsed = PE_parse_boot_argn(GTA4L_HIMAX_ARG, &value, sizeof(value));
+	if (parsed && (value != 1)) {
 		IOLog("GTA4L-HIMAX: %s must be 1, touch stays off\n",
 		    GTA4L_HIMAX_ARG);
 		gta4l_touch_enabled = 0u;
@@ -1132,24 +1124,18 @@ gta4l_himax_preflight(void)
 	if (parsed && ((value == 1) || (value == 3))) {
 		gta4l_touch_mode = (uint32_t)value;
 	}
-	value = 0;
+	value = 1;
 	parsed = PE_parse_boot_argn(GTA4L_HIMAX_HID_ARG, &value,
 	    sizeof(value));
-	if (parsed && (value == 1)) {
-		gta4l_touch_hid = 1u;
-	}
-	value = 0;
+	gta4l_touch_hid = (parsed && (value == 0)) ? 0u : 1u;
+	value = 1;
 	parsed = PE_parse_boot_argn(GTA4L_HIMAX_POLL_ARG, &value,
 	    sizeof(value));
-	if (parsed && (value == 1)) {
-		gta4l_touch_poll = 1u;
-	}
-	value = 0;
+	gta4l_touch_poll = (parsed && (value == 0)) ? 0u : 1u;
+	value = 1;
 	parsed = PE_parse_boot_argn(GTA4L_HIMAX_RESET_ARG, &value,
 	    sizeof(value));
-	if (parsed && (value == 1)) {
-		gta4l_touch_reset_gpio = 1u;
-	}
+	gta4l_touch_reset_gpio = (parsed && (value == 0)) ? 0u : 1u;
 	gta4l_himax.spi_mode = gta4l_touch_mode;
 	gta4l_himax.hid_requested = gta4l_touch_hid;
 }

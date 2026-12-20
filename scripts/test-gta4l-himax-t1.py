@@ -418,11 +418,11 @@ def structural(texts):
     if 'himax_reg_write32(bus, HIMAX_ADDR_SYSTEM_RESET' in glue:
         bad.append('board-writes-chip')
 
-    # HID is compiled but off by default.
+    # HID defaults on in code; =0 opts out on the command line.
     if 'static uint32_t gta4l_touch_hid;' not in glue:
         bad.append('hid-default-missing')
-    if 'gta4l_touch_hid = 1u;' not in glue:
-        bad.append('hid-arg-missing')
+    if 'gta4l_touch_hid = (parsed && (value == 0)) ? 0u : 1u;' not in glue:
+        bad.append('hid-default-missing')
 
     return bad
 

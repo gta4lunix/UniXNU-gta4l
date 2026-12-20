@@ -75,7 +75,9 @@ def validate(header_text, source_text):
 
     assert 'GTA4L-HANDOFF OK' in source_text
     assert 'panic(' in code
-    assert 'kprintf' not in code
+    for line in source_text.splitlines():
+        if 'kprintf' in line:
+            assert 'GTA4L-BTN' in line, line
 
 
 def main():

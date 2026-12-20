@@ -11,6 +11,12 @@ Up produces a screenshot, and Power+Volume Down opens the shutdown prompt.
 The volume-only HUD is unavailable because the port has no audio service.
 Long-press power and touch coexistence remain `[U]`.
 
+**Current regression:** on the later iPadOS 18.7.12 Gen 149+ staged-app boots,
+Power and both volume buttons do not respond in iPadOS while they work in
+TWRP. The earlier report-2 verification above stands for its images; the
+cause of the current loss (PM6125 poll state versus report-2 delivery) is
+`[U]` and blocks merging the seven-app change.
+
 Markers: `[S]` read in a pinned source, DT or disassembly; `[C]` conclusion
 from `[S]` with its condition stated; `[H]` confirmed on hardware (the SPMI
 status read and one press/release per key); `[U]` unresolved.

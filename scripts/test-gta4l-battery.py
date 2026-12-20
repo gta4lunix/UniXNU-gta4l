@@ -327,8 +327,11 @@ def main():
     assert 'build/gta4l-battery/libGta4lBattery.a' in DEFCONFIG17.read_text()
     defaults = [line.split('#', 1)[0].strip()
                 for line in DEFAULTS.read_text().splitlines()]
-    assert 'gta4l-chg-persist=1' in defaults
+    assert not any(x.startswith('gta4l-chg-persist') for x in defaults)
     assert 'gta4l-battery=0' not in defaults
+    # Persistence defaults on in code; 17 keeps its explicit 972-byte line.
+    assert 'int persist = 1;' in main_c and 'persist = 1;' in main_c
+    assert 'int persist = 0;' not in main_c
     cmd17 = board['payload']['kernel_args']
     assert 'gta4l-chg-persist=1' in cmd17
     assert 'gta4l-battery=0' not in cmd17

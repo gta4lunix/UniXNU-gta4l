@@ -4,8 +4,9 @@
  *
  * A background kernel thread samples PMI632 (SPMI USID 2) through the SPMI v5
  * observer: QGauge voltage/current/presence, SMB5 charger status, USBIN
- * presence and Type-C sink status. With gta4l-chg-persist=1 (Rung B3a)
- * it also writes two allowlisted PMI632 registers through single-APID
+ * presence and Type-C sink status. The Rung B3a persistence keeper is on by
+ * default (gta4l-chg-persist=0 restores read-only); it writes two allowlisted
+ * PMI632 registers through single-APID
  * SPMI v5 channel pages: the watchdog pet (0x1643) and the charge-enable
  * command (0x1042) for stage-7 recovery. No other PMIC writes are made.
  * The QGauge model produces a Gta4lBattery IOPMPowerSource update.
@@ -475,7 +476,7 @@ batt_thread(void *arg, wait_result_t wait_result)
 	struct gta4l_battery_inputs in;
 	struct gta4l_persist_decision persist_decision;
 	int enabled = 1;
-	int persist = 0;
+	int persist = 1;
 	uint32_t last_logged = 0xffffffffu;
 	int last_u8_ext = -1;
 	int last_u8_stage = -1;
@@ -494,7 +495,7 @@ batt_thread(void *arg, wait_result_t wait_result)
 	if (PE_parse_boot_argn(GTA4L_BATTERY_PERSIST_ARG, &persist,
 	    sizeof(persist)) && persist != 0 && persist != 1) {
 		kprintf("GTA4L-BATT persist=%d unsupported\n", persist);
-		persist = 0;
+		persist = 1;
 	}
 	kprintf("GTA4L-BATT persist=%d\n", persist);
 	gta4l_battery_state_init(&state);

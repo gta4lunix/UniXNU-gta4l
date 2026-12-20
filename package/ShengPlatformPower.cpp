@@ -2,8 +2,9 @@
 // Adapted for gta4l from xVanTuring/UniXNU-tb128fu
 // package/ShengPlatformPower.cpp at commit a9c3863dedbee6f319bff16d3b609ec6cef409bf.
 // The upstream repository is BSD-2-Clause-Patent; this file keeps its MIT notice.
-// Board-side original PMGR ABI qualification. Default off. Modes: 1 releases
-// unpublished objects, 2 publishes the original nub, 3 tests power refusal.
+// Board-side original PMGR ABI qualification. Default mode 2 (sheng-pmgr=0
+// disables). Modes: 1 releases unpublished objects, 2 publishes the original
+// nub, 3 tests power refusal.
 // No clocks, sleep, reset or secondary-CPU success is advertised.
 #include "OriginalPMGRABI.h"
 #include <IOKit/IOLib.h>
@@ -70,8 +71,8 @@ static const OSMetaClass *lookup(const char *text)
 
 extern "C" void sheng_pmgr_run(void)
 {
-  unsigned mode = 0;
-  if (!PE_parse_boot_argn("sheng-pmgr", &mode, sizeof(mode)) || !mode) return;
+  unsigned mode = 2;
+  if (PE_parse_boot_argn("sheng-pmgr", &mode, sizeof(mode)) && !mode) return;
   sheng_pmgr_observation[15] = mode;
   sheng_pmgr_observation[1] = static_cast<uint32_t>(kIOReturnError);
   if (mode > 3 || sheng_pmgr_observation[0]) { sheng_pmgr_checkpoint(); return; }

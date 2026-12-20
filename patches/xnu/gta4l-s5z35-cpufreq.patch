@@ -93,10 +93,10 @@
 +void
 +gta4l_cpufreq_init(void)
 +{
-+	uint32_t mode = 0;
++	uint32_t mode = 1;
 +
-+	if (!PE_parse_boot_argn("gta4l-cpufreq", &mode, sizeof(mode)) ||
-+	    (mode != 1U)) {
++	if (PE_parse_boot_argn("gta4l-cpufreq", &mode, sizeof(mode)) &&
++	    (mode == 0U)) {
 +		return;
 +	}
 +	for (uint32_t d = 0; d < GTA4L_EPSS_DOMAINS; d++) {

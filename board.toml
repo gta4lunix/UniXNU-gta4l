@@ -348,11 +348,11 @@ boot_partition_bytes = 100663296
 # 22H390 parity pass: the 17 owner userspace path and CPU services are in;
 # the ABI-bound archives stay out until their 22H390 bindings are measured.
 [os_overrides."ipados-18.7.12-22H390".payload]
-# Board-stable arguments live in configs/gta4l_18_bootargs and are compiled
-# into the kernel; PE_parse_boot_argn falls back to them when a key is absent
-# from the command line (the command line wins, key=0 opts out). Only the
-# diagnostic/toggle keys stay explicit here, keeping the 1000-byte line free
-# for diagnostic and probe arguments.
+# Board-stable system routing lives in configs/gta4l_18_bootargs and is
+# compiled into the kernel; PE_parse_boot_argn falls back to it when a key is
+# absent from the command line (the command line wins, key=0 opts out).
+# Confirmed gta4l hardware services default on in their drivers, and boot
+# arguments are reserved for system policy plus diagnostic/logging controls.
 kernel_args = [
   "serial=0",
   # The firmware boot menu and DarwinBoot draw their splash only when this

@@ -170,9 +170,11 @@ def main():
     controls = [
         ('rearm-before-write', 'exec', [
             ('\tarmcpu_clock_rearm = 1;\n', ''),
-            ('\tif (!PE_parse_boot_argn("gta4l-cpufreq", &mode, sizeof(mode))',
+            ('\tfor (uint32_t d = 0; d < GTA4L_EPSS_DOMAINS; d++) {\n'
+             '\t\tvm_offset_t base;',
              '\tarmcpu_clock_rearm = 1;\n'
-             '\tif (!PE_parse_boot_argn("gta4l-cpufreq", &mode, sizeof(mode))'),
+             '\tfor (uint32_t d = 0; d < GTA4L_EPSS_DOMAINS; d++) {\n'
+             '\t\tvm_offset_t base;'),
         ]),
         ('line-offset', 'exec', [('\t\t\twritten += line1;\n', '')]),
         ('sample-ungated', 'armcpu', [

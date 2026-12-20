@@ -479,14 +479,14 @@ r1_thread(void *arg, wait_result_t wait_result)
 void
 gta4l_reset_start(void)
 {
-	int enabled = 0;
+	int enabled = 1;
 	thread_t thread;
 
 	if (r1_started) {
 		return;
 	}
-	if (!PE_parse_boot_argn(GTA4L_RESET_ARG, &enabled, sizeof(enabled)) ||
-	    enabled != 1) {
+	if (PE_parse_boot_argn(GTA4L_RESET_ARG, &enabled, sizeof(enabled)) &&
+	    enabled == 0) {
 		return;
 	}
 	r1_started = 1;

@@ -2616,6 +2616,39 @@ Gta4lEmmcBlock::start(IOService *provider)
 	if ((runcacheParsed == 0) && (runcacheTokens != 0)) {
 		runcacheValue = -1;
 	}
+#ifndef GTA4L_EMMC_BLOCK_HOST_TEST
+	/* The normal boot no longer spells out the verified-root preset in boot
+	 * arguments; an explicit gta4l-emmc-block token still selects any
+	 * diagnostic rung or 0 disables the driver. */
+	if ((blockTokens == 0) && (probeTokens == 0) &&
+	    (conflictTokens == 0) && (partobsTokens == 0) &&
+	    (partcmpTokens == 0) && (partreadTokens == 0) &&
+	    (deblockTokens == 0) && (breakupTokens == 0) &&
+	    (sweepTokens == 0) && (consumeTokens == 0) &&
+	    (widthTokens == 0) && (widthholdTokens == 0) &&
+	    (widthpubTokens == 0) && (speedTokens == 0) &&
+	    (bulkTokens == 0) && (dmaTokens == 0) &&
+	    (liveTokens == 0) && (slowTokens == 0) &&
+	    (windowsTokens == 0) && (verifyTokens == 0) &&
+	    (rootTokens == 0) && (vreadTokens == 0) &&
+	    (runcacheTokens == 0)) {
+		blockTokens = 1;
+		value = GTA4L_EMMC_BLOCK_MODE_REPORT_CHUNKED;
+		parsed = 1;
+		windowsTokens = 1;
+		windowsValue = 1;
+		windowsParsed = 1;
+		verifyTokens = 1;
+		verifyValue = 1;
+		verifyParsed = 1;
+		dmaTokens = 1;
+		dmaValue = GTA4L_EMMC_BLOCK_DMA_ON;
+		dmaParsed = 1;
+		rootTokens = 1;
+		rootValue = GTA4L_EMMC_BLOCK_ROOT_ON;
+		rootParsed = 1;
+	}
+#endif
 	mode = gta4l_emmc_block_mode_select(blockTokens != 0, value,
 	    probeTokens != 0, conflictTokens != 0, blockTokens > 1u);
 	if (mode == GTA4L_EMMC_BLOCK_SELECT_INERT) {
@@ -3868,10 +3901,10 @@ Gta4lEmmcBlock::start(IOService *provider)
 
 	if ((speedMode || bulkMode || windowsMode) && !slowMode &&
 	    (host.bus_width == GTA4L_EMMC_EXT_CSD_BUS_WIDTH_8)) {
-		uint32_t ddr52 = 0u;
+		uint32_t ddr52 = 2u;
 
-		/* Opt-in: 1 = bounded test that returns to SDR, 2 = keep DDR.
-		 * A failed attempt can never break a normal boot. */
+		/* Default keep DDR52; 1 = bounded test that returns to SDR,
+		 * 0 = leave SDR. A failed attempt can never break a normal boot. */
 		(void)PE_parse_boot_argn("gta4l-emmc-ddr52", &ddr52,
 		    sizeof(ddr52));
 		if ((ddr52 == 1u) || (ddr52 == 2u)) {

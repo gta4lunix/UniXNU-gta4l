@@ -23,9 +23,10 @@ booted.
 | Storage | Native SDHCI v5 eMMC driver. OS and SystemOS are read from userdata through VerifiedRoot-signed windows (~27 MB/s). Persistent Data is opt-in and still slow; the store has a full read-back/audit path and the log window is gated for both profiles |
 | Display | Legacy GOP framebuffer at `0x5c000000`, 1200×2000, with AppleARMBacklight brightness and panel power control. No GPU; 18.7.12 first frame is ~4:10–4:25 in the Gen 137–141 boots (one 307 s outlier) |
 | Touch | Himax HX83102E over QUP SE0 SPI, zero-flash firmware upload, polled events, HID digitizer. Taps land exactly; gestures work |
-| Buttons and recovery | Power/Volume HID report 2 chords work. The R1 button sequence (Volume Up tap, Volume Down tap, hold Power 3 s) and lockdownd `EnterRecovery` reach TWRP through the PMIC PON/IMEM/PSCI reset path on 18.7.12; 17.7.11 reset is statically built only |
+| Buttons and recovery | Power/Volume HID report 2 chords were verified on earlier 18.7.12 images (Power lock/wake, screenshot and shutdown chords), but on the current Gen 149+ boots Power and both volume buttons do not respond in iPadOS while they work in TWRP; diagnosis is open and a merge blocker. The R1 button sequence (Volume Up tap, Volume Down tap, hold Power 3 s) and lockdownd `EnterRecovery` reach TWRP through the PMIC PON/IMEM/PSCI reset path on 18.7.12; 17.7.11 reset is statically built only |
 | Battery and charging | 18.7.12 publishes a PMI632 QGauge `IOPMPowerSource` service and runs the B3a charger watchdog keeper (USB-A DCP/QC2.0 verified; USB-C to USB-C PD not detected). 17.7.11 has the same sources wired and built but not booted |
 | USB | 18.7.12 native Apple USB device stack enumerates as `05ac:12ab`, `usbmuxd`/lockdownd pairing validates and Trust persists across boots; `EnterRecovery` returns to TWRP. U2 CDC-ACM (`1209:0001`, serial `gta4l-u2`) provides `ping` and `reboot.recovery`. 17.7.11 has the 21H461 ABI port built and gated only |
+| Apps | 18.7.12 copies App Store, Camera, Files, Safari, Messages, Photos and Voice Memos from the OS `staged_system_apps` into Data before launchd on first boot, then overlays the Data staged apps read-only over `/Applications` every boot so LaunchServices scans the real bundles. Gen 149 verified the seven apps on the home screen and across two reboots; the overlay reports the root union identity, uses the bindfs mountpoint name (`Applications`) for `realpath`, and hides the empty AppPlaceholders scan. Compass is not shipped on iPadOS and is omitted. No third-party app addon or extra trust entry is part of this change |
 | Not done | GPU, Wi-Fi, Bluetooth, audio, cellular, thermal limits, sleep/resume and USB host/NCM; eMMC write performance is not qualified; 17.7.11 U4 USB, battery/charging and reset need hardware qualification |
 
 See [docs/ipados-18.7.12-migration-plan.md](docs/ipados-18.7.12-migration-plan.md)
@@ -85,13 +86,28 @@ and the host tests.
 `scripts/package.sh` is the verbatim UniXNU template. `board.toml` sets an
 80 MiB payload that fits the 100,663,296-byte BOOT partition; the 18.7.12
 profile keeps `gta4l-boot-logo=1` on its explicit command line and compiles
-40 defaults (824 B), while 17.7.11 keeps explicit arguments only. The latest
-18.7.12 image, Gen 141 (`b89798bc…`), was flashed BOOT-only with full readback
-and booted to a first frame at 250.86 s (log generation 138, 0 missing/torn
-blocks). The 17.7.11 Gen 140 build (`85603d95…` kernel, `8efdefc1…` payload,
-`e0d2e852…` BOOT) is built and gated but not flashed. The diagnostic builder
-in docs/building.md remains the path for diagnostic personalities and the
-volatile T3a image.
+10 shared system-routing defaults (246 B), while confirmed hardware services
+default on in their drivers and 17.7.11 keeps explicit arguments only. The
+default-on validation image (`boot-18-defaults.img`, log generation 157)
+resolves the 18.7.12 button regression and verifies the default-on hardware
+services; Gen 149
+(`d769ce5f…`; kernel `022da6e5…`, payload `135e1fe6…`) was the third and
+final planned BOOT-only flash with full readback (post full p69 `bdfc5b5e…`,
+all protected checks matched); the owner booted it twice and the seven Apple
+apps persisted. Gen 147 (`b4a673cd…`; kernel `3b75701d…`, payload
+`061fcc25…`) booted to a home screen with zero apps because iPadOS 18.7
+`realpath()` resolved `/Applications` through the bindfs root's backing name
+to `/staged_system_apps/...`; Gen 148 (`f282c994…`) added the mountpoint-name
+fix but was superseded before boot by Gen 149, which also bumps the
+LaunchServices rebuild marker from `ls-v6` to `ls-v7`. Gen 146
+(`2635c780…`) showed the seven Apple apps on its first boot but lost them on
+the next. Gen 145 (`b8ac3273…`) remains the one-time LaunchServices rebuild
+reference at a 366.25 s first frame (log generation 146, 0 missing/torn
+blocks, no SpringBoard crash); Gen 141 (`b89798bc…`) remains the warm-boot
+baseline at 250.86 s. The 17.7.11 Gen 140 build (`85603d95…` kernel,
+`8efdefc1…` payload, `e0d2e852…` BOOT) is built and gated but not flashed.
+The diagnostic builder in docs/building.md remains the path for diagnostic
+personalities and the volatile T3a image.
 
 ## Flashing
 

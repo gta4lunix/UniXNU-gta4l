@@ -1,0 +1,389 @@
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -3612,6 +3612,9 @@
+ 	vp = nd.ni_vp;
+ 	mp = vp->v_mount;
+ 	nameidone(&nd);
++#if CONFIG_UNION_MOUNTS
++	mp = native_union_identity(mp);
++#endif
+ 
+ 	error = statfs_internal(p, mp, uap->buf);
+ 	vnode_put(vp);
+@@ -3640,6 +3643,9 @@
+ 	AUDIT_ARG(vnpath_withref, vp, ARG_VNODE1);
+ 
+ 	mp = vp->v_mount;
++#if CONFIG_UNION_MOUNTS
++	mp = native_union_identity(mp);
++#endif
+ 	if (!mp) {
+ 		error = EBADF;
+ 		goto out_vnode;
+@@ -3713,6 +3719,9 @@
+ 	vp = ndp->ni_vp;
+ 	mp = vp->v_mount;
+ 	nameidone(ndp);
++#if CONFIG_UNION_MOUNTS
++	mp = native_union_identity(mp);
++#endif
+ 
+ #if CONFIG_MACF
+ 	error = mac_mount_check_stat(ctxp, mp);
+@@ -3770,6 +3779,9 @@
+ 	AUDIT_ARG(vnpath_withref, vp, ARG_VNODE1);
+ 
+ 	mp = vp->v_mount;
++#if CONFIG_UNION_MOUNTS
++	mp = native_union_identity(mp);
++#endif
+ 	if (!mp) {
+ 		error = EBADF;
+ 		goto out;
+@@ -3819,6 +3831,11 @@
+ 	int error, my_size;
+ 	vfs_context_t ctx = vfs_context_current();
+ 
++#if CONFIG_UNION_MOUNTS
++	if (native_union_identity(mp) != mp) {
++		return VFS_RETURNED;   /* the root volume under the union is reported through the union */
++	}
++#endif
+ 	if (fstp->sfsp && fstp->count < fstp->maxcount) {
+ #if CONFIG_MACF
+ 		error = mac_mount_check_stat(ctx, mp);
+@@ -4002,6 +4019,11 @@
+ 	struct statfs64 sfs;
+ 	int error;
+ 
++#if CONFIG_UNION_MOUNTS
++	if (native_union_identity(mp) != mp) {
++		return VFS_RETURNED;   /* the root volume under the union is reported through the union */
++	}
++#endif
+ 	if (fstp->sfsp && fstp->count < fstp->maxcount) {
+ #if CONFIG_MACF
+ 		error = mac_mount_check_stat(vfs_context_current(), mp);
+diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -227,6 +227,21 @@
+ 	ab->varcursor = (char *)roundup((uintptr_t)ab->varcursor, 4);
+ }
+ 
++#if CONFIG_UNION_MOUNTS
++/*
++ * The union that stands in for the volume of the object being packed (native_union_identity), or NULL: from the mount the
++ * file system gave, the vnode, or for an entry of a bulk enumeration packed without either, the directory's mount.
++ */
++static mount_t
++native_union_pack_top(mount_t mp, vnode_t vp)
++{
++	mount_t real = mp != NULL ? mp : vp != NULL ? vp->v_mount : current_uthread()->uu_native_union_bulk;
++	mount_t top = real != NULL ? native_union_identity(real) : NULL;
++
++	return top != real ? top : NULL;
++}
++#endif
++
+ /*
+  * Packing a single variable-width attribute is the same as calling the two, but with
+  * an invalid 2nd attribute.
+@@ -1014,6 +1029,9 @@
+ 	VFSATTR_INIT(&vs);
+ 	vs.f_vol_name = NULL;
+ 	mnt = vp->v_mount;
++#if CONFIG_UNION_MOUNTS
++	mnt = native_union_identity(mnt);   /* the volume at "/" is the union */
++#endif
+ 	attr_max_buffer = proc_support_long_paths(vfs_context_proc(ctx)) ?
+ 	    ATTR_MAX_BUFFER_LONGPATHS : ATTR_MAX_BUFFER;
+ 
+@@ -1723,7 +1741,17 @@
+ 		attrlist_pack_string(abp, cnp, cnl);
+ 		abp->actual.commonattr |= ATTR_CMN_NAME;
+ 	}
++#if CONFIG_UNION_MOUNTS
++	/* A file of the root volume under the union is on the union, in every form of the device id and fsid. */
++	const mount_t union_top = native_union_pack_top(mp, vp);
++#endif
+ 	if (alp->commonattr & ATTR_CMN_DEVID) {
++#if CONFIG_UNION_MOUNTS
++		if (union_top) {
++			ATTR_PACK4((*abp), union_top->mnt_vfsstat.f_fsid.val[0]);
++			abp->actual.commonattr |= ATTR_CMN_DEVID;
++		} else
++#endif
+ 		if (mp) { /* caller needs real devid */
+ 			ATTR_PACK4((*abp),
+ 			    mp->mnt_vfsstat.f_fsid.val[0]);
+@@ -1743,6 +1771,12 @@
+ 		}
+ 	}
+ 	if (alp->commonattr & ATTR_CMN_FSID) {
++#if CONFIG_UNION_MOUNTS
++		if (union_top) {
++			ATTR_PACK8((*abp), union_top->mnt_vfsstat.f_fsid);
++			abp->actual.commonattr |= ATTR_CMN_FSID;
++		} else
++#endif
+ 		if (mp) { /* caller needs real fsid */
+ 			ATTR_PACK8((*abp),
+ 			    mp->mnt_vfsstat.f_fsid);
+@@ -2450,7 +2484,16 @@
+ 		abp->actual.forkattr |= ATTR_CMNEXT_NOFIRMLINKPATH;
+ 	}
+ 
++#if CONFIG_UNION_MOUNTS
++	const mount_t union_top = native_union_pack_top(mp, vp);
++#endif
+ 	if (alp->forkattr & ATTR_CMNEXT_REALDEVID) {
++#if CONFIG_UNION_MOUNTS
++		if (union_top) {
++			ATTR_PACK4((*abp), union_top->mnt_vfsstat.f_fsid.val[0]);
++			abp->actual.forkattr |= ATTR_CMNEXT_REALDEVID;
++		} else
++#endif
+ 		if (mp) {
+ 			ATTR_PACK4((*abp),
+ 			    mp->mnt_vfsstat.f_fsid.val[0]);
+@@ -2468,6 +2511,12 @@
+ 	}
+ 
+ 	if (alp->forkattr & ATTR_CMNEXT_REALFSID) {
++#if CONFIG_UNION_MOUNTS
++		if (union_top) {
++			ATTR_PACK8((*abp), union_top->mnt_vfsstat.f_fsid);
++			abp->actual.forkattr |= ATTR_CMNEXT_REALFSID;
++		} else
++#endif
+ 		if (mp) {
+ 			ATTR_PACK8((*abp),
+ 			    mp->mnt_vfsstat.f_fsid);
+@@ -4345,8 +4394,14 @@
+ 			 * filesystem to be rapidly aged.
+ 			 */
+ 			ut->uu_flag |= UT_KERN_RAGE_VNODES;
++#if CONFIG_UNION_MOUNTS
++			ut->uu_native_union_bulk = dvp->v_mount;   /* for entries packed without a vnode */
++#endif
+ 			error = VNOP_GETATTRLISTBULK(dvp, &al, va, auio, NULL,
+ 			    options, &eofflag, &count, ctx);
++#if CONFIG_UNION_MOUNTS
++			ut->uu_native_union_bulk = NULL;
++#endif
+ 			ut->uu_flag &= ~UT_KERN_RAGE_VNODES;
+ 
+ 			zfree(ZV_NAMEI, va_name);
+@@ -4370,8 +4425,14 @@
+ 		count = 0;
+ 
+ 		ut->uu_flag |= UT_KERN_RAGE_VNODES;
++#if CONFIG_UNION_MOUNTS
++		ut->uu_native_union_bulk = dvp->v_mount;
++#endif
+ 		error = readdirattr(dvp, fvdata, auio, &al, options,
+ 		    &count, &eofflag, ctx);
++#if CONFIG_UNION_MOUNTS
++		ut->uu_native_union_bulk = NULL;
++#endif
+ 		ut->uu_flag &= ~UT_KERN_RAGE_VNODES;
+ 	}
+ 
+diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
+--- a/bsd/vfs/vfs_vnops.c
++++ b/bsd/vfs/vfs_vnops.c
+@@ -1535,6 +1535,19 @@
+ 		sb->st_dev = va.va_fsid;
+ 		sb->st_ino = (ino_t)va.va_fileid;
+ 	}
++#if CONFIG_UNION_MOUNTS
++	{
++		mount_t top = native_union_identity(vp->v_mount);
++		if (top != vp->v_mount) {
++			dev_t dev = top->mnt_vfsstat.f_fsid.val[0];
++			if (isstat64 != 0) {
++				sb64->st_dev = dev;
++			} else {
++				sb->st_dev = dev;
++			}
++		}
++	}
++#endif
+ 	mode = va.va_mode;
+ 	switch (vp->v_type) {
+ 	case VREG:
+diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -2975,6 +2975,27 @@
+ 		VATTR_RETURN(vap, va_fsid, vp->v_mount->mnt_vfsstat.f_fsid.val[0]);
+ 	}
+ 
++#if CONFIG_UNION_MOUNTS
++	/*
++	 * A file of the root volume under the SystemOS union is on the union, which is the one volume at "/" everywhere
++	 * (native_union_identity). A caller that asks for the real fsid keeps the underlying one.
++	 */
++	if (vp->v_mount != NULL && !(vap->va_vaflags & VA_REALFSID)) {
++		mount_t top = native_union_identity(vp->v_mount);
++		if (top != vp->v_mount) {
++			if (VATTR_IS_ACTIVE(vap, va_fsid)) {
++				VATTR_RETURN(vap, va_fsid, top->mnt_vfsstat.f_fsid.val[0]);
++			}
++			if (VATTR_IS_SUPPORTED(vap, va_fsid64)) {
++				vap->va_fsid64 = top->mnt_vfsstat.f_fsid;
++			}
++			if (VATTR_IS_SUPPORTED(vap, va_devid)) {
++				vap->va_devid = top->mnt_vfsstat.f_fsid.val[0];
++			}
++		}
++	}
++#endif
++
+ out:
+ 	vap->va_vaflags &= ~VA_USEFSID;
+ 
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -4765,6 +4765,9 @@
+ 	actual = 0;
+ 	mount_list_lock();
+ 	TAILQ_FOREACH(mp, &mountlist, mnt_list) {
++		if (native_union_identity(mp) != mp) {
++			continue;   /* the root volume under the union: not a volume of its own */
++		}
+ 		if (actual < count) {
+ 			fsidlst[actual] = mp->mnt_vfsstat.f_fsid;
+ 			actual++;
+@@ -4789,6 +4792,9 @@
+ 	*actual = 0;
+ 	mount_list_lock();
+ 	TAILQ_FOREACH(mp, &mountlist, mnt_list) {
++		if (native_union_identity(mp) != mp) {
++			continue;   /* the root volume under the union: not a volume of its own */
++		}
+ 		(*actual)++;
+ 		if (*actual <= count) {
+ 			fsidlst[(*actual) - 1] = mp->mnt_vfsstat.f_fsid;
+@@ -13307,6 +13313,30 @@
+ 
+ #endif /* CONFIG_FILE_LEASES */
+ 
++/*
++ * The SystemOS volume is union-mounted over the root volume at "/". Every interface reports the volume as the union at
++ * "/" (native_union_identity): getfsstat leaves out the covered root mount, and statfs, stat/getattrlist and
++ * fsgetpath give the union's device id and fsid for files of both layers, so CoreServices always finds one mount.
++ */
++extern mount_t native_apps_view_mount;   /* the boot-time read-only /Applications overlay, when mounted */
++mount_t
++native_union_identity(mount_t mp)
++{
++	mount_t top = rootvnode != NULLVP ? rootvnode->v_mount : NULL;
++
++	if (mp != NULL && top != NULL && top != mp) {
++		if (mp == native_apps_view_mount) {
++			return top;
++		}
++		if ((top->mnt_flag & MNT_UNION) &&
++		    top->mnt_vnodecovered != NULLVP && (top->mnt_vnodecovered->v_flag & VROOT) &&
++		    top->mnt_vnodecovered->v_mount == mp && (mp->mnt_flag & MNT_ROOTFS)) {
++			return top;
++		}
++	}
++	return mp;
++}
++
+ errno_t
+ vnode_rdadvise(vnode_t vp, off_t offset, int len, vfs_context_t ctx)
+ {
+diff --git a/bsd/kern/proc_info.c b/bsd/kern/proc_info.c
+--- a/bsd/kern/proc_info.c
++++ b/bsd/kern/proc_info.c
+@@ -2678,7 +2678,11 @@
+ 	}
+ 
+ 	if (vp->v_mount != dead_mountp) {
++#if CONFIG_UNION_MOUNTS
++		vinfo->vi_fsid = native_union_identity(vp->v_mount)->mnt_vfsstat.f_fsid;
++#else
+ 		vinfo->vi_fsid = vp->v_mount->mnt_vfsstat.f_fsid;
++#endif
+ 	} else {
+ 		vinfo->vi_fsid.val[0] = 0;
+ 		vinfo->vi_fsid.val[1] = 0;
+diff --git a/bsd/sys/user.h b/bsd/sys/user.h
+--- a/bsd/sys/user.h
++++ b/bsd/sys/user.h
+@@ -105,6 +105,7 @@
+ 
+ #ifdef BSD_KERNEL_PRIVATE
+ struct label;           /* MAC label dummy struct */
++struct mount;
+ 
+ #define MAXTHREADNAMESIZE 64
+ /*
+@@ -382,6 +383,8 @@
+ 	uint64_t        *syscall_rejection_mask;  /* mach_trap_count + nsysent bits */
+ 	uint64_t        *syscall_rejection_once_mask;  /* mach_trap_count + nsysent bits */
+ #endif /* CONFIG_DEBUG_SYSCALL_REJECTION */
++	/* getattrlistbulk: the mount of the directory being enumerated, for entries the file system packs without a vnode. */
++	struct mount    *uu_native_union_bulk;
+ };
+ 
+ typedef struct uthread * uthread_t;
+diff --git a/bsd/sys/mount_internal.h b/bsd/sys/mount_internal.h
+--- a/bsd/sys/mount_internal.h
++++ b/bsd/sys/mount_internal.h
+@@ -466,6 +466,7 @@
+ void  mount_dropcrossref(mount_t, vnode_t, int);
+ mount_t mount_lookupby_volfsid(int, int);
+ mount_t mount_list_lookupby_fsid(fsid_t *, int, int);
++mount_t native_union_identity(mount_t mp);
+ int  mount_list_add(mount_t);
+ void mount_list_remove(mount_t);
+ int  mount_iterref(mount_t, int);
+diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
+--- a/bsd/miscfs/bindfs/bind_vnops.c
++++ b/bsd/miscfs/bindfs/bind_vnops.c
+@@ -91,6 +91,27 @@
+ 	return ENOTSUP;
+ }
+ 
++static void
++bindfs_root_name(struct vnode_attr * vap, struct vnode * vp)
++{
++	const char * mount = vfs_statfs(vnode_mount(vp))->f_mntonname;
++	size_t end = strlen(mount);
++	size_t start;
++
++	while (end > 0 && mount[end - 1] == '/') {
++		end--;
++	}
++	start = end;
++	while (start > 0 && mount[start - 1] != '/') {
++		start--;
++	}
++	if (end > start && end - start < MAXPATHLEN) {
++		memcpy(vap->va_name, mount + start, end - start);
++		vap->va_name[end - start] = '\0';
++		VATTR_SET_SUPPORTED(vap, va_name);
++	}
++}
++
+ static int
+ bindfs_getattr(struct vnop_getattr_args * args)
+ {
+@@ -124,6 +145,10 @@
+ 			struct vnode * parent = vnode_parent(args->a_vp);
+ 			if (vnode_isvroot(args->a_vp)) {
+ 				// We can use the lower answers for most questions about the root vnode but need to fix up a few things
++				if (VATTR_IS_ACTIVE(args->a_vap, va_name)) {
++					/* Report the mountpoint component, not the backing directory's name. */
++					bindfs_root_name(args->a_vap, args->a_vp);
++				}
+ 				if (VATTR_IS_ACTIVE(args->a_vap, va_fileid)) {
+ 					VATTR_RETURN(args->a_vap, va_fileid, BIND_ROOT_INO);
+ 				}

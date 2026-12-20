@@ -5,7 +5,8 @@
 The button sequence is Volume-Up tap, Volume-Down tap, then hold Power
 (3 s; Power alone has no PMIC S2 reset enabled). Only the allowlisted PON
 SOFT_RB_SPARE byte (EE0-owned APID, GEN2), the IMEM recovery cookie and
-PSCI SYSTEM_RESET may be written, and only behind gta4l-r1=1.
+PSCI SYSTEM_RESET may be written; the trigger defaults on in code and
+gta4l-r1=0 opts out.
 """
 import argparse
 import re
@@ -171,7 +172,10 @@ def main():
     assert len(' '.join(cmd17)) <= 1000
     defaults = [line.split('#', 1)[0].strip()
                 for line in DEFAULTS.read_text().splitlines()]
-    assert not any(x.startswith('gta4l-r1') for x in defaults), 'gta4l-r1 must stay opt-in'
+    assert not any(x.startswith('gta4l-r1') for x in defaults), 'gta4l-r1 defaults on in code'
+    assert 'int enabled = 1;' in main_c
+    cmd18 = board['os_overrides']['ipados-18.7.12-22H390']['payload']['kernel_args']
+    assert not any(x.startswith(('gta4l-r1', 'gta4l-usb')) for x in cmd18)
     for series in SERIES18:
         text = series.read_text()
         assert 'gta4l-reset.patch' in text, series.name
@@ -224,7 +228,7 @@ def main():
         assert result.stdout.startswith('PASS gta4l reset core')
 
     print('PASS gta4l R1 recovery reboot: button sequence, PON/IMEM/PSCI allowlist, '
-          'EnterRecovery auto-boot, opt-in gta4l-r1 and 17/18 wiring')
+          'EnterRecovery auto-boot, default-on gta4l-r1 opt-out and 17/18 wiring')
 
 
 if __name__ == '__main__':

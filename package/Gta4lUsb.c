@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 /*
- * gta4l Rung U1 USB bring-up (18-only, opt-in with gta4l-usb=<mask>).
+ * gta4l Rung U1 USB bring-up (18-only, default-on; gta4l-usb=<mask> overrides
+ * the stage mask and 0 disables it).
  *
  * Stage bits: 1 read-only handoff audit, 2 GCC/BCR/QUSB2 PHY init,
  * 4 QSCRATCH UTMI select + DWC3 HS device start. The stages run in a
@@ -1169,10 +1170,9 @@ usb_thread(void *arg, wait_result_t wait_result)
 	(void)wait_result;
 	IOSleep(8000);
 	USB_LOG("start mask=0x%x", (unsigned)mask);
-	if (!PE_parse_boot_argn("gta4l-usb-return", &return_seconds,
-	    sizeof(return_seconds)) && (mask & GTA4L_USB_STAGE_NATIVE) != 0) {
-		return_seconds = 180u;
-	}
+	/* Auto-return is a diagnostic control: absent means stay in UniXNU. */
+	(void)PE_parse_boot_argn("gta4l-usb-return", &return_seconds,
+	    sizeof(return_seconds));
 	if (return_seconds != 0u) {
 		thread_t return_thread = 0;
 
@@ -1209,9 +1209,12 @@ usb_thread(void *arg, wait_result_t wait_result)
 		}
 	}
 	if (mask & GTA4L_USB_STAGE_DWC3) {
-		int u4_stack = 0;
-		int u4_wanted = PE_parse_boot_argn("gta4l-usb-stack",
-		    &u4_stack, sizeof(u4_stack)) && u4_stack != 0;
+		int u4_stack = 1;
+		int u4_wanted = 1;
+
+		(void)PE_parse_boot_argn("gta4l-usb-stack",
+		    &u4_stack, sizeof(u4_stack));
+		u4_wanted = u4_stack != 0;
 		if ((mask & GTA4L_USB_STAGE_PHY) && !phy_ok) {
 			USB_LOG("dwc3 skip phy-fail");
 		} else if (u4_wanted && (mask & GTA4L_USB_STAGE_NATIVE)) {
@@ -1227,13 +1230,13 @@ usb_thread(void *arg, wait_result_t wait_result)
 void
 gta4l_usb_start(void)
 {
-	int mask = 0;
+	int mask = (int)GTA4L_USB_STAGE_ALL;
 	thread_t thread;
 
 	if (usb_started) {
 		return;
 	}
-	if (!PE_parse_boot_argn(GTA4L_USB_ARG, &mask, sizeof(mask)) ||
+	if (PE_parse_boot_argn(GTA4L_USB_ARG, &mask, sizeof(mask)) &&
 	    mask <= 0) {
 		return;
 	}

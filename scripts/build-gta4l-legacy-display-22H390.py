@@ -533,11 +533,11 @@ static bool gta4lPublishOrMatchWord(IORegistryEntry *entry, const char *key,
 }
 
 static bool gta4lPublishUnitScale(const PE_Video &video) {
-	unsigned enabled = 0;
+	unsigned enabled = 1;
 	PE_parse_boot_argn("offline-legacy-unit-scale", &enabled,
 	                   sizeof(enabled));
 	if (!enabled) return true;
-	unsigned phase = 0;
+	unsigned phase = 4;
 	PE_parse_boot_argn("offline-legacy-phase", &phase, sizeof(phase));
 	if (enabled < 1 || enabled > 3 || phase != 4) return false;
 	IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
@@ -574,9 +574,9 @@ class @CONCRETE@ : public @CLASS@ {
   bool logicalPM = false;
   bool transferred = false;
   bool kicking = false, rekick = false;
-  unsigned optValidate = 0, optTransfer = 0, optRetire = 0, optCpuPresent = 0;
+  unsigned optValidate = 1, optTransfer = 1, optRetire = 0, optCpuPresent = 1;
   unsigned optFbWc = 1, optFbCached = 1;
-  unsigned optVsyncHz = 0, optVsyncFixed = 0;
+  unsigned optVsyncHz = 60, optVsyncFixed = 1;
   IOTimerEventSource *vsyncTimer = nullptr;
   uint64_t vsyncInterval = 0, vsyncNext = 0;
   unsigned vsyncHz = 0;
@@ -746,7 +746,7 @@ int
 	static bool seen;
 	static bool panelParsed;
 	static uint64_t lastPower;
-	static uint32_t panelPower;
+	static uint32_t panelPower = 1;
 	unsigned ready = (unsigned)(reinterpret_cast<const unsigned char *>(this)[kDisplayReady]);
 	int result = gta4l_original_power_request(this, powerState, flags);
 	int panel = -1;
@@ -888,10 +888,10 @@ bool
 {
 	if (!@CLASS@::start(provider)) return false;
 	if (primary && bootMapping) announcePoweredByFirmware();
-	unsigned enabled = 0;
+	unsigned enabled = 1;
 	PE_parse_boot_argn("offline-legacy-pm", &enabled, sizeof(enabled));
 	if (!enabled) return true;
-	unsigned phase = 0;
+	unsigned phase = 4;
 	PE_parse_boot_argn("offline-legacy-phase", &phase, sizeof(phase));
 	if (enabled != 1 || phase != 4 || !provider || !bootMapping || !primary) {
 		@CLASS@::stop(provider);
@@ -1138,7 +1138,7 @@ void
 bool
 @CONCRETE@::startHardware()
 {
-	unsigned enabled = 0;
+	unsigned enabled = 1;
 	PE_parse_boot_argn("offline-legacy-gop", &enabled, sizeof(enabled));
 	if (enabled != 1) return false;
 	PE_Video video = {};

@@ -14,14 +14,11 @@ apply `gta4l-boot-splash.patch`, the 18 kernel archives build
 command line: the UniXNU boot menu (`BootSplashRequested`) and DarwinBoot
 (`DrawBootLogo`) scan only the command line they receive, so a token placed
 only in the compiled `configs/gta4l_18_bootargs` defaults never draws the
-firmware splash. The kernel appends defaults into the 1,024-byte
-`GTA4L_BOOT_LINE_LENGTH` buffer (the XNU CommandLine hard limit); the 18
-defaults therefore omit `gta4l-touch-spimode=3` (the Himax code default is
-already 3) and `offline-legacy-register=1` (the display probe runs through
-`gta4l-legacy-display=1` plus `offline-mobile-graphics-load=1`), keeping the
-full diagnostic effective line at 1,008 bytes (1,009 with NUL), so trailing
-defaults such as `gta4l-buttons-hid=1` and `gta4l-chg-persist=1` are never
-truncated. The 21H461 (`17.7.11`) profile remains opt-in: its default payload args are
+firmware splash. The kernel appends the 10 shared system-routing defaults
+(246 bytes) into the hard 1,024-byte `GTA4L_BOOT_LINE_LENGTH` buffer; the
+command line plus defaults is 335 bytes, and confirmed gta4l hardware services
+default on in their drivers instead of carrying boot-argument tokens. A
+diagnostic payload stays below 457 bytes including the live panel suffix. The 21H461 (`17.7.11`) profile remains opt-in: its default payload args are
 unchanged and it still needs the companion GopFramebuffer startup-swap pin
 for a full splash handoff.
 

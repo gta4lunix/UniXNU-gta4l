@@ -1,0 +1,650 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7794,21 +7794,59 @@
+ 	native_ls_store_drop(p, scratch);
+ }
+ 
+-/* The deletable system apps (Weather, Notes, Calendar, ...) ship in the OS volume's /private/var/staged_system_apps. The
+- * owner Data mount covers that OS directory, so with boot-arg staged-apps=1 the OS directory is bind-mounted read-only over
+- * a Data mount point of the same path before launchd starts, keeping its mobile ownership and copying nothing into Data.
+- * After the Data mount the OS directory is no longer reachable by path, so the resolved vnode is handed to bindfs directly.
+- * Status for the boot log: stage 1 mounting, 2 mounted, -1 no source, and the last error. */
+-extern volatile int native_bindfs_boot_mount;
+-extern vnode_t native_bindfs_boot_source_vp;
++/* The 18.7.12 (22H390) removable system apps ship in the OS volume's
++ * /private/var/staged_system_apps, which the owner Data mount covers. Copy
++ * only the selected app bundles below into Data's same path before launchd
++ * starts, with mobile ownership (501:501), so LaunchServices registers them.
++ * One marker keeps later boots from repeating the copy. Every boot first
++ * mounts the SystemOS cryptex view so a rebuilt LaunchServices store can see
++ * apps behind /System/Cryptexes/OS (SpringBoard itself among them). A second
++ * marker drops the old store and arms the DataMigration sentinel once, so the
++ * LaunchServices migrator repopulates system app records (SpringBoard among
++ * them) after the copy. Status for the boot log: stage 1 copying, 2 copied,
++ * 3 copied before, -1 no source error, -2 copy failure. */
++#include <sys/dirent.h>
++#undef NATIVE_STAGED_APPS_OWNER
++#define NATIVE_STAGED_APPS_OWNER 501
+ volatile int native_staged_apps_stage = 0;
++volatile int native_staged_apps_dirs = 0;
++volatile int native_staged_apps_files = 0;
++volatile int native_staged_apps_mib = 0;
++volatile int native_staged_apps_ls_dropped = 0;
++volatile int native_staged_apps_view_status = -1;
++volatile int native_staged_apps_placeholders_status = 0;
++mount_t native_apps_view_mount = NULL;
++volatile int native_staged_apps_failed = 0;
+ volatile int native_staged_apps_error = 0;
++static uint64_t native_staged_apps_bytes;
+ static const char native_staged_apps_path[] = "/private/var/staged_system_apps";
+-#define NATIVE_STAGED_APPS_OWNER 501
++static const char native_staged_apps_marker[] = "/private/var/db/.gta4l-apps-18-v1";
++static const char native_staged_apps_ls_marker[] = "/private/var/db/.gta4l-apps-18-ls-v7";
++static const char native_staged_apps_migration_sentinel[] = "/private/var/datamigrator/migrate";
++static const char *const native_staged_apps_allowed[] = {
++	"AppStore.app", "Camera.app", "Files.app", "MobileSafari.app",
++	"MobileSMS.app", "Photos.app", "VoiceMemos.app",
++};
++#define NATIVE_STAGED_APPS_PATH_MAX 224
++static void
++native_staged_apps_fail(int error)
++{
++	native_staged_apps_failed++;
++	native_staged_apps_error = error;
++}
++static int
++native_staged_apps_is_allowed(const char *name)
++{
++	for (size_t i = 0; i < sizeof(native_staged_apps_allowed) / sizeof(native_staged_apps_allowed[0]); i++) {
++		if (!strcmp(name, native_staged_apps_allowed[i])) {
++			return 1;
++		}
++	}
++	return 0;
++}
+ static int
+ native_staged_apps_mkdir(proc_t p, user_addr_t scratch, const char *path)
+ {
+-	/* The scratch is one 4 KiB page; the mount arguments below use offsets 0xa00 and up. */
+ 	struct mkdir_args request = {.path = scratch + 0xa00, .mode = 0755};
+ 	int32_t result = 0;
+ 	int error = copyout(path, request.path, strlen(path) + 1);
+@@ -7830,65 +7868,540 @@
+ 	}
+ 	return error;
+ }
+-/* Mounts SOURCE read-only at native_staged_apps_path. Consumes the iocount on SOURCE whether or not mount() reaches bindfs_mount. */
++/* Reads to the end of the source rather than trusting a size: most of these files are compressed on the OS volume. */
+ static int
+-native_staged_apps_bind(proc_t p, user_addr_t scratch, vnode_t source)
++native_staged_apps_file(vnode_t source, const char *path, int mode, uint8_t *buffer, uint32_t chunk, vfs_context_t ctx)
+ {
+-	struct mount_args request = {.type = scratch + 0xa00, .path = scratch + 0xa20, .flags = MNT_RDONLY,
+-	    .data = scratch + 0xb00};
+-	int32_t result = 0;
+-	int error;
+-	if ((error = copyout("bindfs", request.type, 7)) ||
+-	    (error = copyout(native_staged_apps_path, request.path, sizeof(native_staged_apps_path))) ||
+-	    (error = copyout(native_staged_apps_path, request.data, sizeof(native_staged_apps_path)))) {
+-		vnode_put(source);
++	int error = VNOP_OPEN(source, FREAD, ctx);
++	if (error) {
+ 		return error;
+ 	}
+-	native_bindfs_boot_source_vp = source;
+-	native_bindfs_boot_mount = 2;   /* boot mount, keeping the source directory's ownership */
+-	error = mount(p, &request, &result);
+-	native_bindfs_boot_mount = 0;
+-	if (native_bindfs_boot_source_vp != NULLVP) {
+-		vnode_put(native_bindfs_boot_source_vp);
+-		native_bindfs_boot_source_vp = NULLVP;
++	vnode_t vp = NULLVP;
++	error = vnode_open(path, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, mode, 0, &vp, ctx);
++	for (off_t at = 0; !error;) {
++		int resid = 0;
++		error = vn_rdwr(UIO_READ, source, (caddr_t)buffer, (int)chunk, at, UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid,
++		    vfs_context_proc(ctx));
++		int length = (int)chunk - resid;
++		if (error || !length) {
++			break;
++		}
++		error = vn_rdwr(UIO_WRITE, vp, (caddr_t)buffer, length, at, UIO_SYSSPACE, IO_NOAUTH | IO_UNIT, vfs_context_ucred(ctx), &resid,
++		    vfs_context_proc(ctx));
++		if (!error && resid) {
++			error = EIO;
++		}
++		at += length;
++		native_staged_apps_bytes += (uint64_t)length;
++	}
++	if (vp) {
++		if (!error) {
++			struct vnode_attr va;
++			VATTR_INIT(&va);
++			VATTR_SET(&va, va_mode, mode);
++			VATTR_SET(&va, va_uid, NATIVE_STAGED_APPS_OWNER);
++			VATTR_SET(&va, va_gid, NATIVE_STAGED_APPS_OWNER);
++			error = vnode_setattr(vp, &va, ctx);
++		}
++		/* Each file goes to the medium before the next: without it the copy piled up dirty pages until it stalled (int-220). */
++		if (!error) {
++			error = VNOP_FSYNC(vp, MNT_WAIT, ctx);
++		}
++		int close_error = vnode_close(vp, FWRITE, ctx);
++		if (!error) {
++			error = close_error;
++		}
+ 	}
++	VNOP_CLOSE(source, FREAD, ctx);
+ 	return error;
+ }
++struct native_staged_apps_pending {
++	char *pool;
++	uint32_t *at;
++	uint32_t used, count;
++};
++#define NATIVE_STAGED_APPS_POOL (2 * 1024 * 1024)
++#define NATIVE_STAGED_APPS_DIRS 16384
++static void
++native_staged_apps_dir(proc_t p, user_addr_t scratch, vnode_t dir, char *path, size_t path_size, size_t rel, int top,
++    struct native_staged_apps_pending *pending, uint8_t *entries, uint32_t entries_size, uint8_t *buffer, uint32_t chunk, vfs_context_t ctx)
++{
++	size_t base = strlen(path);
++	int error = VNOP_OPEN(dir, FREAD, ctx);
++	if (error) {
++		native_staged_apps_fail(error);
++		return;
++	}
++	off_t offset = 0;
++	for (int eof = 0; !error && !eof;) {
++		uio_t uio = uio_create(1, offset, UIO_SYSSPACE, UIO_READ);
++		if (!uio) {
++			error = ENOMEM;
++			break;
++		}
++		uio_addiov(uio, CAST_USER_ADDR_T(entries), entries_size);
++		int count = 0;
++		error = vnode_readdir64(dir, uio, VNODE_READDIR_EXTENDED, &eof, &count, ctx);
++		uint32_t filled = entries_size - (uint32_t)uio_resid(uio);
++		offset = uio_offset(uio);
++		uio_free(uio);
++		if (error || !filled) {
++			break;
++		}
++		for (uint32_t at = 0; at + offsetof(struct direntry, d_name) < filled;) {
++			struct direntry *entry = (struct direntry *)(entries + at);
++			if (!entry->d_reclen || at + entry->d_reclen > filled) {
++				error = EINVAL;
++				break;
++			}
++			at += entry->d_reclen;
++			const char *name = entry->d_name;
++			if (!entry->d_ino || !strcmp(name, ".") || !strcmp(name, "..")) {
++				continue;
++			}
++			if (top && !native_staged_apps_is_allowed(name)) {
++				continue;
++			}
++			if (base + 1 + strlen(name) >= path_size) {
++				native_staged_apps_fail(ENAMETOOLONG);
++				continue;
++			}
++			path[base] = '/';
++			strlcpy(path + base + 1, name, path_size - base - 1);
++			vnode_t child = NULLVP;
++			int child_error = vnode_lookupat(name, VNODE_LOOKUP_NOFOLLOW | VNODE_LOOKUP_NOCROSSMOUNT, &child, ctx, dir);
++			if (!child_error) {
++				struct vnode_attr va;
++				VATTR_INIT(&va);
++				VATTR_WANTED(&va, va_mode);
++				child_error = vnode_getattr(child, &va, ctx);
++				int mode = VATTR_IS_SUPPORTED(&va, va_mode) ? (int)(va.va_mode & 0777) : 0644;
++				if (child_error) {
++				} else if (vnode_vtype(child) == VDIR) {
++					child_error = native_staged_apps_mkdir(p, scratch, path);
++					size_t length = strlen(path + rel) + 1;
++					if (!child_error && (pending->count == NATIVE_STAGED_APPS_DIRS || NATIVE_STAGED_APPS_POOL - pending->used < length)) {
++						child_error = ENOSPC;
++					}
++					if (!child_error) {
++						memcpy(pending->pool + pending->used, path + rel, length);
++						pending->at[pending->count++] = pending->used;
++						pending->used += (uint32_t)length;
++						native_staged_apps_dirs++;
++					}
++				} else if (vnode_vtype(child) == VREG) {
++					child_error = native_staged_apps_file(child, path, mode, buffer, chunk, ctx);
++					if (!child_error) {
++						native_staged_apps_files++;
++						native_staged_apps_mib = (int)(native_staged_apps_bytes >> 20);
++					}
++				} else {
++					child_error = ENOTSUP;
++				}
++				vnode_put(child);
++			}
++			if (child_error) {
++				native_staged_apps_fail(child_error);
++			}
++			path[base] = '\0';
++		}
++	}
++	if (error) {
++		native_staged_apps_fail(error);
++	}
++	VNOP_CLOSE(dir, FREAD, ctx);
++}
++static void
++native_staged_apps_walk(proc_t p, user_addr_t scratch, vnode_t source, char *path, size_t path_size, uint8_t *buffer, uint32_t chunk,
++    vfs_context_t ctx)
++{
++	const uint32_t entries_size = 8192;
++	struct native_staged_apps_pending pending = {
++		.pool = kalloc_data(NATIVE_STAGED_APPS_POOL, Z_WAITOK),
++		.at = kalloc_data(NATIVE_STAGED_APPS_DIRS * sizeof(uint32_t), Z_WAITOK),
++	};
++	uint8_t *entries = kalloc_data(entries_size, Z_WAITOK);
++	size_t root = strlen(path);
++	if (pending.pool && pending.at && entries) {
++		native_staged_apps_dir(p, scratch, source, path, path_size, root + 1, 1, &pending, entries, entries_size, buffer, chunk, ctx);
++		while (pending.count) {
++			const char *rel = pending.pool + pending.at[--pending.count];
++			if (root + 1 + strlen(rel) >= path_size) {
++				native_staged_apps_fail(ENAMETOOLONG);
++				continue;
++			}
++			path[root] = '/';
++			strlcpy(path + root + 1, rel, path_size - root - 1);
++			vnode_t dir = NULLVP;
++			int error = vnode_lookupat(rel, VNODE_LOOKUP_NOFOLLOW | VNODE_LOOKUP_NOCROSSMOUNT, &dir, ctx, source);
++			if (!error) {
++				native_staged_apps_dir(p, scratch, dir, path, path_size, root + 1, 0, &pending, entries, entries_size, buffer, chunk, ctx);
++				vnode_put(dir);
++			} else {
++				native_staged_apps_fail(error);
++			}
++			path[root] = '\0';
++		}
++	} else {
++		native_staged_apps_fail(ENOMEM);
++	}
++	if (entries) {
++		kfree_data(entries, entries_size);
++	}
++	if (pending.at) {
++		kfree_data(pending.at, NATIVE_STAGED_APPS_DIRS * sizeof(uint32_t));
++	}
++	if (pending.pool) {
++		kfree_data(pending.pool, NATIVE_STAGED_APPS_POOL);
++	}
++}
++static int
++native_staged_apps_read_names(vnode_t dir, char names[][64], unsigned max, unsigned *count, vfs_context_t ctx)
++{
++	const uint32_t entries_size = 8192;
++	uint8_t *entries = kalloc_data(entries_size, Z_WAITOK);
++	if (!entries) {
++		return ENOMEM;
++	}
++	off_t offset = 0;
++	int error = 0;
++	*count = 0;
++	for (int eof = 0; !error && !eof;) {
++		uio_t uio = uio_create(1, offset, UIO_SYSSPACE, UIO_READ);
++		if (!uio) {
++			error = ENOMEM;
++			break;
++		}
++		uio_addiov(uio, CAST_USER_ADDR_T(entries), entries_size);
++		int entries_read = 0;
++		error = vnode_readdir64(dir, uio, VNODE_READDIR_EXTENDED, &eof, &entries_read, ctx);
++		uint32_t filled = entries_size - (uint32_t)uio_resid(uio);
++		offset = uio_offset(uio);
++		uio_free(uio);
++		if (error || !filled) {
++			break;
++		}
++		for (uint32_t at = 0; at + offsetof(struct direntry, d_name) < filled;) {
++			struct direntry *entry = (struct direntry *)(entries + at);
++			if (!entry->d_reclen || at + entry->d_reclen > filled) {
++				error = EINVAL;
++				break;
++			}
++			at += entry->d_reclen;
++			const char *name = entry->d_name;
++			if (!entry->d_ino || !strcmp(name, ".") || !strcmp(name, "..")) {
++				continue;
++			}
++			if (*count >= max) {
++				continue;
++			}
++			size_t avail = entry->d_reclen - offsetof(struct direntry, d_name);
++			size_t length = strnlen(name, avail);
++			if (!length || length >= 64) {
++				continue;
++			}
++			memcpy(names[*count], name, length);
++			names[*count][length] = 0;
++			(*count)++;
++		}
++	}
++	kfree_data(entries, entries_size);
++	return error;
++}
++/* LaunchServices' csstore on a persistent Data volume was built before these
++ * apps existed and lsd does not rescan staged system content on a later boot
++ * of the same OS build. Remove its com.apple.LaunchServices-* cache files in
++ * every InternalDaemon container once, before launchd starts, so lsd builds
++ * a fresh database that includes the copied apps. */
++static int
++native_staged_apps_drop_ls_cache(proc_t p, user_addr_t scratch, vfs_context_t ctx)
++{
++	static const char base[] = "/private/var/mobile/Containers/Data/InternalDaemon";
++	static const char *const prefixes[] = {
++		"com.apple.LaunchServices",
++		"System-com.apple.LaunchServices",
++		"SystemDataOnly-com.apple.LaunchServices",
++	};
++	vnode_t basevp = NULLVP;
++	if (vnode_lookup(base, VNODE_LOOKUP_NOFOLLOW, &basevp, ctx)) {
++		return 0;
++	}
++	if (vnode_vtype(basevp) != VDIR) {
++		vnode_put(basevp);
++		return 0;
++	}
++	char names[16][64];
++	unsigned count = 0;
++	int error = native_staged_apps_read_names(basevp, names, 16, &count, ctx);
++	vnode_put(basevp);
++	if (error) {
++		return error;
++	}
++	int dropped = 0;
++	int last_error = 0;
++	for (unsigned i = 0; i < count; i++) {
++		char caches[256];
++		int length = snprintf(caches, sizeof(caches), "%s/%s/Library/Caches", base, names[i]);
++		if (length <= 0 || length >= (int)sizeof(caches)) {
++			continue;
++		}
++		vnode_t cvp = NULLVP;
++		if (vnode_lookup(caches, VNODE_LOOKUP_NOFOLLOW, &cvp, ctx)) {
++			continue;
++		}
++		if (vnode_vtype(cvp) != VDIR) {
++			vnode_put(cvp);
++			continue;
++		}
++		char cnames[32][64];
++		unsigned ccount = 0;
++		int scan_error = native_staged_apps_read_names(cvp, cnames, 32, &ccount, ctx);
++		vnode_put(cvp);
++		if (scan_error) {
++			last_error = scan_error;
++			continue;
++		}
++		for (unsigned j = 0; j < ccount; j++) {
++			int match = 0;
++			for (size_t k = 0; k < sizeof(prefixes) / sizeof(prefixes[0]); k++) {
++				if (!strncmp(cnames[j], prefixes[k], strlen(prefixes[k]))) {
++					match = 1;
++					break;
++				}
++			}
++			if (!match) {
++				continue;
++			}
++			char path[256];
++			length = snprintf(path, sizeof(path), "%s/%s", caches, cnames[j]);
++			if (length <= 0 || length >= (int)sizeof(path)) {
++				continue;
++			}
++			struct unlink_args request = {.path = scratch + 0xa00};
++			int32_t result = 0;
++			if (copyout(path, request.path, length + 1)) {
++				last_error = EFAULT;
++				continue;
++			}
++			int unlink_error = unlink(p, &request, &result);
++			if (!unlink_error) {
++				dropped++;
++			} else if (unlink_error != ENOENT) {
++				last_error = unlink_error;
++			}
++		}
++	}
++	native_staged_apps_ls_dropped = dropped;
++	return last_error;
++}
++static void
++native_staged_apps_lsids(void)
++{
++	static const char *const paths[] = {
++		"/System/Library/CoreServices/MobileCoreTypes.bundle",
++		"/System/Library/CoreServices/SpringBoard.app",
++		"/System/Library/ExtensionKit/Extensions/WebContentExtension.appex",
++		"/private/preboot/Cryptexes/OS/System/Library/ExtensionKit/Extensions/WebContentExtension.appex",
++		"/private/var/staged_system_apps",
++		"/Applications/AppStore.app",
++		"/Applications/Preferences.app",
++	};
++	vfs_context_t ctx = vfs_context_current();
++	mount_t top = rootvnode != NULLVP ? rootvnode->v_mount : NULL;
++	mount_t base = (top != NULL && top->mnt_vnodecovered != NULLVP) ? top->mnt_vnodecovered->v_mount : NULL;
++	kprintf("GTA4L-UNION: top=%x/%x base=%x/%x identity=%d\n",
++	    top ? top->mnt_vfsstat.f_fsid.val[0] : 0, top ? top->mnt_vfsstat.f_fsid.val[1] : 0,
++	    base ? base->mnt_vfsstat.f_fsid.val[0] : 0, base ? base->mnt_vfsstat.f_fsid.val[1] : 0,
++	    native_union_identity(base) == top);
++	for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
++		vnode_t vp = NULLVP;
++		int err = vnode_lookup(paths[i], 0, &vp, ctx);
++		if (err) {
++			kprintf("GTA4L-LSIDS: %u error=%d\n", (unsigned)i, err);
++			continue;
++		}
++		mount_t mp = vp->v_mount;
++		mount_t eff = native_union_identity(mp);
++		kprintf("GTA4L-LSIDS: %u raw=%x/%x id=%x/%x\n", (unsigned)i,
++		    mp->mnt_vfsstat.f_fsid.val[0], mp->mnt_vfsstat.f_fsid.val[1],
++		    eff->mnt_vfsstat.f_fsid.val[0], eff->mnt_vfsstat.f_fsid.val[1]);
++		vnode_put(vp);
++	}
++}
+ static void
+ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
+ {
+ 	uint32_t enabled = 0;
++	extern void kprintf(const char *format, ...);
+ 	if (!PE_parse_boot_argn("staged-apps", &enabled, sizeof(enabled)) || enabled != 1) {
+ 		return;
+ 	}
+ 	vfs_context_t ctx = vfs_context_current();
+-	vnode_t vp = NULLVP, covered = data_mount->mnt_vnodecovered;
+-	int error = covered ? vnode_getwithref(covered) : ENOENT;
+-	if (!error) {
+-		error = vnode_lookupat("staged_system_apps", VNODE_LOOKUP_NOFOLLOW | VNODE_LOOKUP_NOCROSSMOUNT, &vp, ctx, covered);
+-		vnode_put(covered);
+-	}
+-	if (!error && vnode_vtype(vp) != VDIR) {
+-		error = ENOTDIR;
+-	}
+-	if (!error) {
+-		native_staged_apps_stage = 1;
+-		error = native_staged_apps_mkdir(p, scratch, native_staged_apps_path);
++	native_cryptex_os_view(p, scratch);
++	vnode_t marker = NULLVP;
++	int have_marker = !vnode_lookup(native_staged_apps_marker, VNODE_LOOKUP_NOFOLLOW, &marker, ctx);
++	if (have_marker) {
++		vnode_put(marker);
++		native_staged_apps_stage = 3;
++	} else {
++		vnode_t vp = NULLVP, covered = data_mount->mnt_vnodecovered;
++		int error = covered ? vnode_getwithref(covered) : ENOENT;
+ 		if (!error) {
+-			error = native_staged_apps_bind(p, scratch, vp);
+-			vp = NULLVP;   /* the iocount was consumed by mount */
++			error = vnode_lookupat("staged_system_apps", VNODE_LOOKUP_NOFOLLOW | VNODE_LOOKUP_NOCROSSMOUNT, &vp, ctx, covered);
++			vnode_put(covered);
++		}
++		if (!error && vnode_vtype(vp) != VDIR) {
++			error = ENOTDIR;
++		}
++		if (!error) {
++			native_staged_apps_stage = 1;
++			error = native_staged_apps_mkdir(p, scratch, native_staged_apps_path);
+ 			if (!error) {
+-				native_staged_apps_stage = 2;
++				const uint32_t chunk = 1024 * 1024;
++				uint8_t *buffer = kalloc_data(chunk, Z_WAITOK);
++				char *path = kalloc_data(MAXPATHLEN, Z_WAITOK);
++				if (buffer && path) {
++					strlcpy(path, native_staged_apps_path, MAXPATHLEN);
++					native_staged_apps_walk(p, scratch, vp, path, MAXPATHLEN, buffer, chunk, ctx);
++					if (!native_staged_apps_failed) {
++						int marker_error = native_gpu_addon_write(native_staged_apps_marker, (const uint8_t *)"1\n", 2, 0644, ctx);
++						if (marker_error > 0) {
++							native_staged_apps_fail(marker_error);
++							native_staged_apps_stage = -2;
++						} else {
++							native_staged_apps_stage = 2;
++						}
++					} else {
++						native_staged_apps_stage = -2;
++					}
++				} else {
++					native_staged_apps_fail(ENOMEM);
++					native_staged_apps_stage = -2;
++				}
++				if (buffer) {
++					kfree_data(buffer, chunk);
++				}
++				if (path) {
++					kfree_data(path, MAXPATHLEN);
++				}
+ 			}
+ 		}
++		if (vp != NULLVP) {
++			vnode_put(vp);
++		}
++		if (error) {
++			native_staged_apps_fail(error);
++			native_staged_apps_stage = -1;
++		}
+ 	}
+-	if (vp != NULLVP) {
+-		vnode_put(vp);
++	if (!native_staged_apps_failed) {
++		if (native_cryptex_os_stage < 4) {
++			native_staged_apps_fail(native_cryptex_os_status > 0 ? native_cryptex_os_status : EIO);
++		}
+ 	}
+-	native_staged_apps_error = error;
+-	if (error) {
+-		native_staged_apps_stage = -1;
++	if (!native_staged_apps_failed) {
++		/* Restore the staged app bundles and show them where LaunchServices scans system apps. */
++		vnode_t staged = NULLVP, staged_off = NULLVP;
++		int restore_error = 0;
++		if (!vnode_lookup("/private/var/staged_system_apps", VNODE_LOOKUP_NOFOLLOW, &staged, ctx)) {
++			vnode_put(staged);
++		} else if (!vnode_lookup("/private/var/staged_system_apps.off", VNODE_LOOKUP_NOFOLLOW, &staged_off, ctx)) {
++			vnode_put(staged_off);
++			struct rename_args rename_request = {.from = scratch + 0xc00, .to = scratch + 0xd00};
++			int32_t rename_result = 0;
++			restore_error = copyout("/private/var/staged_system_apps.off", rename_request.from, 36) ||
++			    copyout("/private/var/staged_system_apps", rename_request.to, 32) ||
++			    rename(p, &rename_request, &rename_result);
++		} else {
++			restore_error = ENOENT;
++		}
++		if (restore_error) {
++			native_staged_apps_fail(restore_error);
++		} else {
++			/* LaunchServices seeds from /Applications and never scans /private/var/staged_system_apps,
++			 * so overlay the staged bundles read-only over /Applications (root-owned view) each boot.
++			 * Report the overlay as part of the root union volume so lsd keeps its app records across
++			 * reboots instead of treating /Applications as an ephemeral container. */
++			native_staged_apps_view_status = native_cryptex_os_bind(p, scratch, native_staged_apps_path, "/Applications", MNT_UNION);
++			if (native_staged_apps_view_status) {
++				native_staged_apps_fail(native_staged_apps_view_status);
++			} else {
++				vnode_t apps_view = NULLVP;
++				int view_error = vnode_lookup("/Applications", VNODE_LOOKUP_NOFOLLOW, &apps_view, ctx);
++				if (!view_error) {
++					mount_t view_mount = apps_view->v_mount;
++					vnode_put(apps_view);
++					if (view_mount == NULL || view_mount == rootvnode->v_mount) {
++						view_error = EINVAL;
++					} else {
++						native_apps_view_mount = view_mount;
++					}
++				}
++				if (view_error) {
++					native_staged_apps_view_status = view_error;
++					native_staged_apps_fail(view_error);
++				}
++			}
++			if (!native_staged_apps_failed) {
++				/* The AppPlaceholders scan would otherwise overwrite the real records with incomplete
++				 * placeholders, so hide that directory from lsd with an empty read-only bind. */
++				int empty_error = native_staged_apps_mkdir(p, scratch, "/private/var/ngpu");
++				if (!empty_error) {
++					empty_error = native_staged_apps_mkdir(p, scratch, "/private/var/ngpu/empty");
++				}
++				if (!empty_error) {
++					native_staged_apps_placeholders_status = native_cryptex_os_bind(p, scratch,
++					    "/private/var/ngpu/empty", "/System/Library/AppPlaceholders", 0);
++					if (native_staged_apps_placeholders_status) {
++						empty_error = native_staged_apps_placeholders_status;
++					}
++				}
++				if (empty_error) {
++					native_staged_apps_placeholders_status = empty_error;
++					native_staged_apps_fail(empty_error);
++				}
++			}
++		}
++	}
++	if (!native_staged_apps_failed) {
++		vnode_t ls_marker = NULLVP;
++		if (vnode_lookup(native_staged_apps_ls_marker, VNODE_LOOKUP_NOFOLLOW, &ls_marker, ctx)) {
++			/* Remove any migration sentinel and drop the stale LaunchServices store before rebuilding. */
++			struct unlink_args unlink_request = {.path = scratch + 0xc00};
++			int32_t unlink_result = 0;
++			int hide_error = copyout(native_staged_apps_migration_sentinel, unlink_request.path,
++			    sizeof(native_staged_apps_migration_sentinel));
++			if (!hide_error) {
++				hide_error = unlink(p, &unlink_request, &unlink_result);
++				if (hide_error == ENOENT) {
++					hide_error = 0;
++				}
++			}
++			if (hide_error) {
++				native_staged_apps_fail(hide_error);
++			} else {
++				int cache_error = native_staged_apps_drop_ls_cache(p, scratch, ctx);
++				if (cache_error) {
++					native_staged_apps_fail(cache_error);
++				} else {
++					int ls_marker_error = native_gpu_addon_write(native_staged_apps_ls_marker,
++					    (const uint8_t *)"1\n", 2, 0644, ctx);
++					if (ls_marker_error > 0) {
++						native_staged_apps_fail(ls_marker_error);
++					}
++				}
++			}
++		} else {
++			vnode_put(ls_marker);
++		}
+ 	}
++	native_staged_apps_lsids();
++	kprintf("GTA4L-APPS: stage=%d dirs=%u files=%u mib=%u ls=%u failed=%u error=%d cryptex=%d/%d appsview=%d placeholders=%d\n",
++	    (int)native_staged_apps_stage, (unsigned)native_staged_apps_dirs,
++	    (unsigned)native_staged_apps_files, (unsigned)native_staged_apps_mib,
++	    (unsigned)native_staged_apps_ls_dropped, (unsigned)native_staged_apps_failed,
++	    (int)native_staged_apps_error, (int)native_cryptex_os_stage, (int)native_cryptex_os_status,
++	    (int)native_staged_apps_view_status, (int)native_staged_apps_placeholders_status);
+ }
+ 
+ static int

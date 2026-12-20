@@ -3,16 +3,21 @@
 """Check the gta4l 18.7.12 built-in boot-argument defaults.
 
 The 18.7.12 command line is capped at 1,000 bytes by DarwinBoot/XNU's
-1,024-byte CommandLine ABI. Board-stable arguments live in
-configs/gta4l_18_bootargs and are compiled into the kernel; the XNU patch
-makes PE_parse_boot_argn fall back to them only when a key is absent from
-the command line. This gate pins:
+1,024-byte CommandLine ABI. Board-stable system routing lives in
+configs/gta4l_18_bootargs and is compiled into the kernel; the XNU patch
+makes PE_parse_boot_argn fall back to it only when a key is absent from
+the command line. Confirmed gta4l hardware services default on in their
+drivers, so boot arguments are reserved for system policy and
+diagnostic/logging controls. This gate pins:
 
-  - the defaults file (valid names, unique keys, no dash flags, no
-    gta4l-log/gta4l-data-persist, gta4l-cpufreq=1 present);
+  - the defaults file (valid names, unique keys, no dash flags, exact
+    shared system routing, no confirmed hardware enable keys);
   - the short 18 command line and its disjointness from the defaults;
-  - the effective argument set and command-line precedence semantics;
-  - the archive, defconfig force-load, patch series entries and XNU patch.
+  - the effective argument set, command-line precedence and the
+    1,024-byte buffer budget with the live panel suffix;
+  - the hardcoded default-on hardware services and their opt-outs;
+  - the archive, defconfig force-load, patch series entries and XNU patch;
+  - the unchanged 17.7.11 command line and diagnostic budget.
 
 No kernel, image or device is touched.
 """
@@ -32,16 +37,33 @@ SOURCE = ROOT / 'package' / 'Gta4lBootArgs.c'
 BUILD = ROOT / 'scripts' / 'build-gta4l-boot-args.py'
 
 DEAD = {'fb-base', 'fb-width', 'fb-height', 'fb-stride', 'panel-rot'}
-REQUIRED = {
-    'gta4l-cpufreq': '1', 'gta4l-touch': '1', 'gta4l-touch-hid': '1',
-    'sheng-touch-hid': '1', 'dk': '0',
-    'gta4l-backlight': '1', 'gta4l-panel-power': '1',
-    'gta4l-legacy-display': '1', 'gta4l-boot-logo': '1',
-    'gta4l-buttons-hid': '1', 'gta4l-emmc-block': '3',
-    'gta4l-emmc-ddr52': '2', 'sheng-pmgr': '2', 'aks': '1',
-    'offline-key-events': '1', 'aks-sls': '3', 'staged-apps': '1', 'sheng-vsync': '60',
-    'armcpu-timer-intid': '19', 'armcpu-spi-ipi-base': '536',
-    'sheng-smp': '1', 'cpus': '8', 'gta4l-data-persist': '3',
+SHARED_DEFAULTS = {
+    'disable-watchdogd': '1',
+    'disable-jobs': ('com.apple.locationd,com.apple.identityservicesd,'
+                     'com.apple.fairplayd.A2'),
+    'armcpu-timer-intid': '19',
+    'sheng-smp': '1',
+    'armcpu-self-ipi': '1',
+    'armcpu-spi-ipi': '1',
+    'armcpu-spi-ipi-base': '536',
+    'staged-apps': '1',
+    'dk': '0',
+    'offline-mobile-graphics-load': '1',
+}
+HARDWARE_KEYS = {
+    'sheng-pmgr', 'offline-key-events', 'aks', 'aks-sls',
+    'gta4l-cpufreq', 'gta4l-emmc-ddr52', 'gta4l-emmc-block',
+    'gta4l-emmc-windows', 'gta4l-emmc-verify', 'gta4l-emmc-dma',
+    'gta4l-emmc-root', 'gta4l-backlight', 'gta4l-panel-power',
+    'gta4l-touch', 'gta4l-touch-hid', 'gta4l-touch-poll',
+    'gta4l-touch-reset', 'gta4l-touch-spimode', 'sheng-touch-hid',
+    'gta4l-legacy-display', 'offline-legacy-phase', 'offline-legacy-gop',
+    'offline-legacy-unit-scale', 'offline-legacy-pm',
+    'offline-legacy-validate', 'offline-legacy-transfer',
+    'offline-legacy-cpu-present', 'offline-legacy-register',
+    'sheng-vsync', 'sheng-vsync-fixed', 'gta4l-buttons-hid',
+    'gta4l-chg-persist', 'gta4l-battery', 'gta4l-usb',
+    'gta4l-usb-stack', 'gta4l-usb-delay', 'gta4l-r1',
 }
 
 
@@ -88,6 +110,12 @@ def main():
     keys = [arg.partition('=')[0] for arg in defaults]
     if len(set(keys)) != len(keys):
         bad.append('duplicate default keys')
+    default_map = {arg.partition('=')[0]: arg.partition('=')[2] for arg in defaults}
+    if default_map != SHARED_DEFAULTS:
+        bad.append('unexpected 18 defaults: ' + ' '.join(defaults))
+    if set(keys) & HARDWARE_KEYS:
+        bad.append('confirmed hardware key still in defaults: ' +
+                   ', '.join(sorted(set(keys) & HARDWARE_KEYS)))
     cmd_keys = [arg.partition('=')[0] for arg in cmdline]
     if len(set(cmd_keys)) != len(cmd_keys):
         bad.append('duplicate command-line keys')
@@ -102,63 +130,118 @@ def main():
     if cmd_keys != ['serial', 'gta4l-boot-logo', 'cpus', 'gta4l-data-persist',
                     'debug', 'keepsym', '-no_corpses']:
         bad.append('unexpected 18 command line: ' + ' '.join(cmdline))
-    if lookup(defaults, 'gta4l-cpufreq') != '1':
-        bad.append('gta4l-cpufreq=1 missing from defaults')
+    if set(cmd_keys) & HARDWARE_KEYS:
+        bad.append('confirmed hardware key still on 18 command line: ' +
+                   ', '.join(sorted(set(cmd_keys) & HARDWARE_KEYS)))
     effective = cmdline + defaults
-    for key, value in REQUIRED.items():
+    for key, value in SHARED_DEFAULTS.items():
         if lookup(effective, key) != value:
             bad.append(f'effective {key}={value} missing')
-    # Precedence: command-line value wins over the default; =0 opts out.
-    override = ['gta4l-touch-hid=0'] + defaults
-    if lookup(override, 'gta4l-touch-hid') != '0':
+    # Precedence: command-line value wins over the default.
+    override = ['sheng-smp=0'] + defaults
+    if lookup(override, 'sheng-smp') != '0':
         bad.append('command line does not override default')
-    if lookup(override, 'gta4l-touch') != '1':
+    if lookup(override, 'disable-watchdogd') != '1':
         bad.append('unrelated default changed by override')
     # Exact key names: touch does not match touch-hid and vice versa.
     if lookup(['gta4l-touch=0'], 'gta4l-touch-hid') is not None:
         bad.append('prefix collision')
-    if lookup(defaults, 'disable-jobs') != (
-            'com.apple.locationd,com.apple.identityservicesd,'
-            'com.apple.fairplayd.A2'):
+    if lookup(defaults, 'disable-jobs') != SHARED_DEFAULTS['disable-jobs']:
         bad.append('comma value not preserved')
     if len(' '.join(effective)) > 1000:
         bad.append('effective arguments exceed 1000 bytes')
-    # A diagnostic payload prepends its own switches to the explicit command
-    # line. The kernel appends defaults into the 1024-byte GTA4L_BOOT_LINE_LENGTH
-    # buffer (the XNU CommandLine hard limit). Keep the full diagnostic
-    # effective line below it so trailing defaults are never truncated.
-    diagnostics = ['gta4l-log=1', 'gta4l-usb=31', 'gta4l-r1=1',
-                   'gta4l-usb-return=600', 'gta4l-usb-stack=1',
-                   'gta4l-usb-delay=150']
+    # A diagnostic payload adds only logging/probe controls. UniXNU also
+    # appends the live panel token at boot, so budget the longest supported
+    # suffix and keep the full effective line below the hard 1,024-byte
+    # GTA4L_BOOT_LINE_LENGTH buffer so trailing defaults are never truncated.
+    diagnostics = ['gta4l-log=1', 'gta4l-buttons-log=1',
+                   'gta4l-handoff-audit=1', 'gta4l-usb-return=600']
+    live_panel = 'gta4l-touch-nt-panel=hx83102e_tianma_tianma_al'
     payload_cmd = [a for a in diagnostics
-                   if a.partition('=')[0] not in set(cmd_keys)] + cmdline
+                   if a.partition('=')[0] not in set(cmd_keys)] + cmdline + [live_panel]
     payload_keys = {a.partition('=')[0] for a in payload_cmd}
     payload_effective = payload_cmd + [
         d for d in defaults if d.partition('=')[0] not in payload_keys]
     source_text = SOURCE.read_text()
-    touch_c = (ROOT / 'package' / 'Gta4lHimaxTouch.c').read_text()
-    if 'static uint32_t gta4l_touch_mode = 3u;' not in touch_c:
-        bad.append('Himax touch code default is no longer SPI mode 3')
-    if (lookup(defaults, 'gta4l-legacy-display') != '1' or
-            lookup(defaults, 'offline-mobile-graphics-load') != '1'):
-        bad.append('legacy display probe path lost gta4l-legacy-display/mobile-graphics-load')
-    if lookup(defaults, 'offline-legacy-register') is not None:
-        bad.append('offline-legacy-register is redundant with gta4l-legacy-display')
-    if lookup(defaults, 'gta4l-touch-spimode') is not None:
-        bad.append('gta4l-touch-spimode=3 is redundant with the Himax code default')
     match = re.search(r'#define\s+GTA4L_BOOT_LINE_LENGTH\s+(\d+)u?', source_text)
     if not match:
         bad.append('Gta4lBootArgs.c lacks GTA4L_BOOT_LINE_LENGTH')
+        line_limit = 0
     else:
         line_limit = int(match.group(1))
+        if line_limit != 1024:
+            bad.append(f'GTA4L_BOOT_LINE_LENGTH is {line_limit}, must stay 1024')
         if len(' '.join(payload_effective)) >= line_limit:
             bad.append(
                 f'diagnostic effective arguments {len(" ".join(payload_effective))} B '
                 f'exceed GTA4L_BOOT_LINE_LENGTH {line_limit}')
-    for key, value in (('gta4l-boot-logo', '1'), ('gta4l-buttons-hid', '1'),
-                       ('gta4l-chg-persist', '1')):
-        if lookup(payload_effective, key) != value:
-            bad.append(f'diagnostic effective {key}={value} missing')
+    if any(key in HARDWARE_KEYS for key in payload_keys):
+        bad.append('diagnostic payload still carries hardware enable keys')
+    for key in ('gta4l-log', 'gta4l-buttons-log', 'gta4l-boot-logo'):
+        if lookup(payload_effective, key) != '1':
+            bad.append(f'diagnostic effective {key}=1 missing')
+
+    # Confirmed hardware services default on in code (boot args drive only
+    # diagnostics/logging or explicit opt-out overrides).
+    code_checks = {
+        'package/Gta4lHandoffAudit.c': [
+            'int enabled = 1;', 'int backlight = 1;', 'gta4l_buttons_log',
+            'GTA4L_BUTTONS_LOG_ARG'],
+        'package/Gta4lBattery.c': [
+            'int enabled = 1;', 'int persist = 1;', 'persist = 1;'],
+        'package/Gta4lHimaxTouch.c': [
+            'int value = 1;',
+            'gta4l_touch_hid = (parsed && (value == 0)) ? 0u : 1u;',
+            'gta4l_touch_poll = (parsed && (value == 0)) ? 0u : 1u;',
+            'gta4l_touch_reset_gpio = (parsed && (value == 0)) ? 0u : 1u;'],
+        'package/Gta4lHidProbe.cpp': [
+            'unsigned touch = 1;', 'gta4l_buttons_logging()'],
+        'package/NativeHidInput.cpp': [
+            'unsigned touch=1;', 'touchEnabled=(touch==1);',
+            'gta4l_buttons_logging()'],
+        'package/Gta4lEmmcBlock.cpp': [
+            'blockTokens = 1;',
+            'value = GTA4L_EMMC_BLOCK_MODE_REPORT_CHUNKED;',
+            'uint32_t ddr52 = 2u;'],
+        'package/Gta4lUsb.c': [
+            'int mask = (int)GTA4L_USB_STAGE_ALL;',
+            'unsigned return_seconds = 0;',
+            'u4_wanted = u4_stack != 0;'],
+        'package/Gta4lUsbDevice.cpp': [
+            'unsigned delay = 150;', 'unsigned stack_enabled = 1;'],
+        'package/Gta4lReset.c': ['int enabled = 1;'],
+        'package/ShengPlatformPower.cpp': ['unsigned mode = 2;'],
+        'package/Gta4lKeyStoreProbe.cpp': [
+            'unsigned value = 1;', 'unsigned value = 3;',
+            'unsigned enabled = 1, state = 1, original = 0;'],
+        'patches/xnu-11417/gta4l-s5z35-cpufreq.patch': [
+            'uint32_t mode = 1;', '(mode == 0U)'],
+        'patches/xnu/gta4l-s5z35-cpufreq.patch': [
+            'uint32_t mode = 1;', '(mode == 0U)'],
+        'patches/xnu-11417/gta4l-legacy-display-probe.patch': [
+            'int gta4l_display = 1;'],
+        'scripts/build-gta4l-legacy-display-22H390.py': [
+            'unsigned enabled = 1;', 'unsigned phase = 4;',
+            'unsigned optValidate = 1, optTransfer = 1, optRetire = 0, optCpuPresent = 1;',
+            'unsigned optVsyncHz = 60, optVsyncFixed = 1;',
+            'static uint32_t panelPower = 1;'],
+    }
+    for relative, needles in code_checks.items():
+        path = ROOT / relative
+        if not path.is_file():
+            bad.append(f'missing helper-default source: {relative}')
+            continue
+        text = path.read_text()
+        for needle in needles:
+            if needle not in text:
+                bad.append(f'{relative} lost default-on marker: {needle}')
+    if 'return_seconds = 180u;' in (ROOT / 'package' / 'Gta4lUsb.c').read_text():
+        bad.append('gta4l-usb auto-return must stay a diagnostic opt-in')
+    if 'int persist = 0;' in (ROOT / 'package' / 'Gta4lBattery.c').read_text():
+        bad.append('charger persistence regressed to default off')
+    if 'tokens = 0;' in (ROOT / 'package' / 'Gta4lHimaxTouch.c').read_text()[:3000]:
+        bad.append('Himax touch regressed to default off')
+
     cmd17 = board['payload']['kernel_args']
     if len(' '.join(cmd17)) > 1000:
         bad.append('17 command line exceeds 1000 bytes')
@@ -181,9 +264,7 @@ def main():
     }.items():
         if lookup(cmd17, key) != value:
             bad.append(f'17 {key}={value} missing')
-    if lookup(cmd17, 'disable-jobs') != (
-            'com.apple.locationd,com.apple.identityservicesd,'
-            'com.apple.fairplayd.A2'):
+    if lookup(cmd17, 'disable-jobs') != SHARED_DEFAULTS['disable-jobs']:
         bad.append('17 disable-jobs missing or changed')
     archives = board['os_overrides']['ipados-18.7.12-22H390']['kernel']['archives']
     if 'build-gta4l-boot-args.py' not in archives:
@@ -202,10 +283,9 @@ def main():
                    'gta4l_boot_args_log', 'bsd/kern/bsd_init.c'):
         if needle not in patch:
             bad.append(f'patch lacks {needle}')
-    source = SOURCE.read_text()
-    if 'gta4l_boot_args_effective' not in source:
+    if 'gta4l_boot_args_effective' not in source_text:
         bad.append('source lacks gta4l_boot_args_effective')
-    if 'gta4l_boot_args_has_key' not in source:
+    if 'gta4l_boot_args_has_key' not in source_text:
         bad.append('source lacks command-line key filter')
     if 'PE_parse_boot_argn_internal' in patch:
         bad.append('patch must not duplicate the parser fallback')
@@ -213,7 +293,8 @@ def main():
         raise SystemExit('boot-args gate failed: ' + '; '.join(bad))
     print(f'PASS gta4l 18/17 boot args: 18 cmdline {len(cmdline)} args '
           f'{len(" ".join(cmdline))} B, defaults {len(defaults)} args '
-          f'{len(" ".join(defaults))} B; 17 cmdline {len(cmd17)} args '
+          f'{len(" ".join(defaults))} B, diagnostic {len(" ".join(payload_effective))} B '
+          f'< {line_limit} B; 17 cmdline {len(cmd17)} args '
           f'{len(" ".join(cmd17))} B, diagnostic {len(diagnostic17)} B')
 
 

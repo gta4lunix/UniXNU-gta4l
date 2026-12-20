@@ -134,8 +134,8 @@ def main():
          '\tgta4l_himax_notify();\n',
          '\t__atomic_store_n(&gta4l_events_lock, 0u, __ATOMIC_RELEASE);\n'),
         ('probe-gate-open', 'probe',
-         'if (!PE_parse_boot_argn("gta4l-touch-hid", &touch, sizeof touch) || touch != 1) {',
-         'if (0) {'),
+         'unsigned touch = 1;\n    (void)PE_parse_boot_argn("gta4l-touch-hid", &touch, sizeof touch);',
+         'unsigned touch = 0;'),
     ]
     for name, key, old, new in controls:
         mutated = dict(texts)

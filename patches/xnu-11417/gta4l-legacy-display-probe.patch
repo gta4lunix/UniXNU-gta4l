@@ -1,13 +1,14 @@
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -1333,7 +1333,17 @@
+@@ -1333,7 +1333,18 @@
  		}
  	}
  
-+	int gta4l_display = 0;
-+	if (PE_parse_boot_argn("gta4l-legacy-display", &gta4l_display,
-+	    sizeof(gta4l_display)) && gta4l_display) {
++	int gta4l_display = 1;
++	(void)PE_parse_boot_argn("gta4l-legacy-display", &gta4l_display,
++	    sizeof(gta4l_display));
++	if (gta4l_display) {
 +		extern void native_legacy_display_probe(void);
 +		native_legacy_display_probe();
 +	}

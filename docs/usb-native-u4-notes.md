@@ -48,8 +48,10 @@ Read from the prelinked kernelcache `out/ipsw/22H390/kernelcache.decompressed`:
   `chip_id = "8010"` (iPad7,11); `/chosen` `board-id` 12/28 and
   `security-domain` 1 through `[adt.chosen.u32]` / the 18 override.
 - Lock state 3 in the 18 defaults: `aks-sls=3`.
-- Union root fsid: `patches/xnu/gta4l-union-statfs-fsid.patch` in both 18
-  series (same rule as `native-union-statfs-fsid.patch` on newer xnu).
+- Union root fsid: the 18 series apply `patches/xnu-11417/gta4l-union-one-volume.patch`
+  (one identity at `/` for `getfsstat`, `statfs`, `stat`, `getattrlist` and
+  `getattrlistbulk`, extending `native-union-statfs-fsid.patch` for LaunchServices);
+  the 17 series keeps `gta4l-union-statfs-fsid.patch`.
 - 18 prelink roots add `com.apple.iokit.IOUSBDeviceFamily` and
   `com.apple.driver.AppleUSBDeviceMux` (AppleUSBCommon arrives as a
   dependency); still inert without a controller subclass.

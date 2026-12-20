@@ -138,10 +138,10 @@ native_aks_state_enabled(void)
 	static int cached = -1;
 
 	if (cached < 0) {
-		unsigned value = 0;
+		unsigned value = 1;
 
-		cached = PE_parse_boot_argn("aks", &value,
-		    sizeof(value)) && value == 1;
+		(void)PE_parse_boot_argn("aks", &value, sizeof(value));
+		cached = value == 1;
 	}
 	return cached == 1;
 }
@@ -155,11 +155,11 @@ native_aks_lock_state(void)
 	static int cached = -1;
 
 	if (cached < 0) {
-		unsigned value = 0;
+		unsigned value = 3;
 
 		if (!PE_parse_boot_argn("aks-sls", &value,
 		    sizeof(value)) || value > 7) {
-			value = 0;
+			value = 3;
 		}
 		cached = (int)value;
 	}
@@ -354,17 +354,16 @@ native_aks_summary(char *out, unsigned capacity)
 static void
 native_keyevents_probe_once(void)
 {
-	unsigned enabled = 0, state = 0, original = 0;
+	unsigned enabled = 1, state = 1, original = 0;
 
 	if (native_keyevents_stage != 0) {
 		return;
 	}
-	if (!PE_parse_boot_argn("offline-key-events", &enabled,
-	    sizeof(enabled)) || enabled != 1) {
+	if (PE_parse_boot_argn("offline-key-events", &enabled,
+	    sizeof(enabled)) && enabled != 1) {
 		return;
 	}
-	if (!PE_parse_boot_argn("aks", &state, sizeof(state)) ||
-	    state != 1) {
+	if (PE_parse_boot_argn("aks", &state, sizeof(state)) && state != 1) {
 		return;
 	}
 	native_keyevents_stage = 1;

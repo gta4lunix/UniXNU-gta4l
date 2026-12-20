@@ -1072,13 +1072,10 @@ static void
 u4_delayed_start_thread(void *arg, wait_result_t wait_result)
 {
 	IOUSBDeviceController *self = (IOUSBDeviceController *)arg;
-	unsigned delay = 0;
+	unsigned delay = 150;
 
 	(void)wait_result;
-	if (!PE_parse_boot_argn("gta4l-usb-delay", &delay, sizeof(delay)) ||
-	    delay == 0u) {
-		delay = 1u;
-	}
+	(void)PE_parse_boot_argn("gta4l-usb-delay", &delay, sizeof(delay));
 	IOSleep(delay * 1000u);
 	u4hw.start_pending = 0;
 	gta4l_usbdev_update_descriptor(self);
@@ -1090,11 +1087,11 @@ void
 Gta4lUsbDevice::goOnBus(bool on)
 {
 	if (on && !u4hw.started && !u4hw.start_pending) {
-		unsigned delay = 0;
+		unsigned delay = 150;
 		thread_t thread = nullptr;
 
-		if (PE_parse_boot_argn("gta4l-usb-delay", &delay, sizeof(delay)) &&
-		    delay != 0u) {
+		(void)PE_parse_boot_argn("gta4l-usb-delay", &delay, sizeof(delay));
+		if (delay != 0u) {
 			u4hw.start_pending = 1u;
 			if (kernel_thread_start(u4_delayed_start_thread, this,
 			    &thread) == KERN_SUCCESS) {
@@ -1532,9 +1529,10 @@ gta4l_usb_native_start(void)
 	nub->setName("usb-drd0");
 	nub->setProperty("bus-number", bus);
 	OSSafeReleaseNULL(bus);
-	unsigned stack_enabled = 0;
-	if (PE_parse_boot_argn("gta4l-usb-stack", &stack_enabled,
-	    sizeof(stack_enabled)) && stack_enabled != 0u) {
+	unsigned stack_enabled = 1;
+	(void)PE_parse_boot_argn("gta4l-usb-stack", &stack_enabled,
+	    sizeof(stack_enabled));
+	if (stack_enabled != 0u) {
 		usbdevSetString(nub, "configuration-string", "standardBringup");
 	}
 	usbdevSetU32(nub, "vendor-id", 0x5acu);

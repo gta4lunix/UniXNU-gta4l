@@ -2,10 +2,10 @@
 // Starts the HID device of ShengHidInput (NativeHidInput.cpp, an unchanged copy of UniXNU ShengHidInput 71a40e7) for the
 // gta4l touch probe and provides the three board functions it calls. Adapted from OddlyLabs/unixnu-fuxi package/FuxiHidProbe.cpp (BSD-2-Clause-Patent) and UniXNU-sheng package/HidInputProbe.cpp
 // (native_hid_input_probe, native_hid_live_checkpoint) without sheng's display hooks and Home-button automation. It creates
-// sheng's default device, keyboard collection first and digitizer second (native_hid_input_allocate; the payload passes both gta4l-touch-hid=1
-// and sheng-touch-hid=1, the former for the probe and the latter for the digitizer collection), the arrangement whose event driver attaches; on the device the touch-only one (sheng-touch-split)
+// sheng's default device, keyboard collection first and digitizer second (native_hid_input_allocate; both gta4l-touch-hid and
+// sheng-touch-hid default on, the former for the probe and the latter for the digitizer collection; set either to 0 to disable), the arrangement whose event driver attaches; on the device the touch-only one (sheng-touch-split)
 // started but no IOHIDEventDriver attached to it (evidence/2026-11-02-first-boot.md). Gta4lHimaxTouch.c calls
-// gta4l_hid_start once sensing runs, with gta4l-touch-hid=1; the device then turns every contact set the probe publishes into a
+// gta4l_hid_start once sensing runs, with gta4l-touch-hid defaulting on; the device then turns every contact set the probe publishes into a
 // digitizer report (native_touch_hid_reports, the hid counter of the touch report).
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
@@ -40,21 +40,25 @@ extern volatile uint32_t native_touch_edge_stats[4];   // NativeHidInput: [0] ed
 extern "C" bool native_hid_input_requested(void) {return false;}   // no automatic Home presses
 
 // NativeHidInput installs its report-2 sink when the HID device starts. Keep it and start the
-// debounced PM6125 poll only when gta4l-buttons-hid=1 is present; without that argument the sink
-// is stored and never called, so the release image is unchanged.
+// debounced PM6125 poll by default; gta4l-buttons-hid=0 disables it and gta4l-buttons-log=1
+// enables its diagnostics.
 extern "C" int gta4l_buttons_start(void (*)(uint32_t));
+extern "C" int gta4l_buttons_logging(void);
 
 static void (*g_buttons_sink)(void *, uint32_t);
 static void *g_buttons_context;
 
 static void gta4l_buttons_hid(uint32_t mask) {
+    if (gta4l_buttons_logging()) IOLog("GTA4L-BTN callback mask=0x%x sink=%d\n", (unsigned)mask, g_buttons_sink != nullptr);
     if (g_buttons_sink) g_buttons_sink(g_buttons_context, mask);
 }
 
 extern "C" void native_buttons_set_sink(void (*sink)(void *, uint32_t), void *context) {
+    int started = 0;
     g_buttons_sink = sink;
     g_buttons_context = context;
-    if (sink && context) (void)gta4l_buttons_start(gta4l_buttons_hid);
+    if (sink && context) started = gta4l_buttons_start(gta4l_buttons_hid);
+    if (gta4l_buttons_logging()) IOLog("GTA4L-BTN sink set=%d ctx=%d started=%d\n", sink != nullptr, context != nullptr, started);
 }
 
 extern "C" void native_hid_input_observed(unsigned event, int result) {
@@ -122,8 +126,9 @@ static void startThread(void *, wait_result_t) {
     if (handle) {native_hid_static_init(); st[5] = OSMetaClass::postModLoad(handle);}
     if (!handle || st[5]) {st[7] = 4; resource->release(); return;}
     st[0] = 5;
-    unsigned touch = 0;
-    if (!PE_parse_boot_argn("gta4l-touch-hid", &touch, sizeof touch) || touch != 1) {st[7] = 6; resource->release(); return;}
+    unsigned touch = 1;
+    (void)PE_parse_boot_argn("gta4l-touch-hid", &touch, sizeof touch);
+    if (touch != 1) {st[7] = 6; resource->release(); return;}
     IOService *device = native_hid_input_allocate();
     bool ok = device && device->metaCast("IOHIDDevice");
     if (ok) {st[6] = 1; ok = device->init();}

@@ -171,6 +171,8 @@ gates.append(run('boot-args-defaults', [
     sys.executable, '-B', 'scripts/test-gta4l-boot-args.py', '--require']))
 gates.append(run('battery', [
     sys.executable, '-B', 'scripts/test-gta4l-battery.py', '--require']))
+gates.append(run('staged-apps', [
+    sys.executable, '-B', 'scripts/test-gta4l-apps.py', '--require']))
 gates.append(run('log-window-self-test', [
     sys.executable, '-B', 'scripts/test-gta4l-log-ring.py']))
 gates.append(run('log-window-kernel', [

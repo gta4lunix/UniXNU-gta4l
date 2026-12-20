@@ -3,9 +3,11 @@
 """Static and host tests for the gta4l Rung U1 USB bring-up.
 
 Stage bits on gta4l-usb: 1 read-only audit, 2 GCC/BCR/QUSB2 PHY init,
-4 QSCRATCH/DWC3 HS device start. No PMIC write; the PMI632 check is an
-observer read and gates the PHY reset on APSD done and the VBUS override on
-USBIN plug + APSD done.
+4 QSCRATCH/DWC3 HS device start. The native stack is on by default; the
+mask argument overrides it and 0 disables it. Auto-return is diagnostic only
+(gta4l-usb-return=SECONDS). No PMIC write; the PMI632 check is an observer
+read and gates the PHY reset on APSD done and the VBUS override on USBIN
+plug + APSD done.
 """
 import argparse
 import json
@@ -97,7 +99,9 @@ def main():
     assert 'mask &= (int)GTA4L_USB_STAGE_ALL' in code
     assert 'IOSleep(8000)' in code and 'gta4l_log_flush_now' in code
     assert 'gta4l-usb-return' in code and 'usb_return_thread' in code
-    assert 'return_seconds = 180u;' in code and 'GTA4L_USB_STAGE_NATIVE' in code
+    assert 'unsigned return_seconds = 0;' in code
+    assert 'return_seconds = 180u;' not in code, 'auto-return must stay opt-in'
+    assert 'int mask = (int)GTA4L_USB_STAGE_ALL;' in code
     assert 'panic(' not in code
     # Stage gating in the thread.
     thread = body(code, 'usb_thread(void *arg, wait_result_t wait_result)\n{')
@@ -250,10 +254,13 @@ def main():
     assert 'build/gta4l-usb-device/libGta4lUsbDevice.a' in DEFCONFIG17.read_text()
     defaults = [line.split('#', 1)[0].strip()
                 for line in DEFAULTS.read_text().splitlines()]
-    assert not any(x.startswith('gta4l-usb') for x in defaults), 'gta4l-usb must stay opt-in'
+    assert not any(x.startswith('gta4l-usb') for x in defaults), 'USB defaults live in code'
     cmd17 = board['payload']['kernel_args']
     assert 'gta4l-usb=31' in cmd17 and 'gta4l-usb-stack=1' in cmd17
     assert len(' '.join(cmd17)) <= 1000
+    device_cpp = (ROOT / 'package' / 'Gta4lUsbDevice.cpp').read_text()
+    assert 'unsigned delay = 150;' in device_cpp
+    assert 'unsigned stack_enabled = 1;' in device_cpp
     for series in SERIES18:
         text = series.read_text()
         assert 'gta4l-usb.patch' in text, series.name

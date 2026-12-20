@@ -47,6 +47,9 @@ static struct gta4l_spmi gta4l_spmi_ctx;
 static int gta4l_spmi_ready;
 static int gta4l_buttons_launched;
 static gta4l_buttons_callback gta4l_buttons_callback_fn;
+static int gta4l_buttons_last_pon;
+static int gta4l_buttons_last_gpio;
+static int gta4l_buttons_log;
 volatile uint32_t gta4l_buttons_state[4];
 
 static inline uint32_t
@@ -161,6 +164,12 @@ gta4l_spmi_open(void)
 	return gta4l_spmi_ready;
 }
 
+int
+gta4l_buttons_logging(void)
+{
+	return gta4l_buttons_log;
+}
+
 static uint32_t
 gta4l_buttons_sample(void)
 {
@@ -168,6 +177,8 @@ gta4l_buttons_sample(void)
 	int gpio = gta4l_spmi_read8(GTA4L_PM6125_GPIO5_STATUS);
 	uint32_t pressed = 0;
 
+	gta4l_buttons_last_pon = pon;
+	gta4l_buttons_last_gpio = gpio;
 	if (pon < 0 || gpio < 0) {
 		return GTA4L_BUTTONS_ERROR;
 	}
@@ -206,18 +217,35 @@ gta4l_buttons_thread(void *parameter, wait_result_t result)
 	uint32_t candidate = 0;
 	uint32_t stable = 0;
 	uint32_t last = 0;
+	uint32_t polls = 0;
 
 	(void)parameter;
 	(void)result;
 	if (!gta4l_spmi_open()) {
 		gta4l_buttons_state[1] = 1;
+		if (gta4l_buttons_log) {
+			kprintf("GTA4L-BTN spmi-open-fail\n");
+		}
 		thread_terminate(current_thread());
 	}
 	gta4l_buttons_state[0] = 1;
+	if (gta4l_buttons_log) {
+		kprintf("GTA4L-BTN start ver=%x apids=%u pon=%u gpio=%u\n",
+		    (unsigned)gta4l_spmi_ctx.version, (unsigned)gta4l_spmi_ctx.count,
+		    (unsigned)gta4l_apid_map[0x08], (unsigned)gta4l_apid_map[0xc4]);
+	}
 	for (;;) {
 		uint32_t sample = gta4l_buttons_sample();
+		polls++;
 		if (sample == GTA4L_BUTTONS_ERROR) {
 			gta4l_buttons_state[1] = gta4l_buttons_state[1] + 1;
+			if (gta4l_buttons_log && (gta4l_buttons_state[1] == 1u ||
+			    (gta4l_buttons_state[1] % 250u) == 0u)) {
+				kprintf("GTA4L-BTN read-error n=%u pon=%d gpio=%d\n",
+				    (unsigned)gta4l_buttons_state[1],
+				    gta4l_buttons_last_pon,
+				    gta4l_buttons_last_gpio);
+			}
 			IOSleep(GTA4L_BUTTONS_POLL_MS);
 			continue;
 		}
@@ -234,9 +262,22 @@ gta4l_buttons_thread(void *parameter, wait_result_t result)
 			last = candidate;
 			gta4l_buttons_state[2] = mask;
 			gta4l_buttons_state[3] = gta4l_buttons_state[3] + 1;
+			if (gta4l_buttons_log) {
+				kprintf("GTA4L-BTN state=%x hid=%x n=%u pon=%d gpio=%d\n",
+				    (unsigned)candidate, (unsigned)mask,
+				    (unsigned)gta4l_buttons_state[3],
+				    gta4l_buttons_last_pon,
+				    gta4l_buttons_last_gpio);
+			}
 			if (gta4l_buttons_callback_fn != 0) {
 				gta4l_buttons_callback_fn(mask);
 			}
+		}
+		if (gta4l_buttons_log && (polls % 500u) == 0u) {
+			kprintf("GTA4L-BTN poll n=%u last=%u state=%x errors=%u\n",
+			    (unsigned)polls, (unsigned)last,
+			    (unsigned)gta4l_buttons_state[2],
+			    (unsigned)gta4l_buttons_state[1]);
 		}
 		IOSleep(GTA4L_BUTTONS_POLL_MS);
 	}
@@ -245,15 +286,24 @@ gta4l_buttons_thread(void *parameter, wait_result_t result)
 int
 gta4l_buttons_start(gta4l_buttons_callback callback)
 {
-	int enabled = 0;
+	int enabled = 1;
+	int log = 0;
 	thread_t thread;
 
-	if (!PE_parse_boot_argn(GTA4L_BUTTONS_HID_ARG, &enabled,
-	    sizeof(enabled)) || enabled != 1) {
+	(void)PE_parse_boot_argn(GTA4L_BUTTONS_LOG_ARG, &log, sizeof(log));
+	gta4l_buttons_log = (log != 0);
+	if (PE_parse_boot_argn(GTA4L_BUTTONS_HID_ARG, &enabled,
+	    sizeof(enabled)) && enabled == 0) {
+		if (gta4l_buttons_log) {
+			kprintf("GTA4L-BTN disabled\n");
+		}
 		return 0;
 	}
 	if (gta4l_buttons_launched) {
 		gta4l_buttons_callback_fn = callback;
+		if (gta4l_buttons_log) {
+			kprintf("GTA4L-BTN start-already\n");
+		}
 		return 1;
 	}
 	gta4l_buttons_callback_fn = callback;
@@ -261,9 +311,15 @@ gta4l_buttons_start(gta4l_buttons_callback callback)
 	if (kernel_thread_start(gta4l_buttons_thread, 0, &thread) !=
 	    KERN_SUCCESS) {
 		gta4l_buttons_state[1] = 1;
+		if (gta4l_buttons_log) {
+			kprintf("GTA4L-BTN start-thread-fail\n");
+		}
 		return 0;
 	}
 	thread_deallocate(thread);
+	if (gta4l_buttons_log) {
+		kprintf("GTA4L-BTN start-ok\n");
+	}
 	return 1;
 }
 
@@ -360,36 +416,42 @@ gta4l_handoff_audit_run(void)
 		return;
 	}
 	{
-		int backlight = 0;
+		int backlight = 1;
+		int diagnostic = 0;
+
 		if (PE_parse_boot_argn(GTA4L_BACKLIGHT_ARG, &backlight,
-		    sizeof(backlight)) && backlight == 1) {
-			gta4l_handoff_audit_ran = 1;
-			gta4l_backlight_start();
+		    sizeof(backlight)) && backlight == 0) {
+			backlight = 0;
+		}
+		{
+			int bright = 0;
+			if (PE_parse_boot_argn(GTA4L_DSI_BRIGHTNESS_ARG, &bright,
+			    sizeof(bright)) && bright == 1) {
+				extern void gta4l_dsi_brightness_run(void);
+				gta4l_handoff_audit_ran = 1;
+				diagnostic = 1;
+				gta4l_dsi_brightness_run();
+			}
+		}
+		{
+			int dump = 0;
+			if (PE_parse_boot_argn(GTA4L_DSI_DUMP_ARG, &dump,
+			    sizeof(dump)) && dump == 1) {
+				gta4l_handoff_audit_ran = 1;
+				diagnostic = 1;
+				gta4l_dsi_dump_run();
+			}
+		}
+		if (!PE_parse_boot_argn(GTA4L_HANDOFF_AUDIT_ARG, &enabled,
+		    sizeof(enabled)) || enabled != 1) {
+			if (!diagnostic && backlight != 0) {
+				gta4l_handoff_audit_ran = 1;
+				gta4l_backlight_start();
+			}
 			return;
 		}
+		gta4l_handoff_audit_ran = 1;
 	}
-	{
-		int bright = 0;
-		if (PE_parse_boot_argn(GTA4L_DSI_BRIGHTNESS_ARG, &bright,
-		    sizeof(bright)) && bright == 1) {
-			extern void gta4l_dsi_brightness_run(void);
-			gta4l_handoff_audit_ran = 1;
-			gta4l_dsi_brightness_run();
-		}
-	}
-	{
-		int dump = 0;
-		if (PE_parse_boot_argn(GTA4L_DSI_DUMP_ARG, &dump,
-		    sizeof(dump)) && dump == 1) {
-			gta4l_handoff_audit_ran = 1;
-			gta4l_dsi_dump_run();
-		}
-	}
-	if (!PE_parse_boot_argn(GTA4L_HANDOFF_AUDIT_ARG, &enabled,
-	    sizeof(enabled)) || enabled != 1) {
-		return;
-	}
-	gta4l_handoff_audit_ran = 1;
 
 	dsi_map = ml_io_map(GTA4L_DSI0_BASE, GTA4L_DSI0_SIZE);
 	phy_map = ml_io_map(GTA4L_DSI_PHY_BASE, GTA4L_DSI_PHY_SIZE);

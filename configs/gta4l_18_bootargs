@@ -2,44 +2,16 @@
 # Compiled into libGta4lBootArgs.a and consulted by PE_parse_boot_argn when
 # a key is absent from the command line; the command line always wins and
 # key=0 on the command line turns a default off. One argument per line.
-# Board-stable services live here to keep the 1000-byte command line free.
+# Only shared architecture/system routing remains here; confirmed gta4l
+# hardware services default on in their drivers and expose diagnostic or
+# logging opt-ins separately.
 disable-watchdogd=1
 disable-jobs=com.apple.locationd,com.apple.identityservicesd,com.apple.fairplayd.A2
-sheng-pmgr=2
-offline-key-events=1
-aks=1
-aks-sls=3
 armcpu-timer-intid=19
 sheng-smp=1
 armcpu-self-ipi=1
 armcpu-spi-ipi=1
 armcpu-spi-ipi-base=536
-gta4l-cpufreq=1
-gta4l-emmc-ddr52=2
-gta4l-emmc-block=3
-gta4l-emmc-windows=1
-gta4l-emmc-verify=1
-gta4l-emmc-dma=1
-gta4l-emmc-root=1
-gta4l-backlight=1
-gta4l-panel-power=1
 staged-apps=1
-gta4l-touch=1
-gta4l-touch-hid=1
-gta4l-touch-poll=1
-gta4l-touch-reset=1
-sheng-touch-hid=1
 dk=0
 offline-mobile-graphics-load=1
-gta4l-legacy-display=1
-offline-legacy-phase=4
-offline-legacy-gop=1
-offline-legacy-unit-scale=1
-offline-legacy-pm=1
-offline-legacy-validate=1
-offline-legacy-transfer=1
-offline-legacy-cpu-present=1
-sheng-vsync=60
-sheng-vsync-fixed=1
-gta4l-buttons-hid=1
-gta4l-chg-persist=1

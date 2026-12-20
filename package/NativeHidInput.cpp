@@ -10,7 +10,9 @@
 #include "OriginalHidDeviceABI.h"
 #endif
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOLib.h>
 #include <IOKit/IOWorkLoop.h>
+extern "C" int gta4l_buttons_logging(void);
 #include <IOKit/IOTimerEventSource.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSIterator.h>
@@ -339,11 +341,16 @@ class NativeHidInput : public IOHIDDevice {
     static IOReturn buttonsAction(OSObject *owner,void *mask,void *,void *,void *) {
         NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return kIOReturnSuccess;
         self->buttons=static_cast<uint8_t>(uintptr_t(mask)&0xe);
-        if(!self->hasEventDriverCached())return kIOReturnSuccess;
+        if(!self->hasEventDriverCached()) {
+            if(gta4l_buttons_logging())IOLog("GTA4L-BTN hid-no-driver mask=0x%x\n",(unsigned)(uintptr_t(mask)&0xe));
+            return kIOReturnSuccess;
+        }
         unsigned char report[]={2,static_cast<unsigned char>((self->down?1:0)|self->buttons)};
         IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof(report),kIODirectionNone);
         IOReturn result=buffer?self->submitReport(buffer):kIOReturnNoMemory;
         OSSafeReleaseNULL(buffer);
+        if(gta4l_buttons_logging())IOLog("GTA4L-BTN hid-report mask=0x%x report=0x%x result=0x%x\n",
+            (unsigned)(uintptr_t(mask)&0xe),(unsigned)report[1],(unsigned)result);
         native_hid_input_observed(4,result);
         return kIOReturnSuccess;
     }
@@ -414,8 +421,9 @@ public:
         // Request the normal generic HID event personality for this owned
         // keyboard. This is a matching property, not a client entitlement.
         if(!setProperty("HIDDefaultBehavior",true))return false;
-        unsigned touch=0;
-        touchEnabled=PE_parse_boot_argn("sheng-touch-hid",&touch,sizeof(touch)) && touch==1;
+        unsigned touch=1;
+        (void)PE_parse_boot_argn("sheng-touch-hid",&touch,sizeof(touch));
+        touchEnabled=(touch==1);
         // DigitizerCollectionDispatch: IOHIDEventDriver (setDigitizerProperties) reads it up the service plane and then sends each
         // report's fingers as one digitizer collection with a child per finger. Without it a touch screen gets one event per finger,
         // and backboardd takes each as the whole touch set, so no two fingers are ever down together for UIKit (no pinch, no

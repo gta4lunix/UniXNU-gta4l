@@ -25,6 +25,7 @@
 #define GTA4L_DSI_BRIGHTNESS_ARG "gta4l-dsi-brightness"
 #define GTA4L_BACKLIGHT_ARG "gta4l-backlight"
 #define GTA4L_BUTTONS_HID_ARG "gta4l-buttons-hid"
+#define GTA4L_BUTTONS_LOG_ARG "gta4l-buttons-log"
 #define GTA4L_PANEL_POWER_ARG "gta4l-panel-power"
 
 /* SPMI PMIC arbiter and observer windows (SM6115). */
@@ -116,6 +117,7 @@ typedef void (*gta4l_buttons_callback)(uint32_t hid_mask);
 extern volatile uint32_t gta4l_buttons_state[4];
 
 int gta4l_buttons_start(gta4l_buttons_callback callback);
+int gta4l_buttons_logging(void);
 
 /* Proven DCS 0x51 backend used by the test and the backlight service. */
 #define GTA4L_DSI_PANEL_OFF 0x28u
