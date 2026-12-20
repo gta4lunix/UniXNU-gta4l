@@ -890,6 +890,8 @@ test_smmu(void)
 	    GTA4L_WIFI_SMMU_PTE_SH_INNER);
 	CHECK((pte & GTA4L_WIFI_SMMU_PTE_PXN) != 0u);
 	CHECK((pte & GTA4L_WIFI_SMMU_PTE_UXN) != 0u);
+	CHECK((pte & GTA4L_WIFI_SMMU_PTE_NG) != 0u);
+	CHECK((pte & GTA4L_WIFI_SMMU_PTE_AP_UNPRIV) != 0u);
 	CHECK_EQ(pte & (0x7ull << 2), 0u);
 	CHECK_EQ(tables.l3[0][1] & GTA4L_WIFI_SMMU_PTE_ADDR_MASK,
 	    0x20001000u);
@@ -918,6 +920,7 @@ test_smmu(void)
 	CHECK_EQ(tables.l3[0][0x1ff], 0x30000000u |
 	    (GTA4L_WIFI_SMMU_PTE_VALID | GTA4L_WIFI_SMMU_PTE_TABLE_OR_PAGE |
 	    GTA4L_WIFI_SMMU_PTE_AF | GTA4L_WIFI_SMMU_PTE_SH_INNER |
+	    GTA4L_WIFI_SMMU_PTE_NG | GTA4L_WIFI_SMMU_PTE_AP_UNPRIV |
 	    GTA4L_WIFI_SMMU_PTE_PXN | GTA4L_WIFI_SMMU_PTE_UXN |
 	    (2ull << 2)));
 	CHECK_EQ(tables.l3[1][0] & GTA4L_WIFI_SMMU_PTE_ADDR_MASK,
@@ -3234,6 +3237,547 @@ test_fuzz(void)
 	(void)layout;
 }
 
+
+static void
+test_w4_smmu_htc_wmi(void)
+{
+	struct gta4l_wifi_smmu_config sc;
+	uint8_t desc[16];
+	uint8_t buf[2048];
+	uint8_t mac[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+	uint8_t credits8[GTA4L_WIFI_HTC_MAX_ENDPOINTS];
+	int32_t credits[GTA4L_WIFI_HTC_MAX_ENDPOINTS];
+	struct gta4l_wifi_htc_ready ready;
+	struct gta4l_wifi_htc_connect connect;
+	struct gta4l_wifi_htc_rx_info rx;
+	struct gta4l_wifi_wmi_service_ready srv;
+	struct gta4l_wifi_wmi_mem_chunk chunks[2];
+	struct gta4l_wifi_wmi_ready_event wev;
+	struct gta4l_wifi_wmi_scan_event sev;
+	struct gta4l_wifi_wmi_chan_info cinfo;
+	struct gta4l_wifi_wmi_mgmt_rx mgmt;
+	uint8_t service_ready[256];
+	uint8_t service_avail[32];
+	uint8_t rx_packet[32];
+	uint8_t ring[16 * 8];
+	uint8_t index[4];
+	uint8_t major = 0, minor = 0;
+	uint16_t length = 0;
+	uint32_t event_id = 0;
+	const uint8_t *payload = NULL;
+	uint32_t payload_length = 0;
+	uint8_t ul = 0, dl = 0;
+	size_t n, i, at;
+
+	/* SMMU stage-1 context-bank programming values. */
+	CHECK_EQ(gta4l_wifi_smmu_config_build(&sc, 5u, 4u, 0x50001000u),
+	    GTA4L_WIFI_OK);
+	CHECK_EQ(sc.cbar, 0x0001f300u);
+	CHECK_EQ(sc.cba2r, 1u);
+	CHECK_EQ(sc.tcr, 0x0080351cu);
+	CHECK_EQ(sc.tcr2, 0x00038011u);
+	CHECK_EQ(sc.mair0, 0xf404ff44u);
+	CHECK_EQ(sc.mair1, 0u);
+	CHECK_EQ(sc.sctlr, 0x00000067u);
+	CHECK((sc.sctlr & GTA4L_WIFI_SMMU_SCTLR_M) != 0u);
+	CHECK((0x400u & GTA4L_WIFI_SMMU_FSR_FAULT) == 0u);
+	CHECK((0x3feu & GTA4L_WIFI_SMMU_FSR_FAULT) != 0u);
+	CHECK_EQ(sc.smr, 0x800101a0u);
+	CHECK_EQ(sc.s2cr, 4u);
+	CHECK_EQ(sc.ttbr0, 0x0004000050001000ull);
+	CHECK(gta4l_wifi_smmu_smr_matches(sc.smr, 0x01a0u) == 1);
+	CHECK(gta4l_wifi_smmu_smr_matches(sc.smr, 0x01a1u) == 1);
+	CHECK(gta4l_wifi_smmu_smr_matches(sc.smr, 0x01a2u) == 0);
+	CHECK_EQ(gta4l_wifi_smmu_config_build(&sc, 128u, 4u, 0x50001000u),
+	    GTA4L_WIFI_FORMAT);
+	CHECK_EQ(gta4l_wifi_smmu_config_build(&sc, 5u, 128u, 0x50001000u),
+	    GTA4L_WIFI_FORMAT);
+	CHECK_EQ(gta4l_wifi_smmu_config_build(&sc, 5u, 4u, 0x50001001u),
+	    GTA4L_WIFI_FORMAT);
+	CHECK_EQ(gta4l_wifi_smmu_config_build(&sc, 5u, 4u, 0u),
+	    GTA4L_WIFI_FORMAT);
+	CHECK_EQ(gta4l_wifi_smmu_config_build(NULL, 5u, 4u, 0x50001000u),
+	    GTA4L_WIFI_FORMAT);
+
+	/* CE host table and HTC service map. */
+	CHECK_EQ(gta4l_wifi_ce_host_cfg_count, 12u);
+	CHECK_EQ(gta4l_wifi_ce_host_cfg[0].src_n, 16u);
+	CHECK_EQ(gta4l_wifi_ce_host_cfg[1].dst_n, 512u);
+	CHECK_EQ(gta4l_wifi_ce_host_cfg[4].flags,
+	    GTA4L_WIFI_CE_ATTR_DIS_INTR);
+	CHECK_EQ(gta4l_wifi_ce_host_cfg[6].src_n, 0u);
+	CHECK_EQ(gta4l_wifi_htc_service_map(0x0100u, &ul, &dl),
+	    GTA4L_WIFI_OK);
+	CHECK(dl == 2u && ul == 3u);
+	CHECK_EQ(gta4l_wifi_htc_service_map(0x0300u, &ul, &dl),
+	    GTA4L_WIFI_OK);
+	CHECK(dl == 1u && ul == 4u);
+	CHECK_EQ(gta4l_wifi_htc_service_map(0x0001u, &ul, &dl),
+	    GTA4L_WIFI_OK);
+	CHECK(dl == 2u && ul == 0u);
+	CHECK_EQ(gta4l_wifi_htc_service_map(0x0600u, &ul, &dl),
+	    GTA4L_WIFI_UNSUPPORTED);
+	CHECK_EQ(gta4l_wifi_htc_service_map(0x1234u, &ul, &dl),
+	    GTA4L_WIFI_UNSUPPORTED);
+	CHECK_EQ(gta4l_wifi_htc_service_map(0x0100u, NULL, &dl),
+	    GTA4L_WIFI_FORMAT);
+
+	gta4l_wifi_ce_desc_build(desc, 0xa0001234u, 0x123u, 0x20u, 0);
+	CHECK_EQ(get32(desc), 0xa0001234u);
+	CHECK_EQ(get32(desc + 4), 0u);
+	CHECK_EQ(get16(desc + 8), 0x123u);
+	CHECK_EQ(get16(desc + 10), 0x20u);
+	CHECK_EQ(get32(desc + 12), 0u);
+	gta4l_wifi_ce_desc_build(desc, 0xa0001234u, 0x123u, 1u, 1);
+	CHECK_EQ(get32(desc + 4), GTA4L_WIFI_CE_DESC_HIGH_GATHER);
+	CHECK_EQ(get16(desc + 10), 1u);
+
+	/* HTC READY, connect request/response, send header and RX trailer. */
+	memset(buf, 0, sizeof(buf));
+	put16(buf, GTA4L_WIFI_HTC_MSG_READY);
+	put16(buf + 2, 10u);
+	put16(buf + 4, 512u);
+	buf[6] = 9u;
+	buf[8] = 2u;
+	buf[9] = 40u;
+	put16(buf + 10, 0x1234u);
+	CHECK_EQ(gta4l_wifi_htc_parse_ready(buf, 12u, &ready),
+	    GTA4L_WIFI_OK);
+	CHECK_EQ(ready.credit_count, 10u);
+	CHECK_EQ(ready.credit_size, 512u);
+	CHECK_EQ(ready.max_endpoints, 9u);
+	CHECK_EQ(ready.extended, 1u);
+	CHECK_EQ(ready.version, 2u);
+	CHECK_EQ(ready.bundle, 32u);
+	CHECK_EQ(ready.alt_credit_size, 0x234u);
+	CHECK_EQ(gta4l_wifi_htc_parse_ready(buf, 8u, &ready),
+	    GTA4L_WIFI_OK);
+	CHECK_EQ(ready.extended, 0u);
+	CHECK_EQ(gta4l_wifi_htc_parse_ready(buf, 7u, &ready),
+	    GTA4L_WIFI_FORMAT);
+	put16(buf + 4, 0u);
+	CHECK_EQ(gta4l_wifi_htc_parse_ready(buf, 12u, &ready),
+	    GTA4L_WIFI_FORMAT);
+
+	CHECK_EQ(gta4l_wifi_htc_build_connect(buf, sizeof(buf), 0x0300u, 1u),
+	    8u);
+	CHECK_EQ(buf[0], 2u);
+	CHECK_EQ(get16(buf + 2), 0x0300u);
+	CHECK_EQ(get16(buf + 4), 0x0008u);
+	CHECK_EQ(gta4l_wifi_htc_build_connect(buf, sizeof(buf), 0x0100u, 1u),
+	    8u);
+	CHECK_EQ(get16(buf + 4), 0x0100u);
+	CHECK_EQ(gta4l_wifi_htc_build_connect(buf, 7u, 0x0100u, 1u), 0u);
+	CHECK_EQ(gta4l_wifi_htc_build_setup_complete(buf, sizeof(buf)), 12u);
+	CHECK_EQ(buf[0], 5u);
+	CHECK_EQ(buf[1], 0u);
+
+	put16(buf, GTA4L_WIFI_HTC_MSG_CONNECT_SERVICE_RESP);
+	put16(buf + 2, 0x0100u);
+	buf[4] = 0u;
+	buf[5] = 2u;
+	put16(buf + 6, 2048u);
+	CHECK_EQ(gta4l_wifi_htc_parse_connect(buf, 8u, 0x0100u, &connect),
+	    GTA4L_WIFI_OK);
+	CHECK_EQ(connect.status, 0u);
+	CHECK_EQ(connect.endpoint, 2u);
+	CHECK_EQ(connect.max_len, 2048u);
+	CHECK_EQ(gta4l_wifi_htc_parse_connect(buf, 8u, 0x0300u, &connect),
+	    GTA4L_WIFI_FORMAT);
+	CHECK_EQ(gta4l_wifi_htc_parse_connect(buf, 7u, 0x0100u, &connect),
+	    GTA4L_WIFI_FORMAT);
+
+	n = gta4l_wifi_htc_build_send(buf, sizeof(buf), 1u,
+	    GTA4L_WIFI_HTC_FLAG_NEED_CREDIT_UPDATE, 7u,
+	    (const uint8_t *)"WMI!", 4u);
+	CHECK_EQ(n, 12u);
+	CHECK_EQ(buf[0], 1u);
+	CHECK_EQ(buf[1], 1u);
+	CHECK_EQ(get16(buf + 2), 4u);
+	CHECK_EQ(buf[5], 7u);
+	CHECK(memcmp(buf + 8, "WMI!", 4u) == 0);
+	CHECK_EQ(gta4l_wifi_htc_build_send(buf, sizeof(buf), 1u, 0u, 0u,
+	    NULL, 2041u), 0u);
+	CHECK_EQ(gta4l_wifi_htc_build_send(buf, 8u, 1u, 0u, 0u,
+	    (const uint8_t *)"x", 1u), 0u);
+
+	memset(rx_packet, 0, sizeof(rx_packet));
+	rx_packet[0] = 1u;
+	rx_packet[1] = GTA4L_WIFI_HTC_FLAG_TRAILER;
+	put16(rx_packet + 2, 12u);
+	rx_packet[4] = 8u;
+	memcpy(rx_packet + 8, "ABCD", 4u);
+	rx_packet[12] = 1u;
+	rx_packet[13] = 4u;
+	rx_packet[16] = 1u;
+	rx_packet[17] = 3u;
+	memset(credits, 0, sizeof(credits));
+	CHECK_EQ(gta4l_wifi_htc_parse_rx(rx_packet, 20u, 9u, credits,
+	    &rx), GTA4L_WIFI_OK);
+	CHECK_EQ(rx.endpoint, 1u);
+	CHECK_EQ(rx.trailer, 8u);
+	CHECK_EQ(rx.payload_length, 4u);
+	CHECK(memcmp(rx.payload, "ABCD", 4u) == 0);
+	CHECK_EQ(credits[1], 3);
+	CHECK_EQ(credits[0], 0);
+	CHECK_EQ(gta4l_wifi_htc_parse_rx(rx_packet, 20u, 1u, credits,
+	    &rx), GTA4L_WIFI_FORMAT);
+	CHECK_EQ(gta4l_wifi_htc_parse_rx(rx_packet, 19u, 9u, credits,
+	    &rx), GTA4L_WIFI_FORMAT);
+	rx_packet[3] = 0xffu;
+	CHECK_EQ(gta4l_wifi_htc_parse_rx(rx_packet, 20u, 9u, credits,
+	    &rx), GTA4L_WIFI_FORMAT);
+	rx_packet[3] = 0u;
+	rx_packet[13] = 9u;
+	CHECK_EQ(gta4l_wifi_htc_parse_rx(rx_packet, 20u, 9u, credits,
+	    &rx), GTA4L_WIFI_FORMAT);
+	/* No trailer: payload is the whole message. */
+	rx_packet[1] = 0u;
+	put16(rx_packet + 2, 4u);
+	CHECK_EQ(gta4l_wifi_htc_parse_rx(rx_packet, 12u, 9u, credits,
+	    &rx), GTA4L_WIFI_OK);
+	CHECK_EQ(rx.payload_length, 4u);
+	(void)credits8;
+
+	/* WMI TLV lookup, event framing and the init command. */
+	memset(buf, 0, sizeof(buf));
+	at = 0u;
+	put16(buf + at, 4u); put16(buf + at + 2, 0x11u);
+	put32(buf + at + 4, 0x11223344u); at += 8u;
+	put16(buf + at, 2u); put16(buf + at + 2, 0x11u);
+	buf[at + 4] = 0xaa; buf[at + 5] = 0xbb; at += 4u + 4u;
+	put16(buf + at, 4u); put16(buf + at + 2, 0x22u);
+	put32(buf + at + 4, 0x55667788u); at += 8u;
+	payload = gta4l_wifi_wmi_tlv(buf, (uint32_t)at, 0x11u, 0u, &length);
+	CHECK(payload != NULL && length == 4u);
+	CHECK_EQ(get32(payload), 0x11223344u);
+	payload = gta4l_wifi_wmi_tlv(buf, (uint32_t)at, 0x11u, 1u, &length);
+	CHECK(payload != NULL && length == 2u);
+	CHECK_EQ(payload[0], 0xaau);
+	CHECK_EQ(gta4l_wifi_wmi_tlv(buf, (uint32_t)at, 0x11u, 2u,
+	    &length), NULL);
+	CHECK(gta4l_wifi_wmi_tlv(buf, (uint32_t)at, 0x22u, 0u,
+	    &length) != NULL);
+	put16(buf + 0, 100u);
+	CHECK_EQ(gta4l_wifi_wmi_tlv(buf, (uint32_t)at, 0x11u, 0u,
+	    &length), NULL);
+	put32(buf, 0xff003001u);
+	CHECK_EQ(gta4l_wifi_wmi_event_id(buf, 4u, &event_id, &payload,
+	    &payload_length), GTA4L_WIFI_OK);
+	CHECK_EQ(event_id, 0x3001u);
+	CHECK(payload == buf + 4u && payload_length == 0u);
+	CHECK_EQ(gta4l_wifi_wmi_event_id(buf, 3u, &event_id, &payload,
+	    &payload_length), GTA4L_WIFI_FORMAT);
+
+	chunks[0].id = 0x55u;
+	chunks[0].iova = 0xa0001000u;
+	chunks[0].bytes = 0x200u;
+	chunks[0].upper = 0x99u;
+	chunks[1].id = 0x66u;
+	chunks[1].iova = 0xa0002000u;
+	chunks[1].bytes = 0x40u;
+	chunks[1].upper = 0x77u;
+	n = gta4l_wifi_wmi_build_init(buf, sizeof(buf), chunks, 2u,
+	    1, 1, 0);
+	CHECK_EQ(n, 260u);
+	CHECK_EQ(get32(buf + 0), GTA4L_WIFI_WMI_CMD_INIT);
+	CHECK_EQ(get16(buf + 4), 28u);
+	CHECK_EQ(get16(buf + 6), GTA4L_WIFI_WMI_TLV_INIT_CMD);
+	CHECK_EQ(get32(buf + 8), GTA4L_WIFI_WMI_ABI_VER0);
+	CHECK_EQ(get32(buf + 12), GTA4L_WIFI_WMI_ABI_VER1);
+	CHECK_EQ(get32(buf + 16), GTA4L_WIFI_WMI_ABI_NS0);
+	CHECK_EQ(get32(buf + 20), GTA4L_WIFI_WMI_ABI_NS1);
+	CHECK_EQ(get32(buf + 32), 2u);
+	CHECK_EQ(get16(buf + 36), 176u);
+	CHECK_EQ(get16(buf + 38), GTA4L_WIFI_WMI_TLV_RESOURCE_CFG);
+	CHECK_EQ(get32(buf + 40), 4u);
+	CHECK_EQ(get32(buf + 48), 4u);
+	CHECK_EQ(get32(buf + 40 + 43 * 4),
+	    (1u << 9) | (1u << 18));
+	CHECK_EQ(get16(buf + 216), 40u);
+	CHECK_EQ(get16(buf + 218), 18u);
+	CHECK_EQ(get16(buf + 220), 16u);
+	CHECK_EQ(get16(buf + 222), 76u);
+	CHECK_EQ(get32(buf + 224), 0x55u);
+	CHECK_EQ(get32(buf + 228), 0xa0001000u);
+	CHECK_EQ(get32(buf + 232), 0x200u);
+	CHECK_EQ(get32(buf + 236), 0u);
+	CHECK_EQ(gta4l_wifi_wmi_build_init(buf, 239u, chunks, 2u,
+	    1, 1, 0), 0u);
+	CHECK_EQ(gta4l_wifi_wmi_build_init(buf, sizeof(buf), NULL, 1u,
+	    1, 1, 0), 0u);
+	CHECK_EQ(gta4l_wifi_wmi_build_init(buf, sizeof(buf), chunks, 17u,
+	    1, 1, 0), 0u);
+
+	n = gta4l_wifi_wmi_build_pdev_param(buf, sizeof(buf), 0x22u, 1u);
+	CHECK_EQ(n, 20u);
+	CHECK_EQ(get32(buf), GTA4L_WIFI_WMI_CMD_PDEV_SET_PARAM);
+	CHECK_EQ(get16(buf + 4), 12u);
+	CHECK_EQ(get16(buf + 6), 0x52u);
+	CHECK_EQ(get32(buf + 12), 0x22u);
+	CHECK_EQ(get32(buf + 16), 1u);
+	CHECK_EQ(gta4l_wifi_wmi_build_pdev_param(buf, 19u, 0x22u, 1u), 0u);
+
+	n = gta4l_wifi_wmi_build_regdomain(buf, sizeof(buf));
+	CHECK_EQ(n, 32u);
+	CHECK_EQ(get32(buf), GTA4L_WIFI_WMI_CMD_PDEV_SET_REGDOMAIN);
+	CHECK_EQ(get16(buf + 4), 24u);
+	CHECK_EQ(get32(buf + 12), 0x6cu);
+	CHECK_EQ(get32(buf + 24), 0xffu);
+	CHECK_EQ(get32(buf + 28), 0xffu);
+
+	n = gta4l_wifi_wmi_build_scan_channel_list(buf, sizeof(buf));
+	CHECK_EQ(n, 1080u);
+	CHECK_EQ(get32(buf), GTA4L_WIFI_WMI_CMD_SCAN_CHAN_LIST);
+	CHECK_EQ(get16(buf + 4), 4u);
+	CHECK_EQ(get16(buf + 6), 0x4fu);
+	CHECK_EQ(get32(buf + 8), 38u);
+	CHECK_EQ(get16(buf + 12), (uint16_t)(38u * 28u));
+	CHECK_EQ(get16(buf + 14), 0x12u);
+	CHECK_EQ(get16(buf + 16), 24u);
+	CHECK_EQ(get16(buf + 18), 0x50u);
+	CHECK_EQ(get32(buf + 20), 2412u);
+	CHECK_EQ(get32(buf + 32), 0x1801u);
+	CHECK_EQ(get32(buf + 20 + 37 * 28), 5825u);
+	CHECK_EQ(get32(buf + 20 + 37 * 28 + 12), 0x1880u);
+	CHECK_EQ(gta4l_wifi_wmi_build_scan_channel_list(buf, 1079u), 0u);
+
+	n = gta4l_wifi_wmi_build_vdev_create(buf, sizeof(buf), mac);
+	CHECK_EQ(n, 28u);
+	CHECK_EQ(get32(buf), GTA4L_WIFI_WMI_CMD_VDEV_CREATE);
+	CHECK_EQ(get16(buf + 4), 20u);
+	CHECK_EQ(get16(buf + 6), 0x56u);
+	CHECK_EQ(get32(buf + 8), 0u);
+	CHECK_EQ(get32(buf + 12), 2u);
+	CHECK(memcmp(buf + 20, mac, 6u) == 0);
+	CHECK_EQ(gta4l_wifi_wmi_build_vdev_create(buf, sizeof(buf), NULL), 0u);
+
+	n = gta4l_wifi_wmi_build_start_scan(buf, sizeof(buf), 0x1234u);
+	CHECK_EQ(n, 284u);
+	CHECK_EQ(get32(buf), GTA4L_WIFI_WMI_CMD_START_SCAN);
+	CHECK_EQ(get16(buf + 4), 100u);
+	CHECK_EQ(get16(buf + 6), 0x4du);
+	CHECK_EQ(get32(buf + 8), 0xa234u);
+	CHECK_EQ(get32(buf + 8 + 14 * 4), 0x31u);
+	CHECK_EQ(get16(buf + 108), (uint16_t)(38u * 4u));
+	CHECK_EQ(get16(buf + 110), 0x10u);
+	CHECK_EQ(get32(buf + 112), 2412u);
+	CHECK_EQ(get16(buf + 264), 0u);
+	CHECK_EQ(get16(buf + 266), 0x13u);
+	CHECK_EQ(get16(buf + 268), 8u);
+	CHECK_EQ(get16(buf + 270), 0x13u);
+	CHECK_EQ(buf[272], 0xffu);
+	CHECK_EQ(buf[278], 0u);
+	CHECK_EQ(get16(buf + 280), 0u);
+	CHECK_EQ(get16(buf + 282), 0x11u);
+	CHECK_EQ(gta4l_wifi_wmi_build_start_scan(buf, 283u, 1u), 0u);
+
+	/* Service ready, service available, ready and scan/mgmt events. */
+	memset(service_ready, 0, sizeof(service_ready));
+	at = 0u;
+	put16(service_ready + at, 84u); put16(service_ready + at + 2, 32u);
+	at += 4u;
+	put32(service_ready + at + 0, 0x1234u);
+	put32(service_ready + at + 4, GTA4L_WIFI_WMI_ABI_VER0);
+	put32(service_ready + at + 8, 0u);
+	put32(service_ready + at + 12, GTA4L_WIFI_WMI_ABI_NS0);
+	put32(service_ready + at + 16, GTA4L_WIFI_WMI_ABI_NS1);
+	put32(service_ready + at + 5 * 4, 0u);
+	put32(service_ready + at + 6 * 4, 0u);
+	put32(service_ready + at + 18 * 4, 1u);
+	put32(service_ready + at + 19 * 4, 38u);
+	put32(service_ready + at + 20 * 4, 0x12u);
+	at += 84u;
+	put16(service_ready + at, 36u); put16(service_ready + at + 2, 33u);
+	at += 4u;
+	put32(service_ready + at + 0, 0x406cu);
+	put32(service_ready + at + 5 * 4, 1u);
+	put32(service_ready + at + 6 * 4, 13u);
+	put32(service_ready + at + 7 * 4, 36u);
+	put32(service_ready + at + 8 * 4, 165u);
+	at += 36u;
+	put16(service_ready + at, 68u); put16(service_ready + at + 2, 16u);
+	at += 4u;
+	put32(service_ready + at + 16 * 4, 2u);
+	at += 68u;
+	put16(service_ready + at, 20u); put16(service_ready + at + 2, 18u);
+	at += 4u;
+	put16(service_ready + at, 16u); put16(service_ready + at + 2, 34u);
+	put32(service_ready + at + 4, 7u);
+	put32(service_ready + at + 8, 40u);
+	put32(service_ready + at + 12, 4u);
+	put32(service_ready + at + 16, 9u);
+	at += 20u;
+	CHECK_EQ(gta4l_wifi_wmi_parse_service_ready(service_ready, at, &srv),
+	    GTA4L_WIFI_OK);
+	CHECK_EQ(srv.abi_valid, 1u);
+	CHECK_EQ(srv.rx_full_reorder, 1u);
+	CHECK_EQ(srv.fw_build, 0x1234u);
+	CHECK_EQ(srv.service_words, 17u);
+	CHECK_EQ(srv.num_mem_requests, 1u);
+	CHECK_EQ(srv.scan_channels, 38u);
+	CHECK_EQ(srv.board_id, 0x12u);
+	CHECK_EQ(srv.regdomain, 0x406cu);
+	CHECK_EQ(srv.reg_2g_low, 1u);
+	CHECK_EQ(srv.reg_2g_high, 13u);
+	CHECK_EQ(srv.reg_5g_low, 36u);
+	CHECK_EQ(srv.reg_5g_high, 165u);
+	CHECK_EQ(srv.requests[0].id, 7u);
+	CHECK_EQ(srv.requests[0].unit_size, 40u);
+	CHECK_EQ(srv.requests[0].flags, 4u);
+	CHECK_EQ(srv.requests[0].units, 34u);
+	/* Corrupt ABI version: parse succeeds but reports abi_valid=0. */
+	put32(service_ready + 4 + 4, 0x02000000u);
+	CHECK_EQ(gta4l_wifi_wmi_parse_service_ready(service_ready, at, &srv),
+	    GTA4L_WIFI_OK);
+	CHECK_EQ(srv.abi_valid, 0u);
+	CHECK_EQ(gta4l_wifi_wmi_parse_service_ready(service_ready, 83u,
+	    &srv), GTA4L_WIFI_FORMAT);
+
+	memset(service_avail, 0, sizeof(service_avail));
+	put16(service_avail + 0, 16u);
+	put16(service_avail + 2, 0u);
+	put32(service_avail + 4, 2u);
+	put32(service_avail + 8, 0u);
+	put32(service_avail + 12, (1u << 14) | (1u << 19));
+	{
+		int ack = 0, ext = 0;
+		CHECK_EQ(gta4l_wifi_wmi_parse_service_available(service_avail,
+		    20u, &ack, &ext), GTA4L_WIFI_OK);
+		CHECK_EQ(ack, 1);
+		CHECK_EQ(ext, 1);
+		put32(service_avail + 12, 0u);
+		CHECK_EQ(gta4l_wifi_wmi_parse_service_available(service_avail,
+		    20u, &ack, &ext), GTA4L_WIFI_OK);
+		CHECK_EQ(ack, 0);
+		CHECK_EQ(ext, 0);
+		CHECK_EQ(gta4l_wifi_wmi_parse_service_available(service_avail,
+		    19u, &ack, &ext), GTA4L_WIFI_FORMAT);
+	}
+
+	memset(buf, 0, sizeof(buf));
+	put16(buf, 36u); put16(buf + 2, GTA4L_WIFI_WMI_TLV_READY);
+	put32(buf + 4, 0x77u);
+	put32(buf + 8, 1u);
+	put32(buf + 36, 0u);
+	CHECK_EQ(gta4l_wifi_wmi_parse_ready(buf, 40u, &wev),
+	    GTA4L_WIFI_OK);
+	CHECK_EQ(wev.sw_version, 0x77u);
+	CHECK_EQ(wev.abi_version, 1u);
+	CHECK_EQ(wev.status, 0u);
+	CHECK_EQ(gta4l_wifi_wmi_parse_ready(buf, 39u, &wev),
+	    GTA4L_WIFI_FORMAT);
+
+	put16(buf, 24u); put16(buf + 2, 0x24u);
+	put32(buf + 4, 2u);
+	put32(buf + 8, 0u);
+	put32(buf + 12, 2437u);
+	CHECK_EQ(gta4l_wifi_wmi_parse_scan_event(buf, 28u, &sev),
+	    GTA4L_WIFI_OK);
+	CHECK_EQ(sev.type, 2u);
+	CHECK_EQ(sev.reason, 0u);
+	CHECK_EQ(sev.mhz, 2437u);
+	CHECK_EQ(gta4l_wifi_wmi_parse_scan_event(buf, 27u, &sev),
+	    GTA4L_WIFI_FORMAT);
+
+	put16(buf, 24u); put16(buf + 2, 0x26u);
+	put32(buf + 16, (uint32_t)-95);
+	put32(buf + 20, 10u);
+	put32(buf + 24, 100u);
+	CHECK_EQ(gta4l_wifi_wmi_parse_chan_info(buf, 28u, &cinfo),
+	    GTA4L_WIFI_OK);
+	CHECK_EQ(cinfo.noise, -95);
+	CHECK_EQ(cinfo.clear, 10u);
+	CHECK_EQ(cinfo.cycles, 100u);
+	CHECK_EQ(gta4l_wifi_wmi_parse_chan_info(buf, 27u, &cinfo),
+	    GTA4L_WIFI_FORMAT);
+
+	memset(buf, 0, sizeof(buf));
+	at = 0u;
+	put16(buf + at, 24u); put16(buf + at + 2, 0x2cu); at += 4u;
+	put32(buf + at + 0, 36u);
+	put32(buf + at + 4, 42u);
+	put32(buf + at + 16, 40u);
+	put32(buf + at + 20, 0u);
+	at += 24u;
+	put16(buf + at, 40u); put16(buf + at + 2, 0x11u); at += 4u;
+	buf[at + 0] = 0x80u;
+	buf[at + 16] = 0x02u; buf[at + 17] = 0xaa;
+	put16(buf + at + 32, 100u);
+	put16(buf + at + 34, 0x0401u);
+	at += 40u;
+	CHECK_EQ(gta4l_wifi_wmi_parse_mgmt_rx(buf, at, &mgmt),
+	    GTA4L_WIFI_OK);
+	CHECK_EQ(mgmt.channel, 36u);
+	CHECK_EQ(mgmt.snr, 42u);
+	CHECK_EQ(mgmt.frame_length, 40u);
+	CHECK_EQ(mgmt.frame_bytes, 40u);
+	CHECK_EQ(mgmt.status, 0u);
+	CHECK_EQ(mgmt.frame_type, 0x80u);
+	CHECK_EQ(mgmt.beacon_interval, 100u);
+	CHECK_EQ(mgmt.capability, 0x0401u);
+	CHECK(mgmt.bssid == mgmt.frame + 16u && mgmt.bssid[0] == 0x02u);
+	CHECK_EQ(gta4l_wifi_wmi_parse_mgmt_rx(buf, at - 1u, &mgmt),
+	    GTA4L_WIFI_FORMAT);
+
+	/* HTT builders and RX ring fill. */
+	CHECK_EQ(gta4l_wifi_htt_build_version(buf, sizeof(buf)), 4u);
+	CHECK_EQ(get32(buf), 0u);
+	n = gta4l_wifi_htt_build_frag_bank(buf, sizeof(buf), 0xa0123000u);
+	CHECK_EQ(n, 64u);
+	CHECK_EQ(buf[0], 6u);
+	CHECK_EQ(buf[2], 1u);
+	CHECK_EQ(buf[3], 72u);
+	CHECK_EQ(get32(buf + 4), 0xa0123000u);
+	CHECK_EQ(get16(buf + 4 + 34), 1055u);
+	CHECK_EQ(buf[4 + 32 + 16 + 8], 1u);
+	CHECK_EQ(gta4l_wifi_htt_build_frag_bank(buf, 63u, 0u), 0u);
+
+	n = gta4l_wifi_htt_build_rx_ring(buf, sizeof(buf), 0xa0001000u,
+	    0xa0002000u);
+	CHECK_EQ(n, 48u);
+	CHECK_EQ(buf[0], 2u);
+	CHECK_EQ(buf[1], 1u);
+	CHECK_EQ(get32(buf + 4), 0xa0001000u);
+	CHECK_EQ(get32(buf + 12), 0xa0002000u);
+	CHECK_EQ(get16(buf + 20), 2048u);
+	CHECK_EQ(get16(buf + 22), 2048u);
+	CHECK_EQ(get16(buf + 24), 0xffffu);
+	CHECK_EQ(get16(buf + 26), 1023u);
+	CHECK_EQ(get16(buf + 28), 74u);
+	CHECK_EQ(get16(buf + 46), 2u);
+	CHECK_EQ(gta4l_wifi_htt_build_rx_ring(buf, 47u, 0u, 0u), 0u);
+	n = gta4l_wifi_htt_build_aggr(buf, sizeof(buf));
+	CHECK_EQ(n, 4u);
+	CHECK_EQ(buf[0], 5u);
+	CHECK_EQ(buf[1], 64u);
+	CHECK_EQ(buf[2], 3u);
+	CHECK_EQ(gta4l_wifi_htt_build_aggr(buf, 3u), 0u);
+
+	CHECK_EQ(gta4l_wifi_htt_rx_ring_fill(ring, index, 16u, 8u,
+	    0xa1000000u, 2048u), GTA4L_WIFI_OK);
+	CHECK_EQ(get32(index), 8u);
+	CHECK_EQ(get32(ring + 0), 0xa1000000u);
+	CHECK_EQ(get32(ring + 4), 0u);
+	CHECK_EQ(get32(ring + 7 * 8), 0xa1000000u + 7u * 2048u);
+	CHECK_EQ(get32(ring + 8 * 8), 0u);
+	CHECK_EQ(gta4l_wifi_htt_rx_ring_fill(ring, index, 16u, 17u,
+	    0xa1000000u, 2048u), GTA4L_WIFI_FORMAT);
+	CHECK_EQ(gta4l_wifi_htt_rx_ring_fill(ring, index, 16u, 8u,
+	    0xfffff000u, 2048u), GTA4L_WIFI_FORMAT);
+	buf[0] = 0u; buf[1] = 3u; buf[2] = 1u;
+	CHECK_EQ(gta4l_wifi_htt_parse_version(buf, 3u, &major, &minor),
+	    GTA4L_WIFI_OK);
+	CHECK_EQ(major, 1u);
+	CHECK_EQ(minor, 3u);
+	CHECK_EQ(gta4l_wifi_htt_parse_version(buf, 2u, &major, &minor),
+	    GTA4L_WIFI_FORMAT);
+	buf[0] = 1u;
+	CHECK_EQ(gta4l_wifi_htt_parse_version(buf, 3u, &major, &minor),
+	    GTA4L_WIFI_UNSUPPORTED);
+	(void)i;
+}
+
 static void
 print_pin_manifest(void)
 {
@@ -3298,6 +3842,7 @@ main(int argc, char **argv)
 	test_scm_assign_and_wlfw_additions();
 	test_glink_wrap_and_intent_req();
 	test_glink_regressions();
+	test_w4_smmu_htc_wmi();
 	test_fuzz();
 	printf("PASS gta4l wifi core (%u checks)\n", checks);
 	return 0;

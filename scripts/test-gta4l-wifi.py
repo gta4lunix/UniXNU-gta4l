@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Static and host tests for the gta4l WCN3990 Wi-Fi core and W1/W2/W3 wiring.
+"""Static and host tests for the gta4l WCN3990 Wi-Fi core and W1/W2/W3/W4 wiring.
 
 Compiles package/Gta4lWifiCore.c with scripts/test-gta4l-wifi-core.c under
 ASan/UBSan (clang), runs byte-level SMEM/SMP2P/RPM/GLINK/QRTR/QMI/WLFW/SMMU/
 SHA-256/SCM/PAS/assign/GLINK-native/rmtfs and fuzz tests, checks the firmware
 pin manifest and W0 audit document, and verifies the W1 read-only probe, W2
-MPSS boot and W3 link wiring. No kernel, image or device is touched.
+MPSS boot, W3 link and W4 SMMU/CE/HTC/WMI/HTT scan wiring. No kernel, image or device is touched.
 """
 import argparse
 import re
@@ -106,7 +106,17 @@ def check_static():
             '#define GTA4L_WIFI_GLINK_FIFO_BYTES 16384u',
             '#define GTA4L_WIFI_RMTFS_SERVICE 14u',
             '#define GTA4L_WIFI_SMMU_PTE_AF (1ull << 10)',
-            '#define GTA4L_WIFI_SMMU_PTE_ADDR_MASK 0x0000fffffffff000ull'):
+            '#define GTA4L_WIFI_SMMU_PTE_ADDR_MASK 0x0000fffffffff000ull',
+            '#define GTA4L_WIFI_SMMU_CBAR_S1 0x0001f300u',
+            '#define GTA4L_WIFI_SMMU_TCR_S1 0x0080351cu',
+            '#define GTA4L_WIFI_SMMU_TCR2_S1 0x00038011u',
+            '#define GTA4L_WIFI_SMMU_MAIR0_S1 0xf404ff44u',
+            '#define GTA4L_WIFI_SMMU_MAIR1_S1 0x00000000u',
+            '#define GTA4L_WIFI_SMMU_SCTLR_S1 0x00000067u',
+            '#define GTA4L_WIFI_SMMU_SMR_WLAN',
+            '#define GTA4L_WIFI_SMMU_GFSR_USF (1u << 1)',
+            '#define GTA4L_WIFI_WMI_CMD_START_SCAN 0x3001u',
+            '#define GTA4L_WIFI_HTT_RX_RING_ENTRIES 2048u'):
         assert needle in header, needle
     for needle in (
             'gta4l_wifi_smem_parse_layout',
@@ -161,7 +171,22 @@ def check_static():
             'gta4l_wifi_rmtfs_handle',
             'gta4l_wifi_scm_assign_mem',
             'gta4l_wifi_wlfw_cal_report',
-            'gta4l_wifi_wlfw_parse_msa_info'):
+            'gta4l_wifi_wlfw_parse_msa_info',
+            'gta4l_wifi_smmu_config_build',
+            'gta4l_wifi_ce_desc_build',
+            'gta4l_wifi_htc_service_map',
+            'gta4l_wifi_htc_parse_ready',
+            'gta4l_wifi_htc_parse_connect',
+            'gta4l_wifi_htc_build_send',
+            'gta4l_wifi_htc_parse_rx',
+            'gta4l_wifi_wmi_parse_service_ready',
+            'gta4l_wifi_wmi_build_init',
+            'gta4l_wifi_wmi_build_start_scan',
+            'gta4l_wifi_wmi_parse_mgmt_rx',
+            'gta4l_wifi_htt_build_frag_bank',
+            'gta4l_wifi_htt_build_rx_ring',
+            'gta4l_wifi_htt_rx_ring_fill',
+            'gta4l_wifi_htt_parse_version'):
         assert needle in header and needle in core + header, needle
     for needle in (
             '#define GTA4L_WIFI_SMMU_REG_SMR(index)',
@@ -226,7 +251,8 @@ def check_static():
             'GTA4L_WIFI_SCM_INTERRUPTED',
             'smem status=', 'smmu-hdr', 'smmu-scan',
             'tz info-pil-supported', 'tz pas-supported',
-            'mode != 1u && mode != 2u && mode != 3u', 'mode == 3u',
+            'mode != 1u && mode != 2u && mode != 3u && mode != 4u',
+            'mode == 3u || mode == 4u', 'wp_w4_enable = (mode == 4u)',
             'gta4l_wifi_probe_start'):
         assert needle in mpss, needle
     w2_marker = '/* ---- W2 MPSS boot: RPM votes, modem firmware and TZ PAS'
@@ -241,7 +267,15 @@ def check_static():
     assert run_marker in w3_and_run
     w3_code, run_tail = w3_and_run.split(run_marker, 1)
     w2_code = w2_before_w3 + run_marker + run_tail
-    for label, code in (('W1', w1_code), ('W2', w2_code), ('W3', w3_code)):
+    w4_marker = '/* ---- W4 stage-1 SMMU'
+    assert w4_marker in w3_code
+    w3_pre_w4, w4_and_run = w3_code.split(w4_marker, 1)
+    wp_w3_run_marker = 'static int\nwp_w3_run(struct wp_w2_state *w2, struct wp_w3_state *w3)'
+    assert wp_w3_run_marker in w4_and_run
+    w4_code, w3_run_rest = w4_and_run.split(wp_w3_run_marker, 1)
+    w3_code = w3_pre_w4 + wp_w3_run_marker + w3_run_rest
+    for label, code in (('W1', w1_code), ('W2', w2_code),
+                        ('W3', w3_code), ('W4', w4_code)):
         code = re.sub(r'/\*.*?\*/', '', code, flags=re.S)
         code = re.sub(r'//[^\n]*', '', code)
         for banned in ('0x003d3000', '3d3000', 'TCSR', 'tcsr',
@@ -364,6 +398,65 @@ def check_static():
         assert banned not in w3_code, banned
     assert 'qrtr_trace <= 48u' not in w3_code
     assert 'WP_W3_QRTR_TRACE_MAX' in w3_code
+    # W4 layer: real qsmmu-v500 stage-1 CB over a bounded IOVA pool,
+    # polled CE/HTC/WMI-TLV/HTT and one passive scan. No bypass or GIC.
+    for needle in (
+            '#define WP_W4_CE_MAP_BASE',
+            '#define WP_W4_CE_MAP_BYTES 0x0000d000u',
+            '#define WP_W4_SHADOW_MAP_BASE',
+            '#define WP_W4_POOL_FLAGS 6u',
+            '#define WP_W4_TABLES_ALLOC 0x00007000u',
+            '#define WP_W4_SCAN_TIMEOUT_MS 15000u',
+            'gta4l_wifi_smmu_config_build',
+            'gta4l_wifi_smmu_init',
+            'gta4l_wifi_smmu_map',
+            'GTA4L_WIFI_SMMU_IOVA_BASE',
+            'GTA4L_WIFI_SMMU_DMA_MAX_BYTES',
+            'GTA4L_WIFI_SMMU_DEFAULT_ATTR',
+            'GTA4L_WIFI_SMMU_CB_SCTLR',
+            'config.sctlr',
+            'GTA4L_WIFI_SMMU_CB_S1_TLBIASID',
+            'gta4l_wifi_ce_host_cfg',
+            'gta4l_wifi_ce_desc_build',
+            'wp_w4_ce_poll',
+            'poll=1',
+            'gta4l_wifi_htc_parse_ready',
+            'gta4l_wifi_htc_parse_connect',
+            'gta4l_wifi_htc_build_send',
+            'gta4l_wifi_htc_parse_rx',
+            'gta4l_wifi_wmi_parse_service_ready',
+            'gta4l_wifi_wmi_build_init',
+            'gta4l_wifi_wmi_build_start_scan',
+            'gta4l_wifi_wmi_parse_mgmt_rx',
+            'gta4l_wifi_htt_build_version',
+            'gta4l_wifi_htt_build_frag_bank',
+            'gta4l_wifi_htt_build_rx_ring',
+            'gta4l_wifi_htt_build_aggr',
+            'gta4l_wifi_htt_rx_ring_fill',
+            'GTA4L_WIFI_WMI_CHANNELS',
+            'wp_w4_start', 'wp_w4_step', 'wp_w4_cleanup',
+            'w4 smmu prog', 'w4 ce up', 'w4 htc ready',
+            'w4 wmi service-ready', 'w4 wmi ready',
+            'w4 wmi commands sent=', 'w4 scan start',
+            'w4 %s t=%u', 'final', 'w4 scan mgmt=', 'w4 link ce',
+            'wp_w4_smmu_disable', 'w4 cleanup'):
+        assert needle in w4_code, needle
+    assert 'GTA4L_WIFI_LOG("w4 start' in w4_code or 'GTA4L_WIFI_LOG("w4 start' in w4_code
+    assert 'mode=scan' in w4_code
+    assert 'armcpu_spi_attach' not in w4_code
+    assert 'GICD' not in w4_code and 'gicd' not in w4_code
+    assert 'wp_w4_enable' in mpss
+    assert 'wp_w4_cleanup(&wp_w4);' in w3_code
+    w4_clean = re.sub(r'/\*.*?\*/', '', w4_code, flags=re.S)
+    w4_clean = re.sub(r'//[^\n]*', '', w4_clean)
+    for log_call in re.findall(r'GTA4L_WIFI_LOG\((.*?)\);', w4_clean,
+                               flags=re.S):
+        lower = log_call.lower()
+        for banned in ('ssid', 'bssid', 'mac', 'w4->mac'):
+            assert banned not in lower, (banned, log_call)
+    # W4 is gated behind mode 4 and restores the SMMU SMR/S2CR it borrows.
+    assert 'orig_smr' in w4_code and 'orig_s2cr' in w4_code
+    assert 'orig_cbar' in w4_code and 'orig_cba2r' in w4_code
     assert 'GTA4L_WIFI_GLINK_MAX_PENDING' in header
     assert 'GTA4L_WIFI_GLINK_POLL_MAX' in core
     assert 'GTA4L_WIFI_TRACE' in mpss
@@ -568,7 +661,7 @@ def main():
         check_binary(binary)
         check_adapter(scratch)
         check_inventory(scratch)
-    print('PASS gta4l wifi host core + W1/W2/W3 wiring (static, ASan/UBSan '
+    print('PASS gta4l wifi host core + W1/W2/W3/W4 wiring (static, ASan/UBSan '
           'wire and adapter tests, fuzz, pins, audit, inventory)')
 
 

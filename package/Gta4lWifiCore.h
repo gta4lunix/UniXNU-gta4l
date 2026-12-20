@@ -53,6 +53,7 @@ enum gta4l_wifi_status {
 #define GTA4L_WIFI_SMMU_REG_ID2 0x0028u
 #define GTA4L_WIFI_SMMU_REG_GFSR 0x0048u
 #define GTA4L_WIFI_SMMU_REG_GFSYNR0 0x0050u
+#define GTA4L_WIFI_SMMU_GFSR_USF (1u << 1)
 #define GTA4L_WIFI_SMMU_REG_SMR(index) (0x0800u + ((index) << 2))
 #define GTA4L_WIFI_SMMU_REG_S2CR(index) (0x0c00u + ((index) << 2))
 #define GTA4L_WIFI_SMMU_SCR0_CLIENTPD (1u << 0)
@@ -81,8 +82,10 @@ enum gta4l_wifi_status {
 #define GTA4L_WIFI_SMMU_CB_SCTLR 0x0000u
 #define GTA4L_WIFI_SMMU_CB_TCR2 0x0010u
 #define GTA4L_WIFI_SMMU_CB_TTBR0 0x0020u
+#define GTA4L_WIFI_SMMU_CB_TTBR1 0x0028u
 #define GTA4L_WIFI_SMMU_CB_TCR 0x0030u
 #define GTA4L_WIFI_SMMU_CB_MAIR0 0x0038u
+#define GTA4L_WIFI_SMMU_CB_MAIR1 0x003cu
 #define GTA4L_WIFI_SMMU_CB_FSR 0x0058u
 #define GTA4L_WIFI_SMMU_CB_FAR 0x0060u
 #define GTA4L_WIFI_SMMU_CB_FSYNR0 0x0068u
@@ -551,7 +554,8 @@ int gta4l_wifi_wlfw_event(struct gta4l_wifi_wlfw_state *state,
 #define GTA4L_WIFI_SMMU_PTE_TABLE_OR_PAGE (1ull << 1)
 #define GTA4L_WIFI_SMMU_PTE_AF (1ull << 10)
 #define GTA4L_WIFI_SMMU_PTE_SH_INNER (3ull << 8)
-#define GTA4L_WIFI_SMMU_PTE_AP_EL1_RW (0ull << 6)
+#define GTA4L_WIFI_SMMU_PTE_NG (1ull << 11)
+#define GTA4L_WIFI_SMMU_PTE_AP_UNPRIV (1ull << 6)
 #define GTA4L_WIFI_SMMU_PTE_PXN (1ull << 53)
 #define GTA4L_WIFI_SMMU_PTE_UXN (1ull << 54)
 #define GTA4L_WIFI_SMMU_PTE_ADDR_MASK 0x0000fffffffff000ull
@@ -1009,6 +1013,287 @@ int gta4l_wifi_rmtfs_add_file(struct gta4l_wifi_rmtfs *rmtfs,
 int gta4l_wifi_rmtfs_handle(struct gta4l_wifi_rmtfs *rmtfs,
     const uint8_t *request, size_t length, uint8_t *response,
     size_t capacity, size_t *response_length);
+
+/* ---- W4 stage-1 SMMU programming, CE/HTC/WMI-TLV/HTT/scan ------------ */
+#define GTA4L_WIFI_SMMU_REG_GFSYNR0 0x0050u
+#define GTA4L_WIFI_SMMU_GFSR_USF (1u << 1)
+#define GTA4L_WIFI_SMMU_REG_GR0_TLBGSYNC 0x0070u
+#define GTA4L_WIFI_SMMU_REG_GR0_TLBGSTATUS 0x0074u
+#define GTA4L_WIFI_SMMU_CB_S1_TLBIASID 0x0610u
+#define GTA4L_WIFI_SMMU_CB_TLBSYNC 0x07f0u
+#define GTA4L_WIFI_SMMU_CB_TLBSTATUS 0x07f4u
+#define GTA4L_WIFI_SMMU_CBAR_S1 0x0001f300u
+#define GTA4L_WIFI_SMMU_CBA2R_VA64 0x00000001u
+#define GTA4L_WIFI_SMMU_TCR_S1 0x0080351cu
+#define GTA4L_WIFI_SMMU_TCR2_S1 0x00038011u
+#define GTA4L_WIFI_SMMU_MAIR0_S1 0xf404ff44u
+#define GTA4L_WIFI_SMMU_MAIR1_S1 0x00000000u
+#define GTA4L_WIFI_SMMU_SCTLR_S1 0x00000067u
+#define GTA4L_WIFI_SMMU_SMR_WLAN \
+	(GTA4L_WIFI_SMMU_SMR_VALID | \
+	((uint32_t)GTA4L_WIFI_SMMU_SID_MASK << GTA4L_WIFI_SMMU_SMR_MASK_SHIFT) | \
+	(uint32_t)GTA4L_WIFI_SMMU_SID)
+
+struct gta4l_wifi_smmu_config {
+	uint32_t cbar;
+	uint32_t cba2r;
+	uint32_t tcr;
+	uint32_t tcr2;
+	uint32_t mair0;
+	uint32_t mair1;
+	uint32_t sctlr;
+	uint32_t smr;
+	uint32_t s2cr;
+	uint64_t ttbr0;
+};
+
+int gta4l_wifi_smmu_config_build(struct gta4l_wifi_smmu_config *config,
+    uint32_t smr_index, uint32_t cb, uint64_t l1_pa);
+
+/* WCN3990 copy-engine layout (ath10k ce.c/snoc.c/hw.c values). */
+#define GTA4L_WIFI_CE_REG_SRC_BASE_LOW 0x0000u
+#define GTA4L_WIFI_CE_REG_SRC_BASE_HIGH 0x0004u
+#define GTA4L_WIFI_CE_REG_SRC_SIZE 0x0008u
+#define GTA4L_WIFI_CE_REG_DST_BASE_LOW 0x000cu
+#define GTA4L_WIFI_CE_REG_DST_BASE_HIGH 0x0010u
+#define GTA4L_WIFI_CE_REG_DST_SIZE 0x0014u
+#define GTA4L_WIFI_CE_REG_CTRL1 0x0018u
+#define GTA4L_WIFI_CE_REG_HOST_IE 0x002cu
+#define GTA4L_WIFI_CE_REG_STATUS 0x0030u
+#define GTA4L_WIFI_CE_REG_MISC_IE 0x0034u
+#define GTA4L_WIFI_CE_REG_SRC_WRITE 0x003cu
+#define GTA4L_WIFI_CE_REG_DST_WRITE 0x0040u
+#define GTA4L_WIFI_CE_REG_SRC_READ 0x0044u
+#define GTA4L_WIFI_CE_REG_DST_READ 0x0048u
+#define GTA4L_WIFI_CE_REG_SRC_WM 0x004cu
+#define GTA4L_WIFI_CE_REG_DST_WM 0x0050u
+#define GTA4L_WIFI_CE_WRAPPER_RRI_LOW 0x0004u
+#define GTA4L_WIFI_CE_WRAPPER_RRI_HIGH 0x0008u
+#define GTA4L_WIFI_CE_ATTR_DIS_INTR 8u
+#define GTA4L_WIFI_CE_DESC_BYTES 16u
+#define GTA4L_WIFI_CE_DESC_FLAG_GATHER 1u
+#define GTA4L_WIFI_CE_DESC_HIGH_GATHER (1u << 31)
+#define GTA4L_WIFI_CE_CTRL1_RESET 0x00080000u
+#define GTA4L_WIFI_CE_CTRL1_SRC_RING (1u << 17)
+#define GTA4L_WIFI_CE_CTRL1_DST_RING (1u << 18)
+#define GTA4L_WIFI_CE_SHADOW_SEND_0 0x0000u
+#define GTA4L_WIFI_CE_SHADOW_SEND_3 0x000cu
+#define GTA4L_WIFI_CE_SHADOW_SEND_4 0x0010u
+#define GTA4L_WIFI_CE_SHADOW_SEND_5 0x0014u
+#define GTA4L_WIFI_CE_SHADOW_SEND_7 0x001cu
+
+struct gta4l_wifi_ce_host_cfg {
+	uint32_t flags;
+	uint32_t src_n;
+	uint32_t src_max;
+	uint32_t dst_n;
+	uint32_t callback;
+};
+
+extern const struct gta4l_wifi_ce_host_cfg gta4l_wifi_ce_host_cfg[];
+extern const size_t gta4l_wifi_ce_host_cfg_count;
+
+void gta4l_wifi_ce_desc_build(uint8_t desc[GTA4L_WIFI_CE_DESC_BYTES],
+    uint32_t iova, uint16_t bytes, uint16_t flags, int gather);
+int gta4l_wifi_htc_service_map(uint16_t service, uint8_t *uplink,
+    uint8_t *downlink);
+
+/* HTC endpoints and 8-byte message header. */
+#define GTA4L_WIFI_HTC_MAX_ENDPOINTS 9u
+#define GTA4L_WIFI_HTC_HEADER_BYTES 8u
+#define GTA4L_WIFI_HTC_MAX_TX_BYTES 2048u
+#define GTA4L_WIFI_HTC_MAX_RX_BYTES 4096u
+#define GTA4L_WIFI_HTC_FLAG_NEED_CREDIT_UPDATE 1u
+#define GTA4L_WIFI_HTC_FLAG_TRAILER 2u
+#define GTA4L_WIFI_HTC_MSG_READY 1u
+#define GTA4L_WIFI_HTC_MSG_CONNECT_SERVICE 2u
+#define GTA4L_WIFI_HTC_MSG_CONNECT_SERVICE_RESP 3u
+#define GTA4L_WIFI_HTC_MSG_SETUP_COMPLETE_EX 5u
+#define GTA4L_WIFI_HTC_SERVICE_CONTROL 0x0001u
+#define GTA4L_WIFI_HTC_SERVICE_WMI 0x0100u
+#define GTA4L_WIFI_HTC_SERVICE_HTT 0x0300u
+#define GTA4L_WIFI_HTC_SERVICE_LOG 0x0600u
+
+struct gta4l_wifi_htc_ready {
+	uint16_t credit_count;
+	uint16_t credit_size;
+	uint16_t alt_credit_size;
+	uint8_t max_endpoints;
+	uint8_t version;
+	uint8_t bundle;
+	uint8_t extended;
+};
+
+struct gta4l_wifi_htc_connect {
+	uint8_t status;
+	uint8_t endpoint;
+	uint16_t max_len;
+};
+
+struct gta4l_wifi_htc_rx_info {
+	uint8_t endpoint;
+	uint8_t flags;
+	uint16_t length;
+	uint16_t trailer;
+	const uint8_t *payload;
+	uint32_t payload_length;
+};
+
+int gta4l_wifi_htc_parse_ready(const uint8_t *data, size_t length,
+    struct gta4l_wifi_htc_ready *ready);
+int gta4l_wifi_htc_parse_connect(const uint8_t *data, size_t length,
+    uint16_t service, struct gta4l_wifi_htc_connect *connect);
+size_t gta4l_wifi_htc_build_connect(uint8_t *out, size_t capacity,
+    uint16_t service, uint16_t total_credits);
+size_t gta4l_wifi_htc_build_setup_complete(uint8_t *out, size_t capacity);
+size_t gta4l_wifi_htc_build_send(uint8_t *out, size_t capacity,
+    uint8_t endpoint, uint8_t flags, uint8_t sequence,
+    const uint8_t *payload, uint32_t bytes);
+int gta4l_wifi_htc_parse_rx(const uint8_t *data, size_t length,
+    uint32_t endpoint_count, int32_t *credits,
+    struct gta4l_wifi_htc_rx_info *info);
+
+/* WMI-TLV commands, events and HTT rings. */
+#define GTA4L_WIFI_WMI_MAX_CHUNKS 16u
+#define GTA4L_WIFI_WMI_MAX_MEM_REQUESTS 16u
+#define GTA4L_WIFI_WMI_CHANNELS 38u
+#define GTA4L_WIFI_WMI_CMD_PDEV_SET_PARAM 0x4003u
+#define GTA4L_WIFI_WMI_CMD_PDEV_SET_REGDOMAIN 0x4001u
+#define GTA4L_WIFI_WMI_CMD_SCAN_CHAN_LIST 0x3003u
+#define GTA4L_WIFI_WMI_CMD_VDEV_CREATE 0x5001u
+#define GTA4L_WIFI_WMI_CMD_START_SCAN 0x3001u
+#define GTA4L_WIFI_WMI_CMD_INIT 0x0001u
+#define GTA4L_WIFI_WMI_EVENT_SERVICE_READY 1u
+#define GTA4L_WIFI_WMI_EVENT_READY 2u
+#define GTA4L_WIFI_WMI_EVENT_SERVICE_AVAILABLE 3u
+#define GTA4L_WIFI_WMI_EVENT_SCAN 0x3001u
+#define GTA4L_WIFI_WMI_EVENT_CHAN_INFO 0x4002u
+#define GTA4L_WIFI_WMI_EVENT_MGMT_RX 0x7001u
+#define GTA4L_WIFI_WMI_TLV_SERVICE_READY 32u
+#define GTA4L_WIFI_WMI_TLV_REG_CAPS 33u
+#define GTA4L_WIFI_WMI_TLV_MEM_REQ 34u
+#define GTA4L_WIFI_WMI_TLV_READY 35u
+#define GTA4L_WIFI_WMI_TLV_INIT_CMD 74u
+#define GTA4L_WIFI_WMI_TLV_RESOURCE_CFG 75u
+#define GTA4L_WIFI_WMI_TLV_MEM_CHUNK 76u
+#define GTA4L_WIFI_WMI_ABI_VER0 0x01000000u
+#define GTA4L_WIFI_WMI_ABI_VER1 53u
+#define GTA4L_WIFI_WMI_ABI_NS0 0x5f414351u
+#define GTA4L_WIFI_WMI_ABI_NS1 0x00004c4du
+
+struct gta4l_wifi_wmi_mem_request {
+	uint32_t id;
+	uint32_t unit_size;
+	uint32_t flags;
+	uint32_t units;
+};
+
+struct gta4l_wifi_wmi_service_ready {
+	uint8_t abi_valid;
+	uint8_t rx_full_reorder;
+	uint8_t ack_rssi;
+	uint8_t extend_address;
+	uint32_t fw_build;
+	uint32_t abi_version;
+	uint32_t abi_minor;
+	uint32_t service_words;
+	uint32_t num_mem_requests;
+	uint32_t regdomain;
+	uint32_t reg_2g_low;
+	uint32_t reg_2g_high;
+	uint32_t reg_5g_low;
+	uint32_t reg_5g_high;
+	uint32_t scan_channels;
+	uint32_t board_id;
+	struct gta4l_wifi_wmi_mem_request
+	    requests[GTA4L_WIFI_WMI_MAX_MEM_REQUESTS];
+};
+
+struct gta4l_wifi_wmi_mem_chunk {
+	uint32_t id;
+	uint32_t iova;
+	uint32_t bytes;
+	uint32_t upper;
+};
+
+const uint8_t *gta4l_wifi_wmi_tlv(const uint8_t *data, uint32_t length,
+    uint16_t tag, unsigned int nth, uint16_t *out_length);
+int gta4l_wifi_wmi_event_id(const uint8_t *data, size_t length,
+    uint32_t *id, const uint8_t **payload, uint32_t *payload_length);
+int gta4l_wifi_wmi_parse_service_ready(const uint8_t *data, size_t length,
+    struct gta4l_wifi_wmi_service_ready *ready);
+int gta4l_wifi_wmi_parse_service_available(const uint8_t *data,
+    size_t length, int *ack_rssi, int *extend_address);
+size_t gta4l_wifi_wmi_build_init(uint8_t *out, size_t capacity,
+    const struct gta4l_wifi_wmi_mem_chunk *chunks, size_t chunk_count,
+    int rx_full_reorder, int ack_rssi, int extend_address);
+size_t gta4l_wifi_wmi_build_pdev_param(uint8_t *out, size_t capacity,
+    uint32_t param_id, uint32_t value);
+size_t gta4l_wifi_wmi_build_regdomain(uint8_t *out, size_t capacity);
+size_t gta4l_wifi_wmi_build_scan_channel_list(uint8_t *out,
+    size_t capacity);
+size_t gta4l_wifi_wmi_build_vdev_create(uint8_t *out, size_t capacity,
+    const uint8_t mac[6]);
+size_t gta4l_wifi_wmi_build_start_scan(uint8_t *out, size_t capacity,
+    uint32_t scan_id);
+
+struct gta4l_wifi_wmi_ready_event {
+	uint32_t sw_version;
+	uint32_t abi_version;
+	uint32_t status;
+};
+
+struct gta4l_wifi_wmi_scan_event {
+	uint32_t type;
+	uint32_t reason;
+	uint32_t mhz;
+};
+
+struct gta4l_wifi_wmi_chan_info {
+	int32_t noise;
+	uint32_t clear;
+	uint32_t cycles;
+};
+
+struct gta4l_wifi_wmi_mgmt_rx {
+	uint32_t channel;
+	uint32_t snr;
+	uint32_t frame_length;
+	uint32_t status;
+	uint32_t frame_bytes;
+	const uint8_t *frame;
+	const uint8_t *bssid;
+	uint8_t frame_type;
+	uint16_t beacon_interval;
+	uint16_t capability;
+};
+
+int gta4l_wifi_wmi_parse_ready(const uint8_t *data, size_t length,
+    struct gta4l_wifi_wmi_ready_event *ready);
+int gta4l_wifi_wmi_parse_scan_event(const uint8_t *data, size_t length,
+    struct gta4l_wifi_wmi_scan_event *event);
+int gta4l_wifi_wmi_parse_chan_info(const uint8_t *data, size_t length,
+    struct gta4l_wifi_wmi_chan_info *info);
+int gta4l_wifi_wmi_parse_mgmt_rx(const uint8_t *data, size_t length,
+    struct gta4l_wifi_wmi_mgmt_rx *info);
+
+#define GTA4L_WIFI_HTT_RX_RING_ENTRIES 2048u
+#define GTA4L_WIFI_HTT_RX_RING_FILL 1023u
+#define GTA4L_WIFI_HTT_RX_BUFFER_BYTES 2048u
+#define GTA4L_WIFI_HTT_FRAG_DESCRIPTORS 1056u
+#define GTA4L_WIFI_HTT_FRAG_DESC_BYTES 72u
+#define GTA4L_WIFI_HTT_MSG_VERSION 0u
+size_t gta4l_wifi_htt_build_version(uint8_t *out, size_t capacity);
+size_t gta4l_wifi_htt_build_frag_bank(uint8_t *out, size_t capacity,
+    uint32_t frag_iova);
+size_t gta4l_wifi_htt_build_rx_ring(uint8_t *out, size_t capacity,
+    uint32_t index_iova, uint32_t ring_iova);
+size_t gta4l_wifi_htt_build_aggr(uint8_t *out, size_t capacity);
+int gta4l_wifi_htt_rx_ring_fill(uint8_t *ring, uint8_t *index,
+    uint32_t ring_entries, uint32_t fill, uint32_t buffer_iova,
+    uint32_t buffer_bytes);
+int gta4l_wifi_htt_parse_version(const uint8_t *data, size_t length,
+    uint8_t *major, uint8_t *minor);
 
 
 #ifdef __cplusplus

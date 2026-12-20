@@ -1447,7 +1447,8 @@ static const struct gta4l_wifi_ce_svc_cfg wp_w3_wlan_svc[] = {
 	{ 0xfe00u, 2u, 0u }, { 0xfe00u, 1u, 2u },
 	{ 0x300u, 2u, 4u }, { 0x300u, 1u, 1u },
 	{ 0xfe00u, 2u, 5u }, { 0x301u, 1u, 9u },
-	{ 0x302u, 1u, 10u }, { 0x600u, 1u, 11u }
+	{ 0x302u, 1u, 10u }, { 0x600u, 1u, 11u },
+	{ 0u, 0u, 0u }
 };
 
 static const struct gta4l_wifi_shadow_reg wp_w3_wlan_shadow[] = {
@@ -4321,6 +4322,1836 @@ wp_w3_complete(const struct wp_w3_state *w3)
 	    w3->glink.failed == 0u;
 }
 
+/* ---- W4 stage-1 SMMU, WCN3990 CE/HTC/WMI-TLV/HTT and passive scan ----
+ * Adapted from chiba233/Trogdor-ipadOS (BSD-2-Clause) commit
+ * dc4041a8c0d3f411eb39ae9a38971764322c4bbd with the Coachz bypass physical
+ * addresses replaced by the gta4l IOVA pool behind a real qsmmu-v500
+ * stage-1 context bank, polled CEs (no GIC), and no join/WPA code.
+ */
+#define WP_W4_CE_MAP_BASE (GTA4L_WIFI_WLAN_BASE + GTA4L_WIFI_CE_OFFSET)
+#define WP_W4_CE_MAP_BYTES 0x0000d000u
+#define WP_W4_CE_WRAPPER_OFFSET 0x0000c000u
+#define WP_W4_SHADOW_MAP_BASE (GTA4L_WIFI_WLAN_BASE + 0x00032000u)
+#define WP_W4_SHADOW_MAP_BYTES 0x00001000u
+#define WP_W4_POOL_FLAGS 6u
+#define WP_W4_POLL_MS 1u
+#define WP_W4_SUMMARY_MS 2000u
+#define WP_W4_TABLES_ALLOC 0x00007000u
+#define WP_W4_TABLE_FLUSH_BYTES 0x00006000u
+#define WP_W4_HTC_READY_TIMEOUT_MS 2000u
+#define WP_W4_HTC_CONNECT_TIMEOUT_MS 1000u
+#define WP_W4_SERVICE_READY_TIMEOUT_MS 5000u
+#define WP_W4_WMI_READY_TIMEOUT_MS 5000u
+#define WP_W4_HTT_VERSION_TIMEOUT_MS 1000u
+#define WP_W4_WMI_CREDIT_TIMEOUT_MS 5000u
+#define WP_W4_SCAN_DELAY_MS 100u
+#define WP_W4_SCAN_TIMEOUT_MS 15000u
+#define WP_W4_WMI_TX_BYTES 1200u
+#define WP_W4_WMI_EVENT_SLOTS 12u
+#define WP_W4_BSS_SLOTS 64u
+#define WP_W4_EP_COUNT GTA4L_WIFI_HTC_MAX_ENDPOINTS
+#define WP_W4_CE_COUNT GTA4L_WIFI_CE_COUNT
+
+enum wp_w4_phase {
+	WP_W4_PH_IDLE = 0,
+	WP_W4_PH_WAIT_READY,
+	WP_W4_PH_CONNECT_HTT,
+	WP_W4_PH_CONNECT_WMI,
+	WP_W4_PH_WAIT_SERVICE_READY,
+	WP_W4_PH_WAIT_WMI_READY,
+	WP_W4_PH_HTT_VERSION,
+	WP_W4_PH_WMI_COMMANDS,
+	WP_W4_PH_SCAN_DELAY,
+	WP_W4_PH_SCAN_RUN,
+	WP_W4_PH_DONE,
+	WP_W4_PH_FAILED
+};
+
+struct wp_w4_ring {
+	uint32_t n;
+	uint32_t mask;
+	uint32_t sw;
+	uint32_t write;
+	uint32_t hw;
+	uint8_t *desc;
+	uint32_t desc_iova;
+	uint8_t *buf;
+	uint32_t buf_iova;
+};
+
+struct wp_w4_ep {
+	uint16_t service;
+	uint16_t max_len;
+	uint8_t ul;
+	uint8_t dl;
+	uint8_t flow;
+	uint8_t seq;
+	uint32_t rx;
+	uint32_t tx;
+};
+
+struct wp_w4_state {
+	struct wp_w3_state *w3;
+	uint8_t started;
+	uint8_t failed;
+	uint8_t done;
+	uint8_t phase;
+	uint8_t smmu_active;
+	uint8_t ce_up;
+	uint8_t wmi_init_built;
+	uint8_t htc_ready;
+	uint8_t svc_rdy_seen;
+	uint8_t svc_avail_seen;
+	uint8_t rdy_seen;
+	uint8_t htt_version;
+	uint8_t htt_major;
+	uint8_t htt_minor;
+	uint8_t rx_full_reorder;
+	uint8_t ack_rssi;
+	uint8_t extend_address;
+	uint8_t mac[6];
+	uint64_t started_ms;
+	uint64_t phase_started_ms;
+	uint64_t summary_ms;
+	uint64_t wmi_wait_ms;
+	/* SMMU and the bounded DMA pool. */
+	uint8_t *smmu;
+	uint32_t gr1_offset;
+	uint32_t cb_base;
+	uint32_t smr_index;
+	uint32_t cb_index;
+	uint32_t orig_smr;
+	uint32_t orig_s2cr;
+	uint32_t orig_cbar;
+	uint32_t orig_cba2r;
+	uint8_t *tables_alloc;
+	uint64_t tables_pa;
+	struct gta4l_wifi_smmu_tables *tables;
+	uint8_t *pool_alloc;
+	uint64_t pool_pa;
+	uint8_t *pool;
+	uint32_t used;
+	/* Copy engines. */
+	uint8_t *regs;
+	uint8_t *shadow;
+	uint32_t rri_iova;
+	volatile uint32_t *rri;
+	struct wp_w4_ring src[WP_W4_CE_COUNT];
+	struct wp_w4_ring dst[WP_W4_CE_COUNT];
+	uint32_t ce_rx[WP_W4_CE_COUNT];
+	uint32_t ce_tx[WP_W4_CE_COUNT];
+	uint32_t ce_done[WP_W4_CE_COUNT];
+	uint32_t ce_bad;
+	uint32_t ce_polls;
+	/* HTC. */
+	struct wp_w4_ep ep[WP_W4_EP_COUNT];
+	int32_t credits[WP_W4_EP_COUNT];
+	uint8_t ctl_buf[256];
+	uint32_t ctl_len;
+	uint8_t ctl_new;
+	uint8_t svc_rdy[2048];
+	uint32_t svc_rdy_len;
+	uint8_t svc_avail[256];
+	uint32_t svc_avail_len;
+	uint8_t rdy[512];
+	uint32_t rdy_len;
+	uint16_t credit_count;
+	uint16_t credit_size;
+	uint16_t alt_credit_size;
+	uint8_t max_eps;
+	uint8_t bundle;
+	int32_t total_credits;
+	int htc_htt;
+	int htc_wmi;
+	uint32_t wmi_events;
+	uint32_t htt_messages;
+	uint32_t log_messages;
+	uint32_t unsolicited;
+	uint32_t dropped;
+	uint32_t wmi_last;
+	uint32_t wmi_last_len;
+	uint32_t wmi_ids[WP_W4_WMI_EVENT_SLOTS];
+	uint32_t wmi_counts[WP_W4_WMI_EVENT_SLOTS];
+	/* WMI host memory, commands and HTT RX ring. */
+	struct gta4l_wifi_wmi_mem_chunk chunks[GTA4L_WIFI_WMI_MAX_CHUNKS];
+	uint32_t chunk_count;
+	uint32_t wmi_init_len;
+	uint32_t wmi_step;
+	uint8_t wmi_tx[WP_W4_WMI_TX_BYTES];
+	uint8_t htc_tx[GTA4L_WIFI_HTC_MAX_TX_BYTES];
+	uint8_t *htt_ring;
+	uint32_t htt_ring_iova;
+	uint8_t *htt_index;
+	uint32_t htt_index_iova;
+	uint8_t *htt_buffers;
+	uint32_t htt_buffers_iova;
+	uint8_t *htt_frag;
+	uint32_t htt_frag_iova;
+	uint32_t htt_types[32];
+	/* Scan and received-frame counters (no SSID/BSSID/MAC logging). */
+	uint32_t scan_number;
+	uint32_t scan_started;
+	uint32_t scan_completed;
+	uint32_t scan_reason;
+	uint32_t scan_events;
+	uint32_t scan_channels;
+	uint32_t scan_last_type;
+	uint32_t scan_last_mhz;
+	uint32_t scan_bad;
+	uint32_t mgmt_frames;
+	uint32_t beacons;
+	uint32_t band2;
+	uint32_t band5;
+	uint32_t best_snr;
+	uint32_t bss_count;
+	uint32_t bss_hash[WP_W4_BSS_SLOTS];
+	uint32_t chan_infos;
+	int32_t noise_low;
+	int32_t noise_high;
+	uint32_t busy_most;
+	uint32_t wmi_errors;
+	uint32_t htc_errors;
+};
+
+static struct wp_w4_state wp_w4;
+static int wp_w4_enable;
+
+static uint64_t
+wp_w4_now_ms(void)
+{
+	return wp_w3_now_ms();
+}
+
+static inline uint32_t
+wp_w4_ce_read(struct wp_w4_state *w4, unsigned int id, uint32_t reg)
+{
+	return wp_read32((uintptr_t)w4->regs,
+	    id * GTA4L_WIFI_CE_STRIDE + reg);
+}
+
+static inline void
+wp_w4_ce_write(struct wp_w4_state *w4, unsigned int id, uint32_t reg,
+    uint32_t value)
+{
+	wp_write32((uintptr_t)w4->regs,
+	    id * GTA4L_WIFI_CE_STRIDE + reg, value);
+}
+
+static uint32_t
+wp_w4_ce_src_read(struct wp_w4_state *w4, unsigned int id)
+{
+	const struct gta4l_wifi_ce_host_cfg *cfg =
+	    &gta4l_wifi_ce_host_cfg[id];
+
+	if ((cfg->flags & GTA4L_WIFI_CE_ATTR_DIS_INTR) != 0u) {
+		return w4->rri[id] & 0xffffu;
+	}
+	return wp_w4_ce_read(w4, id, GTA4L_WIFI_CE_REG_SRC_READ);
+}
+
+static uint32_t
+wp_w4_ce_dst_read(struct wp_w4_state *w4, unsigned int id)
+{
+	const struct gta4l_wifi_ce_host_cfg *cfg =
+	    &gta4l_wifi_ce_host_cfg[id];
+
+	if ((cfg->flags & GTA4L_WIFI_CE_ATTR_DIS_INTR) != 0u) {
+		return (w4->rri[id] >> 16) & 0xffffu;
+	}
+	return wp_w4_ce_read(w4, id, GTA4L_WIFI_CE_REG_DST_READ);
+}
+
+static uint32_t
+wp_w4_ce_shadow_offset(unsigned int id)
+{
+	switch (id) {
+	case 0u:
+		return GTA4L_WIFI_CE_SHADOW_SEND_0;
+	case 3u:
+		return GTA4L_WIFI_CE_SHADOW_SEND_3;
+	case 4u:
+		return GTA4L_WIFI_CE_SHADOW_SEND_4;
+	case 5u:
+		return GTA4L_WIFI_CE_SHADOW_SEND_5;
+	case 7u:
+		return GTA4L_WIFI_CE_SHADOW_SEND_7;
+	default:
+		return 0xffffffffu;
+	}
+}
+
+static void
+wp_w4_ce_rx_post(struct wp_w4_state *w4, unsigned int id)
+{
+	const struct gta4l_wifi_ce_host_cfg *cfg =
+	    &gta4l_wifi_ce_host_cfg[id];
+	struct wp_w4_ring *d = &w4->dst[id];
+	uint32_t free_slots;
+	uint8_t desc[GTA4L_WIFI_CE_DESC_BYTES];
+
+	if (d->n == 0u || d->buf == NULL) {
+		return;
+	}
+	free_slots = ((d->sw - 1u) - d->write) & d->mask;
+	while (free_slots != 0u) {
+		uint32_t address = d->buf_iova +
+		    d->write * cfg->src_max;
+
+		gta4l_wifi_ce_desc_build(desc, address, 0u, 0u, 0);
+		memcpy(d->desc + (size_t)d->write *
+		    GTA4L_WIFI_CE_DESC_BYTES, desc,
+		    GTA4L_WIFI_CE_DESC_BYTES);
+		d->write = (d->write + 1u) & d->mask;
+		wp_dsb();
+		wp_w4_ce_write(w4, id, GTA4L_WIFI_CE_REG_DST_WRITE,
+		    d->write);
+		free_slots--;
+	}
+}
+
+static int
+wp_w4_ce_send(struct wp_w4_state *w4, unsigned int id,
+    const uint8_t *data, uint32_t bytes, uint32_t transfer_id)
+{
+	const struct gta4l_wifi_ce_host_cfg *cfg;
+	struct wp_w4_ring *s;
+	uint32_t sw;
+	uint32_t shadow;
+	uint32_t address;
+	uint8_t desc[GTA4L_WIFI_CE_DESC_BYTES];
+
+	if (id >= WP_W4_CE_COUNT || !w4->ce_up || data == NULL) {
+		return -1;
+	}
+	cfg = &gta4l_wifi_ce_host_cfg[id];
+	s = &w4->src[id];
+	if (s->n == 0u || s->buf == NULL || bytes > cfg->src_max) {
+		return -1;
+	}
+	sw = w4->rri[id] & 0xffffu;
+	if ((((sw - 1u) - s->write) & s->mask) == 0u) {
+		return -2;
+	}
+	shadow = wp_w4_ce_shadow_offset(id);
+	if (shadow == 0xffffffffu) {
+		return -1;
+	}
+	address = s->buf_iova + s->write * cfg->src_max;
+	memcpy(s->buf + (size_t)s->write * cfg->src_max, data, bytes);
+	gta4l_wifi_ce_desc_build(desc, address, (uint16_t)bytes,
+	    (uint16_t)((transfer_id << 4) & 0xfff0u), 0);
+	memcpy(s->desc + (size_t)s->write * GTA4L_WIFI_CE_DESC_BYTES,
+	    desc, GTA4L_WIFI_CE_DESC_BYTES);
+	s->write = (s->write + 1u) & s->mask;
+	wp_dsb();
+	wp_write32((uintptr_t)w4->shadow, shadow, s->write);
+	w4->ce_tx[id]++;
+	return 0;
+}
+
+static uint8_t *
+wp_w4_alloc(struct wp_w4_state *w4, uint32_t bytes, uint32_t *iova)
+{
+	uint32_t at = (w4->used + 63u) & ~63u;
+
+	if (bytes == 0u || at > GTA4L_WIFI_SMMU_DMA_MAX_BYTES ||
+	    bytes > GTA4L_WIFI_SMMU_DMA_MAX_BYTES - at) {
+		return NULL;
+	}
+	w4->used = at + bytes;
+	if (iova != NULL) {
+		*iova = GTA4L_WIFI_SMMU_IOVA_BASE + at;
+	}
+	return w4->pool + at;
+}
+
+static void
+wp_w4_htc_rx(struct wp_w4_state *w4, unsigned int pipe,
+    const uint8_t *data, uint32_t bytes);
+
+static void
+wp_w4_ce_service(struct wp_w4_state *w4, unsigned int id)
+{
+	const struct gta4l_wifi_ce_host_cfg *cfg =
+	    &gta4l_wifi_ce_host_cfg[id];
+	struct wp_w4_ring *d = &w4->dst[id];
+	struct wp_w4_ring *s = &w4->src[id];
+
+	wp_w4_ce_write(w4, id, GTA4L_WIFI_CE_REG_STATUS, 0x1fu);
+	if ((cfg->callback & 2u) != 0u) {
+		for (;;) {
+			uint8_t *desc = d->desc + (size_t)d->sw *
+			    GTA4L_WIFI_CE_DESC_BYTES;
+			uint16_t length;
+			const uint8_t *payload;
+
+			memcpy(&length, desc + 8u, 2u);
+			if (length == 0u) {
+				break;
+			}
+			desc[8] = 0u;
+			desc[9] = 0u;
+			payload = d->buf + (size_t)d->sw * cfg->src_max;
+			d->sw = (d->sw + 1u) & d->mask;
+			w4->ce_rx[id]++;
+			if (length > cfg->src_max) {
+				w4->ce_bad++;
+				continue;
+			}
+			wp_w4_htc_rx(w4, id, payload, length);
+		}
+		wp_w4_ce_rx_post(w4, id);
+	}
+	if ((cfg->callback & 1u) != 0u) {
+		for (;;) {
+			if (s->hw == s->sw) {
+				uint32_t current =
+				    wp_w4_ce_src_read(w4, id);
+
+				if (current == 0xffffffffu) {
+					break;
+				}
+				s->hw = current & s->mask;
+			}
+			if ((wp_w4_ce_src_read(w4, id) & s->mask) ==
+			    s->sw) {
+				break;
+			}
+			s->desc[16u * s->sw + 8u] = 0u;
+			s->desc[16u * s->sw + 9u] = 0u;
+			s->sw = (s->sw + 1u) & s->mask;
+			w4->ce_done[id]++;
+		}
+	}
+}
+
+static void
+wp_w4_ce_poll(struct wp_w4_state *w4)
+{
+	unsigned int id;
+
+	if (w4->ce_up == 0u) {
+		return;
+	}
+	w4->ce_polls++;
+	for (id = 0u; id < WP_W4_CE_COUNT; id++) {
+		wp_w4_ce_service(w4, id);
+	}
+}
+
+static int
+wp_w4_ce_power_up(struct wp_w4_state *w4)
+{
+	unsigned int id;
+
+	w4->regs = (uint8_t *)(uintptr_t)ml_io_map(WP_W4_CE_MAP_BASE,
+	    WP_W4_CE_MAP_BYTES);
+	if (w4->regs == NULL) {
+		GTA4L_WIFI_LOG("w4 ce-map regs=0");
+		return -2;
+	}
+	w4->shadow = (uint8_t *)(uintptr_t)ml_io_map(
+	    WP_W4_SHADOW_MAP_BASE, WP_W4_SHADOW_MAP_BYTES);
+	if (w4->shadow == NULL) {
+		GTA4L_WIFI_LOG("w4 ce-map shadow=0");
+		return -2;
+	}
+	w4->pool = (uint8_t *)(uintptr_t)ml_io_map_unmappable(
+	    (vm_offset_t)w4->pool_pa, GTA4L_WIFI_SMMU_DMA_MAX_BYTES,
+	    WP_W4_POOL_FLAGS);
+	if (w4->pool == NULL) {
+		GTA4L_WIFI_LOG("w4 ce-map pool=0");
+		return -2;
+	}
+	w4->used = 0u;
+	memset(w4->pool, 0, GTA4L_WIFI_SMMU_DMA_MAX_BYTES);
+	wp_dsb();
+	w4->rri = (volatile uint32_t *)(void *)wp_w4_alloc(w4,
+	    WP_W4_CE_COUNT * 4u, &w4->rri_iova);
+	if (w4->rri == NULL) {
+		return -3;
+	}
+	for (id = 0u; id < WP_W4_CE_COUNT; id++) {
+		const struct gta4l_wifi_ce_host_cfg *cfg =
+		    &gta4l_wifi_ce_host_cfg[id];
+		struct wp_w4_ring *s = &w4->src[id];
+		struct wp_w4_ring *d = &w4->dst[id];
+
+		memset(s, 0, sizeof(*s));
+		memset(d, 0, sizeof(*d));
+		if (cfg->src_n != 0u) {
+			s->n = cfg->src_n;
+			s->desc = wp_w4_alloc(w4,
+			    GTA4L_WIFI_CE_DESC_BYTES * s->n,
+			    &s->desc_iova);
+			if ((cfg->callback & 1u) != 0u) {
+				s->buf = wp_w4_alloc(w4,
+				    s->n * cfg->src_max, &s->buf_iova);
+			}
+		}
+		if (cfg->dst_n != 0u) {
+			d->n = cfg->dst_n;
+			d->desc = wp_w4_alloc(w4,
+			    GTA4L_WIFI_CE_DESC_BYTES * d->n,
+			    &d->desc_iova);
+			if (cfg->src_max != 0u) {
+				d->buf = wp_w4_alloc(w4,
+				    d->n * cfg->src_max, &d->buf_iova);
+			}
+		}
+		if ((s->n != 0u && s->desc == NULL) ||
+		    (d->n != 0u && (d->desc == NULL ||
+		    (cfg->src_max != 0u && d->buf == NULL))) ||
+		    (s->n != 0u && (cfg->callback & 1u) != 0u &&
+		    s->buf == NULL)) {
+			GTA4L_WIFI_LOG("w4 ce-alloc fail id=%u used=%u",
+			    id, w4->used);
+			return -3;
+		}
+		s->mask = s->n != 0u ? s->n - 1u : 0u;
+		d->mask = d->n != 0u ? d->n - 1u : 0u;
+	}
+	wp_dsb();
+	wp_write32((uintptr_t)w4->regs,
+	    WP_W4_CE_WRAPPER_OFFSET + GTA4L_WIFI_CE_WRAPPER_RRI_LOW,
+	    w4->rri_iova);
+	wp_write32((uintptr_t)w4->regs,
+	    WP_W4_CE_WRAPPER_OFFSET + GTA4L_WIFI_CE_WRAPPER_RRI_HIGH, 0u);
+	for (id = 0u; id < WP_W4_CE_COUNT; id++) {
+		uint32_t ctrl1 = wp_w4_ce_read(w4, id,
+		    GTA4L_WIFI_CE_REG_CTRL1);
+
+		wp_w4_ce_write(w4, id, GTA4L_WIFI_CE_REG_CTRL1,
+		    ctrl1 | GTA4L_WIFI_CE_CTRL1_RESET);
+	}
+	for (id = 0u; id < WP_W4_CE_COUNT; id++) {
+		const struct gta4l_wifi_ce_host_cfg *cfg =
+		    &gta4l_wifi_ce_host_cfg[id];
+		struct wp_w4_ring *s = &w4->src[id];
+		struct wp_w4_ring *d = &w4->dst[id];
+
+		if (s->n != 0u) {
+			uint32_t ctrl1;
+
+			s->sw = wp_w4_ce_src_read(w4, id) & s->mask;
+			s->hw = s->sw;
+			s->write = wp_w4_ce_read(w4, id,
+			    GTA4L_WIFI_CE_REG_SRC_WRITE) & s->mask;
+			wp_w4_ce_write(w4, id,
+			    GTA4L_WIFI_CE_REG_SRC_BASE_LOW, s->desc_iova);
+			wp_w4_ce_write(w4, id,
+			    GTA4L_WIFI_CE_REG_SRC_BASE_HIGH, 0u);
+			wp_w4_ce_write(w4, id,
+			    GTA4L_WIFI_CE_REG_SRC_SIZE, s->n);
+			ctrl1 = wp_w4_ce_read(w4, id,
+			    GTA4L_WIFI_CE_REG_CTRL1);
+			wp_w4_ce_write(w4, id,
+			    GTA4L_WIFI_CE_REG_CTRL1,
+			    (ctrl1 & ~0xffffu) |
+			    (cfg->src_max & 0xffffu));
+			ctrl1 = wp_w4_ce_read(w4, id,
+			    GTA4L_WIFI_CE_REG_CTRL1);
+			wp_w4_ce_write(w4, id,
+			    GTA4L_WIFI_CE_REG_CTRL1,
+			    ctrl1 & ~GTA4L_WIFI_CE_CTRL1_SRC_RING);
+			ctrl1 = wp_w4_ce_read(w4, id,
+			    GTA4L_WIFI_CE_REG_SRC_WM);
+			wp_w4_ce_write(w4, id,
+			    GTA4L_WIFI_CE_REG_SRC_WM,
+			    ctrl1 & ~0xffff0000u);
+			ctrl1 = wp_w4_ce_read(w4, id,
+			    GTA4L_WIFI_CE_REG_SRC_WM);
+			wp_w4_ce_write(w4, id,
+			    GTA4L_WIFI_CE_REG_SRC_WM,
+			    (ctrl1 & ~0xffffu) | (s->n & 0xffffu));
+		}
+		if (d->n != 0u) {
+			uint32_t ctrl1;
+
+			d->sw = wp_w4_ce_dst_read(w4, id) & d->mask;
+			d->write = wp_w4_ce_read(w4, id,
+			    GTA4L_WIFI_CE_REG_DST_WRITE) & d->mask;
+			wp_w4_ce_write(w4, id,
+			    GTA4L_WIFI_CE_REG_DST_BASE_LOW, d->desc_iova);
+			ctrl1 = wp_w4_ce_read(w4, id,
+			    GTA4L_WIFI_CE_REG_DST_BASE_HIGH);
+			wp_w4_ce_write(w4, id,
+			    GTA4L_WIFI_CE_REG_DST_BASE_HIGH, ctrl1 & ~0x1fu);
+			wp_w4_ce_write(w4, id,
+			    GTA4L_WIFI_CE_REG_DST_SIZE, d->n);
+			ctrl1 = wp_w4_ce_read(w4, id,
+			    GTA4L_WIFI_CE_REG_CTRL1);
+			wp_w4_ce_write(w4, id,
+			    GTA4L_WIFI_CE_REG_CTRL1,
+			    ctrl1 & ~GTA4L_WIFI_CE_CTRL1_DST_RING);
+			ctrl1 = wp_w4_ce_read(w4, id,
+			    GTA4L_WIFI_CE_REG_DST_WM);
+			wp_w4_ce_write(w4, id,
+			    GTA4L_WIFI_CE_REG_DST_WM,
+			    ctrl1 & ~0xffff0000u);
+			ctrl1 = wp_w4_ce_read(w4, id,
+			    GTA4L_WIFI_CE_REG_DST_WM);
+			wp_w4_ce_write(w4, id,
+			    GTA4L_WIFI_CE_REG_DST_WM,
+			    (ctrl1 & ~0xffffu) | (d->n & 0xffffu));
+		}
+	}
+	for (id = 0u; id < WP_W4_CE_COUNT; id++) {
+		uint32_t ie = wp_w4_ce_read(w4, id,
+		    GTA4L_WIFI_CE_REG_HOST_IE);
+		uint32_t misc = wp_w4_ce_read(w4, id,
+		    GTA4L_WIFI_CE_REG_MISC_IE);
+
+		wp_w4_ce_write(w4, id, GTA4L_WIFI_CE_REG_HOST_IE,
+		    ie & ~0x1fu);
+		wp_w4_ce_write(w4, id, GTA4L_WIFI_CE_REG_MISC_IE,
+		    misc & ~0x3e0u);
+	}
+	wp_dsb();
+	w4->ce_up = 1u;
+	GTA4L_WIFI_LOG("w4 ce up used=%u/%u rri=0x%x poll=1",
+	    w4->used, GTA4L_WIFI_SMMU_DMA_MAX_BYTES, w4->rri_iova);
+	return 0;
+}
+
+static void
+wp_w4_ce_start(struct wp_w4_state *w4)
+{
+	unsigned int id;
+
+	for (id = 0u; id < WP_W4_CE_COUNT; id++) {
+		wp_w4_ce_rx_post(w4, id);
+	}
+}
+
+static void
+wp_w4_htc_init(struct wp_w4_state *w4)
+{
+	unsigned int e;
+	uint8_t ul = 0u;
+	uint8_t dl = 0u;
+
+	memset(w4->ep, 0, sizeof(w4->ep));
+	memset(w4->credits, 0, sizeof(w4->credits));
+	memset(w4->ctl_buf, 0, sizeof(w4->ctl_buf));
+	w4->ctl_len = 0u;
+	w4->ctl_new = 0u;
+	w4->htc_htt = -1;
+	w4->htc_wmi = -1;
+	for (e = 0u; e < WP_W4_EP_COUNT; e++) {
+		w4->ep[e].flow = 1u;
+	}
+	w4->ep[0].service = GTA4L_WIFI_HTC_SERVICE_CONTROL;
+	w4->ep[0].max_len = 256u;
+	w4->ep[0].flow = 0u;
+	if (gta4l_wifi_htc_service_map(GTA4L_WIFI_HTC_SERVICE_CONTROL,
+	    &ul, &dl) == GTA4L_WIFI_OK) {
+		w4->ep[0].ul = ul;
+		w4->ep[0].dl = dl;
+	}
+}
+
+static int
+wp_w4_htc_send(struct wp_w4_state *w4, uint8_t eid,
+    const uint8_t *payload, uint32_t bytes)
+{
+	uint8_t flags = 0u;
+	size_t length;
+	int sent;
+
+	if (eid >= WP_W4_EP_COUNT || bytes + GTA4L_WIFI_HTC_HEADER_BYTES >
+	    GTA4L_WIFI_HTC_MAX_TX_BYTES || w4->ep[eid].service == 0u) {
+		return -1;
+	}
+	if (w4->ep[eid].flow != 0u) {
+		int32_t need;
+
+		if (w4->credit_size == 0u) {
+			return -3;
+		}
+		need = (int32_t)((bytes + GTA4L_WIFI_HTC_HEADER_BYTES +
+		    w4->credit_size - 1u) / w4->credit_size);
+		if (w4->credits[eid] < need) {
+			return -2;
+		}
+		w4->credits[eid] -= need;
+		flags = GTA4L_WIFI_HTC_FLAG_NEED_CREDIT_UPDATE;
+	}
+	length = gta4l_wifi_htc_build_send(w4->htc_tx, sizeof(w4->htc_tx),
+	    eid, flags, w4->ep[eid].seq++, payload, bytes);
+	if (length == 0u) {
+		return -1;
+	}
+	sent = wp_w4_ce_send(w4, w4->ep[eid].ul, w4->htc_tx,
+	    (uint32_t)length, eid);
+	if (sent == 0) {
+		w4->ep[eid].tx++;
+	}
+	return sent;
+}
+
+static void
+wp_w4_smmu_report_faults(struct wp_w4_state *w4, uint32_t *gfsr,
+    uint32_t *gfsynr0, uint32_t *fsr, uint64_t *far, uint32_t *fsynr)
+{
+	uintptr_t smmu = (uintptr_t)w4->smmu;
+
+	*gfsr = 0u;
+	*gfsynr0 = 0u;
+	*fsr = 0u;
+	*far = 0u;
+	*fsynr = 0u;
+	if (smmu == 0u) {
+		return;
+	}
+	*gfsr = wp_read32(smmu, GTA4L_WIFI_SMMU_REG_GFSR);
+	*gfsynr0 = wp_read32(smmu, GTA4L_WIFI_SMMU_REG_GFSYNR0);
+	if (w4->cb_base != 0u) {
+		*fsr = wp_read32(smmu, w4->cb_base +
+		    GTA4L_WIFI_SMMU_CB_FSR);
+		*far = wp_read64(smmu, w4->cb_base +
+		    GTA4L_WIFI_SMMU_CB_FAR);
+		*fsynr = wp_read32(smmu, w4->cb_base +
+		    GTA4L_WIFI_SMMU_CB_FSYNR0);
+	}
+}
+
+static void
+wp_w4_smmu_disable(struct wp_w4_state *w4)
+{
+	uintptr_t smmu = (uintptr_t)w4->smmu;
+
+	if (smmu == 0u || w4->smmu_active == 0u) {
+		return;
+	}
+	wp_write32(smmu, w4->cb_base + GTA4L_WIFI_SMMU_CB_SCTLR, 0u);
+	wp_write32(smmu, w4->gr1_offset +
+	    GTA4L_WIFI_SMMU_GR1_CBAR(w4->cb_index), w4->orig_cbar);
+	wp_write32(smmu, w4->gr1_offset +
+	    GTA4L_WIFI_SMMU_GR1_CBA2R(w4->cb_index), w4->orig_cba2r);
+	wp_write32(smmu, GTA4L_WIFI_SMMU_REG_S2CR(w4->smr_index),
+	    w4->orig_s2cr);
+	wp_write32(smmu, GTA4L_WIFI_SMMU_REG_SMR(w4->smr_index),
+	    w4->orig_smr);
+	wp_write32(smmu, w4->cb_base + GTA4L_WIFI_SMMU_CB_S1_TLBIASID,
+	    w4->cb_index);
+	wp_write32(smmu, w4->cb_base + GTA4L_WIFI_SMMU_CB_TLBSYNC, 0u);
+	wp_dsb();
+	w4->smmu_active = 0u;
+}
+
+static int
+wp_w4_smmu_setup(struct wp_w4_state *w4)
+{
+	struct gta4l_wifi_smmu_scan scan;
+	struct gta4l_wifi_smmu_config config;
+	uint64_t l3_pa[GTA4L_WIFI_SMMU_L3_PAGES];
+	uintptr_t smmu;
+	uint32_t scr0;
+	uint32_t id0;
+	uint32_t id1;
+	uint32_t id2;
+	uint32_t gfsr;
+	uint32_t gfsynr0;
+	uint32_t cbar;
+	uint32_t sctlr;
+	uint32_t stale;
+	uint32_t i;
+	int status;
+
+	w4->smmu = (uint8_t *)(uintptr_t)ml_io_map(GTA4L_WIFI_SMMU_BASE,
+	    GTA4L_WIFI_SMMU_SIZE);
+	if (w4->smmu == NULL) {
+		GTA4L_WIFI_LOG("w4 smmu map=0");
+		return 0;
+	}
+	smmu = (uintptr_t)w4->smmu;
+	scr0 = wp_read32(smmu, GTA4L_WIFI_SMMU_REG_SCR0);
+	id0 = wp_read32(smmu, GTA4L_WIFI_SMMU_REG_ID0);
+	id1 = wp_read32(smmu, GTA4L_WIFI_SMMU_REG_ID1);
+	id2 = wp_read32(smmu, GTA4L_WIFI_SMMU_REG_ID2);
+	gfsr = wp_read32(smmu, GTA4L_WIFI_SMMU_REG_GFSR);
+	gfsynr0 = wp_read32(smmu, GTA4L_WIFI_SMMU_REG_GFSYNR0);
+	GTA4L_WIFI_LOG("w4 smmu hdr scr0=%08x id0=%08x id1=%08x "
+	    "id2=%08x gfsr=%08x gfsynr0=%08x", scr0, id0, id1, id2,
+	    gfsr, gfsynr0);
+	status = gta4l_wifi_smmu_scan_init(&scan, scr0, id0, id1, id2);
+	if (status != GTA4L_WIFI_OK || scan.layout_valid == 0u) {
+		GTA4L_WIFI_LOG("w4 smmu layout fail status=%d valid=%u",
+		    status, scan.layout_valid);
+		return 0;
+	}
+	for (i = 0u; i < scan.nsmrg; i++) {
+		uint32_t smr = wp_read32(smmu,
+		    GTA4L_WIFI_SMMU_REG_SMR(i));
+		uint32_t s2cr = wp_read32(smmu,
+		    GTA4L_WIFI_SMMU_REG_S2CR(i));
+
+		gta4l_wifi_smmu_scan_smr(&scan, i, smr, s2cr);
+	}
+	for (i = 0u; i < scan.numcb; i++) {
+		uint32_t cb_base =
+		    gta4l_wifi_smmu_scan_cb_base(&scan, i);
+		uint32_t cb_cbar = wp_read32(smmu, scan.gr1_offset +
+		    GTA4L_WIFI_SMMU_GR1_CBAR(i));
+		uint32_t cb_cba2r = wp_read32(smmu, scan.gr1_offset +
+		    GTA4L_WIFI_SMMU_GR1_CBA2R(i));
+		uint32_t cb_sctlr = wp_read32(smmu, cb_base +
+		    GTA4L_WIFI_SMMU_CB_SCTLR);
+
+		gta4l_wifi_smmu_scan_cb(&scan, i, cb_cbar, cb_cba2r,
+		    cb_sctlr);
+	}
+	gta4l_wifi_smmu_scan_finish(&scan);
+	GTA4L_WIFI_LOG("w4 smmu scan valid=%u matches=%u free-smr=%d "
+	    "free-cb=%d cbs=%u gr1=0x%x", scan.valid_smrs,
+	    scan.matching_smrs, (int)scan.free_smr, (int)scan.free_cb,
+	    scan.cb_scanned, scan.gr1_offset);
+	if (scan.matching_smrs != 0u || scan.free_smr < 0 ||
+	    scan.free_cb < 0) {
+		return 0;
+	}
+	w4->gr1_offset = scan.gr1_offset;
+	w4->smr_index = (uint32_t)scan.free_smr;
+	w4->cb_index = (uint32_t)scan.free_cb;
+	w4->cb_base = gta4l_wifi_smmu_scan_cb_base(&scan,
+	    w4->cb_index);
+	w4->orig_smr = wp_read32(smmu,
+	    GTA4L_WIFI_SMMU_REG_SMR(w4->smr_index));
+	w4->orig_s2cr = wp_read32(smmu,
+	    GTA4L_WIFI_SMMU_REG_S2CR(w4->smr_index));
+	w4->orig_cbar = wp_read32(smmu, w4->gr1_offset +
+	    GTA4L_WIFI_SMMU_GR1_CBAR(w4->cb_index));
+	w4->orig_cba2r = wp_read32(smmu, w4->gr1_offset +
+	    GTA4L_WIFI_SMMU_GR1_CBA2R(w4->cb_index));
+	w4->tables_alloc = IOMallocContiguous(WP_W4_TABLES_ALLOC,
+	    4096u, &w4->tables_pa);
+	if (w4->tables_alloc == NULL || w4->tables_pa == 0u ||
+	    (w4->tables_pa & (GTA4L_WIFI_SMMU_PAGE_SIZE - 1u)) != 0u) {
+		GTA4L_WIFI_LOG("w4 smmu tables-alloc=0");
+		return 0;
+	}
+	w4->tables = (struct gta4l_wifi_smmu_tables *)(void *)
+	    w4->tables_alloc;
+	l3_pa[0] = w4->tables_pa + 2u * 4096u;
+	l3_pa[1] = w4->tables_pa + 3u * 4096u;
+	l3_pa[2] = w4->tables_pa + 4u * 4096u;
+	l3_pa[3] = w4->tables_pa + 5u * 4096u;
+	status = gta4l_wifi_smmu_init(w4->tables, w4->tables_pa,
+	    w4->tables_pa + 4096u, l3_pa);
+	if (status != GTA4L_WIFI_OK) {
+		GTA4L_WIFI_LOG("w4 smmu tables-init=%d", status);
+		return 0;
+	}
+	w4->pool_alloc = IOMallocContiguous(
+	    GTA4L_WIFI_SMMU_DMA_MAX_BYTES, 4096u, &w4->pool_pa);
+	if (w4->pool_alloc == NULL || w4->pool_pa == 0u ||
+	    (w4->pool_pa & (GTA4L_WIFI_SMMU_PAGE_SIZE - 1u)) != 0u) {
+		GTA4L_WIFI_LOG("w4 smmu pool-alloc=0");
+		return 0;
+	}
+	status = gta4l_wifi_smmu_map(w4->tables,
+	    GTA4L_WIFI_SMMU_IOVA_BASE, w4->pool_pa,
+	    GTA4L_WIFI_SMMU_DMA_MAX_BYTES,
+	    GTA4L_WIFI_SMMU_DEFAULT_ATTR);
+	if (status != GTA4L_WIFI_OK) {
+		GTA4L_WIFI_LOG("w4 smmu map=%d", status);
+		return 0;
+	}
+	status = gta4l_wifi_smmu_config_build(&config, w4->smr_index,
+	    w4->cb_index, w4->tables_pa);
+	if (status != GTA4L_WIFI_OK) {
+		GTA4L_WIFI_LOG("w4 smmu config=%d", status);
+		return 0;
+	}
+	FlushPoC_DcacheRegion((vm_offset_t)(uintptr_t)w4->tables_alloc,
+	    WP_W4_TABLE_FLUSH_BYTES);
+	wp_dsb();
+	/* Clear stale fault status on the borrowed CB/global block. */
+	stale = wp_read32(smmu, GTA4L_WIFI_SMMU_REG_GFSR);
+	if (stale != 0u) {
+		wp_write32(smmu, GTA4L_WIFI_SMMU_REG_GFSR, stale);
+	}
+	stale = wp_read32(smmu, w4->cb_base + GTA4L_WIFI_SMMU_CB_FSR);
+	if (stale != 0u) {
+		wp_write32(smmu, w4->cb_base + GTA4L_WIFI_SMMU_CB_FSR, stale);
+	}
+	wp_write32(smmu, w4->cb_base + GTA4L_WIFI_SMMU_CB_SCTLR, 0u);
+	wp_write32(smmu, w4->gr1_offset +
+	    GTA4L_WIFI_SMMU_GR1_CBA2R(w4->cb_index), config.cba2r);
+	wp_write32(smmu, w4->gr1_offset +
+	    GTA4L_WIFI_SMMU_GR1_CBAR(w4->cb_index), config.cbar);
+	wp_write32(smmu, w4->cb_base + GTA4L_WIFI_SMMU_CB_TCR2,
+	    config.tcr2);
+	wp_write32(smmu, w4->cb_base + GTA4L_WIFI_SMMU_CB_TCR,
+	    config.tcr);
+	wp_write32(smmu, w4->cb_base + GTA4L_WIFI_SMMU_CB_TTBR0,
+	    (uint32_t)config.ttbr0);
+	wp_write32(smmu, w4->cb_base + GTA4L_WIFI_SMMU_CB_TTBR0 + 4u,
+	    (uint32_t)(config.ttbr0 >> 32));
+	wp_write32(smmu, w4->cb_base + GTA4L_WIFI_SMMU_CB_TTBR1, 0u);
+	wp_write32(smmu, w4->cb_base + GTA4L_WIFI_SMMU_CB_TTBR1 + 4u,
+	    0u);
+	wp_write32(smmu, w4->cb_base + GTA4L_WIFI_SMMU_CB_MAIR0,
+	    config.mair0);
+	wp_write32(smmu, w4->cb_base + GTA4L_WIFI_SMMU_CB_MAIR1,
+	    config.mair1);
+	wp_write32(smmu, GTA4L_WIFI_SMMU_REG_S2CR(w4->smr_index),
+	    config.s2cr);
+	wp_write32(smmu, GTA4L_WIFI_SMMU_REG_SMR(w4->smr_index),
+	    config.smr);
+	wp_write32(smmu, w4->cb_base + GTA4L_WIFI_SMMU_CB_SCTLR,
+	    config.sctlr);
+	wp_dsb();
+	wp_write32(smmu, w4->cb_base +
+	    GTA4L_WIFI_SMMU_CB_S1_TLBIASID, w4->cb_index);
+	wp_write32(smmu, w4->cb_base + GTA4L_WIFI_SMMU_CB_TLBSYNC, 0u);
+	for (i = 0u; i < 1000u; i++) {
+		if ((wp_read32(smmu, w4->cb_base +
+		    GTA4L_WIFI_SMMU_CB_TLBSTATUS) & 1u) == 0u) {
+			break;
+		}
+	}
+	cbar = wp_read32(smmu, w4->gr1_offset +
+	    GTA4L_WIFI_SMMU_GR1_CBAR(w4->cb_index));
+	sctlr = wp_read32(smmu, w4->cb_base +
+	    GTA4L_WIFI_SMMU_CB_SCTLR);
+	if (cbar != config.cbar || sctlr != config.sctlr ||
+	    wp_read32(smmu, GTA4L_WIFI_SMMU_REG_SMR(w4->smr_index)) !=
+	    config.smr ||
+	    wp_read32(smmu, GTA4L_WIFI_SMMU_REG_S2CR(w4->smr_index)) !=
+	    config.s2cr) {
+		GTA4L_WIFI_LOG("w4 smmu readback fail cbar=%08x sctlr=%08x "
+		    "smr=%08x s2cr=%08x", cbar, sctlr,
+		    wp_read32(smmu,
+		    GTA4L_WIFI_SMMU_REG_SMR(w4->smr_index)),
+		    wp_read32(smmu,
+		    GTA4L_WIFI_SMMU_REG_S2CR(w4->smr_index)));
+		return 0;
+	}
+	w4->smmu_active = 1u;
+	GTA4L_WIFI_LOG("w4 smmu prog smr=%u cb=%u cbar=%08x cba2r=%08x "
+	    "tcr=%08x tcr2=%08x ttbr0=%08x%08x smr=%08x s2cr=%08x "
+	    "sctlr=%08x pool=0x%llx/%x tlb=%u",
+	    w4->smr_index, w4->cb_index, config.cbar, config.cba2r,
+	    config.tcr, config.tcr2,
+	    (uint32_t)(config.ttbr0 >> 32),
+	    (uint32_t)config.ttbr0, config.smr, config.s2cr,
+	    config.sctlr, (unsigned long long)w4->pool_pa,
+	    GTA4L_WIFI_SMMU_DMA_MAX_BYTES, i);
+	return 1;
+}
+
+static void
+wp_w4_wmi_note_event(struct wp_w4_state *w4, uint32_t id)
+{
+	unsigned int i;
+
+	for (i = 0u; i < WP_W4_WMI_EVENT_SLOTS; i++) {
+		if (w4->wmi_ids[i] == 0u || w4->wmi_ids[i] == id) {
+			w4->wmi_ids[i] = id;
+			w4->wmi_counts[i]++;
+			break;
+		}
+	}
+}
+
+static void
+wp_w4_scan_event(struct wp_w4_state *w4, const uint8_t *data,
+    uint32_t length)
+{
+	struct gta4l_wifi_wmi_scan_event event;
+
+	if (gta4l_wifi_wmi_parse_scan_event(data, length, &event) !=
+	    GTA4L_WIFI_OK) {
+		w4->scan_bad++;
+		return;
+	}
+	w4->scan_events++;
+	w4->scan_last_type = event.type;
+	if (event.type == 1u) {
+		w4->scan_started = 1u;
+	}
+	if (event.type == 8u) {
+		w4->scan_channels++;
+		w4->scan_last_mhz = event.mhz;
+	}
+	if (event.type == 2u || event.type == 0x40u) {
+		w4->scan_completed = 1u;
+		w4->scan_reason = event.reason;
+	}
+}
+
+static void
+wp_w4_chan_info(struct wp_w4_state *w4, const uint8_t *data,
+    uint32_t length)
+{
+	struct gta4l_wifi_wmi_chan_info info;
+
+	if (gta4l_wifi_wmi_parse_chan_info(data, length, &info) !=
+	    GTA4L_WIFI_OK) {
+		w4->scan_bad++;
+		return;
+	}
+	if (w4->chan_infos == 0u || info.noise < w4->noise_low) {
+		w4->noise_low = info.noise;
+	}
+	if (w4->chan_infos == 0u || info.noise > w4->noise_high) {
+		w4->noise_high = info.noise;
+	}
+	if (info.cycles != 0u) {
+		uint32_t busy = (uint32_t)((uint64_t)info.clear * 100u /
+		    info.cycles);
+
+		if (busy > w4->busy_most) {
+			w4->busy_most = busy;
+		}
+	}
+	w4->chan_infos++;
+}
+
+static void
+wp_w4_mgmt_rx(struct wp_w4_state *w4, const uint8_t *data,
+    uint32_t length)
+{
+	struct gta4l_wifi_wmi_mgmt_rx info;
+	uint32_t hash;
+	unsigned int i;
+
+	if (gta4l_wifi_wmi_parse_mgmt_rx(data, length, &info) !=
+	    GTA4L_WIFI_OK) {
+		w4->scan_bad++;
+		return;
+	}
+	w4->mgmt_frames++;
+	if (info.frame_type != 0x80u && info.frame_type != 0x50u) {
+		return;
+	}
+	w4->beacons++;
+	if (info.channel <= 14u) {
+		w4->band2++;
+	} else {
+		w4->band5++;
+	}
+	if (info.snr > w4->best_snr) {
+		w4->best_snr = info.snr;
+	}
+	if (info.status != 0u || info.bssid == NULL) {
+		return;
+	}
+	hash = 2166136261u;
+	for (i = 0u; i < 6u; i++) {
+		hash = (hash ^ info.bssid[i]) * 16777619u;
+	}
+	for (i = 0u; i < w4->bss_count && i < WP_W4_BSS_SLOTS; i++) {
+		if (w4->bss_hash[i] == hash) {
+			return;
+		}
+	}
+	if (w4->bss_count < WP_W4_BSS_SLOTS) {
+		w4->bss_hash[w4->bss_count] = hash;
+	}
+	w4->bss_count++;
+}
+
+static void
+wp_w4_htc_rx(struct wp_w4_state *w4, unsigned int pipe,
+    const uint8_t *data, uint32_t bytes)
+{
+	struct gta4l_wifi_htc_rx_info rx;
+	uint32_t event_id = 0u;
+	const uint8_t *event = NULL;
+	uint32_t event_length = 0u;
+	int status;
+
+	(void)pipe;
+	status = gta4l_wifi_htc_parse_rx(data, bytes, WP_W4_EP_COUNT,
+	    w4->credits, &rx);
+	if (status != GTA4L_WIFI_OK) {
+		w4->dropped++;
+		return;
+	}
+	w4->ep[rx.endpoint].rx++;
+	if (rx.endpoint == 0u) {
+		uint16_t id = rx.payload_length >= 2u ?
+		    (uint16_t)(rx.payload[0] | (rx.payload[1] << 8)) : 0u;
+
+		if (id == GTA4L_WIFI_HTC_MSG_READY ||
+		    id == GTA4L_WIFI_HTC_MSG_CONNECT_SERVICE_RESP) {
+			uint32_t copy = rx.payload_length <
+			    sizeof(w4->ctl_buf) ? rx.payload_length :
+			    (uint32_t)sizeof(w4->ctl_buf);
+			memcpy(w4->ctl_buf, rx.payload, copy);
+			w4->ctl_len = copy;
+			w4->ctl_new = 1u;
+		} else {
+			w4->unsolicited++;
+		}
+		return;
+	}
+	if ((int)rx.endpoint == w4->htc_wmi) {
+		if (gta4l_wifi_wmi_event_id(rx.payload, rx.payload_length,
+		    &event_id, &event, &event_length) != GTA4L_WIFI_OK) {
+			w4->wmi_errors++;
+			return;
+		}
+		w4->wmi_last = event_id;
+		w4->wmi_last_len = rx.payload_length;
+		w4->wmi_events++;
+		wp_w4_wmi_note_event(w4, event_id);
+		if (event_id == GTA4L_WIFI_WMI_EVENT_SERVICE_READY &&
+		    w4->svc_rdy_seen == 0u &&
+		    event_length <= sizeof(w4->svc_rdy)) {
+			memcpy(w4->svc_rdy, event, event_length);
+			w4->svc_rdy_len = event_length;
+			w4->svc_rdy_seen = 1u;
+		} else if (event_id ==
+		    GTA4L_WIFI_WMI_EVENT_SERVICE_AVAILABLE &&
+		    w4->svc_avail_seen == 0u &&
+		    event_length <= sizeof(w4->svc_avail)) {
+			memcpy(w4->svc_avail, event, event_length);
+			w4->svc_avail_len = event_length;
+			w4->svc_avail_seen = 1u;
+		} else if (event_id == GTA4L_WIFI_WMI_EVENT_READY &&
+		    w4->rdy_seen == 0u &&
+		    event_length <= sizeof(w4->rdy)) {
+			memcpy(w4->rdy, event, event_length);
+			w4->rdy_len = event_length;
+			w4->rdy_seen = 1u;
+		} else if (event_id == GTA4L_WIFI_WMI_EVENT_CHAN_INFO) {
+			wp_w4_chan_info(w4, event, event_length);
+		} else if (event_id == GTA4L_WIFI_WMI_EVENT_SCAN) {
+			wp_w4_scan_event(w4, event, event_length);
+		} else if (event_id == GTA4L_WIFI_WMI_EVENT_MGMT_RX) {
+			wp_w4_mgmt_rx(w4, event, event_length);
+		}
+		return;
+	}
+	if ((int)rx.endpoint == w4->htc_htt) {
+		w4->htt_messages++;
+		if (rx.payload_length != 0u &&
+		    rx.payload[0] < 32u) {
+			w4->htt_types[rx.payload[0]]++;
+		}
+		if (rx.payload_length >= 1u &&
+		    rx.payload[0] == GTA4L_WIFI_HTT_MSG_VERSION &&
+		    gta4l_wifi_htt_parse_version(rx.payload,
+		    rx.payload_length, &w4->htt_major,
+		    &w4->htt_minor) == GTA4L_WIFI_OK) {
+			w4->htt_version = 1u;
+		}
+		return;
+	}
+	if (rx.endpoint == 11u) {
+		w4->log_messages++;
+	}
+}
+
+static void
+wp_w4_report(struct wp_w4_state *w4, int final, uint32_t reason_code,
+    const char *reason)
+{
+	uint32_t gfsr;
+	uint32_t gfsynr0;
+	uint32_t fsr;
+	uint64_t far;
+	uint32_t fsynr;
+	uint32_t ce_rx = 0u;
+	uint32_t ce_tx = 0u;
+	uint32_t ce_done = 0u;
+	uint32_t i;
+	uint64_t elapsed = wp_w4_now_ms() - w4->started_ms;
+	int faults;
+	int ok = 0;
+
+	wp_w4_smmu_report_faults(w4, &gfsr, &gfsynr0, &fsr, &far,
+	    &fsynr);
+	faults = (gfsr & GTA4L_WIFI_SMMU_GFSR_USF) != 0u ||
+	    (fsr & GTA4L_WIFI_SMMU_FSR_FAULT) != 0u;
+	for (i = 0u; i < WP_W4_CE_COUNT; i++) {
+		ce_rx += w4->ce_rx[i];
+		ce_tx += w4->ce_tx[i];
+		ce_done += w4->ce_done[i];
+	}
+	if (final != 0) {
+		ok = w4->failed == 0u && w4->scan_completed != 0u &&
+		    w4->band2 != 0u && w4->band5 != 0u && faults == 0 &&
+		    w4->w3 != NULL && w4->w3->mpss_fatal == 0u;
+	}
+	GTA4L_WIFI_LOG("w4 %s t=%u ok=%d phase=%u reason=%s code=%u "
+	    "completed=%u started=%u events=%u channels=%u last_type=0x%x "
+	    "last_mhz=%u bad=%u",
+	    final != 0 ? "final" : "sum", (unsigned)elapsed, ok,
+	    w4->phase, reason != NULL ? reason : "-", reason_code,
+	    w4->scan_completed, w4->scan_started, w4->scan_events,
+	    w4->scan_channels, w4->scan_last_type, w4->scan_last_mhz,
+	    w4->scan_bad);
+	GTA4L_WIFI_LOG("w4 scan mgmt=%u beacons=%u bss=%u band2=%u "
+	    "band5=%u best_snr=%u chaninfo=%u noise=%d..%d busy=%u%%",
+	    w4->mgmt_frames, w4->beacons, w4->bss_count, w4->band2,
+	    w4->band5, w4->best_snr, w4->chan_infos, w4->noise_low,
+	    w4->noise_high, w4->busy_most);
+	GTA4L_WIFI_LOG("w4 link ce rx=%u tx=%u done=%u bad=%u polls=%u "
+	    "htc wmi_ev=%u htt_msg=%u drops=%u unsol=%u "
+	    "smmu gfsr=%08x gfsynr0=%08x fsr=%08x far=%llx fsynr=%08x",
+	    ce_rx, ce_tx, ce_done, w4->ce_bad, w4->ce_polls,
+	    w4->wmi_events, w4->htt_messages, w4->dropped,
+	    w4->unsolicited, gfsr, gfsynr0, fsr,
+	    (unsigned long long)far, fsynr);
+}
+
+static void
+wp_w4_fail(struct wp_w4_state *w4, const char *reason)
+{
+	uint32_t phase = w4->phase;
+
+	if (w4->failed != 0u) {
+		return;
+	}
+	GTA4L_WIFI_LOG("w4 fail phase=%u reason=%s t=%u", phase,
+	    reason, (unsigned)(wp_w4_now_ms() - w4->started_ms));
+	wp_w4_report(w4, 1, phase, reason);
+	w4->failed = 1u;
+	w4->phase = WP_W4_PH_FAILED;
+	wp_w4_smmu_disable(w4);
+}
+
+static int
+wp_w4_send_connect(struct wp_w4_state *w4, uint16_t service)
+{
+	uint8_t payload[8];
+	size_t length;
+	int sent;
+
+	length = gta4l_wifi_htc_build_connect(payload, sizeof(payload),
+	    service, (uint16_t)w4->total_credits);
+	if (length == 0u) {
+		return -1;
+	}
+	w4->ctl_new = 0u;
+	sent = wp_w4_htc_send(w4, 0u, payload, (uint32_t)length);
+	return sent;
+}
+
+static int
+wp_w4_send_setup_complete(struct wp_w4_state *w4)
+{
+	uint8_t payload[12];
+	size_t length;
+
+	length = gta4l_wifi_htc_build_setup_complete(payload,
+	    sizeof(payload));
+	if (length == 0u) {
+		return -1;
+	}
+	return wp_w4_htc_send(w4, 0u, payload, (uint32_t)length);
+}
+
+static int
+wp_w4_prepare_service_ready(struct wp_w4_state *w4)
+{
+	struct gta4l_wifi_wmi_service_ready ready;
+	unsigned int i;
+	uint32_t iova = 0u;
+	uint8_t *memory;
+	uint64_t bytes64;
+	int status;
+
+	status = gta4l_wifi_wmi_parse_service_ready(w4->svc_rdy,
+	    w4->svc_rdy_len, &ready);
+	if (status != GTA4L_WIFI_OK) {
+		GTA4L_WIFI_LOG("w4 wmi service-ready parse=%d len=%u",
+		    status, w4->svc_rdy_len);
+		return 0;
+	}
+	if (ready.abi_valid == 0u) {
+		GTA4L_WIFI_LOG("w4 wmi service-ready abi mismatch "
+		    "fw=0x%x abi=0x%x/%u", ready.fw_build,
+		    ready.abi_version, ready.abi_minor);
+		return 0;
+	}
+	w4->rx_full_reorder = ready.rx_full_reorder;
+	if (w4->svc_avail_seen != 0u) {
+		int ack = 0;
+		int ext = 0;
+
+		if (gta4l_wifi_wmi_parse_service_available(w4->svc_avail,
+		    w4->svc_avail_len, &ack, &ext) == GTA4L_WIFI_OK) {
+			w4->ack_rssi = (uint8_t)ack;
+			w4->extend_address = (uint8_t)ext;
+		}
+	}
+	w4->chunk_count = 0u;
+	for (i = 0u; i < ready.num_mem_requests; i++) {
+		const struct gta4l_wifi_wmi_mem_request *request =
+		    &ready.requests[i];
+		uint32_t unit_size = (request->unit_size + 3u) & ~3u;
+
+		bytes64 = (uint64_t)request->units * unit_size;
+		if (bytes64 == 0u ||
+		    bytes64 > GTA4L_WIFI_SMMU_DMA_MAX_BYTES ||
+		    w4->chunk_count >= GTA4L_WIFI_WMI_MAX_CHUNKS) {
+			GTA4L_WIFI_LOG("w4 wmi mem-req bad idx=%u bytes=%llu",
+			    i, (unsigned long long)bytes64);
+			return 0;
+		}
+		memory = wp_w4_alloc(w4, (uint32_t)bytes64, &iova);
+		if (memory == NULL) {
+			GTA4L_WIFI_LOG("w4 wmi mem-req alloc fail idx=%u "
+			    "bytes=%u used=%u", i, (uint32_t)bytes64,
+			    w4->used);
+			return 0;
+		}
+		memset(memory, 0, (size_t)bytes64);
+		wp_dsb();
+		w4->chunks[w4->chunk_count].id = request->id;
+		w4->chunks[w4->chunk_count].iova = iova;
+		w4->chunks[w4->chunk_count].bytes = (uint32_t)bytes64;
+		w4->chunks[w4->chunk_count].upper = 0u;
+		w4->chunk_count++;
+	}
+	w4->wmi_init_len = (uint32_t)gta4l_wifi_wmi_build_init(
+	    w4->wmi_tx, sizeof(w4->wmi_tx), w4->chunks, w4->chunk_count,
+	    w4->rx_full_reorder, w4->ack_rssi, w4->extend_address);
+	if (w4->wmi_init_len == 0u) {
+		GTA4L_WIFI_LOG("w4 wmi init build=0");
+		return 0;
+	}
+	w4->wmi_init_built = 1u;
+	GTA4L_WIFI_LOG("w4 wmi service-ready fw=0x%x abi=0x%x/%u "
+	    "memreq=%u scan_ch=%u svcwords=%u reorder=%u ackrssi=%u "
+	    "ext=%u chunks=%u init=%u",
+	    ready.fw_build, ready.abi_version, ready.abi_minor,
+	    ready.num_mem_requests, ready.scan_channels,
+	    ready.service_words, ready.rx_full_reorder, w4->ack_rssi,
+	    w4->extend_address, w4->chunk_count, w4->wmi_init_len);
+	return 1;
+}
+
+static int
+wp_w4_htt_prepare(struct wp_w4_state *w4)
+{
+	uint32_t ring_bytes = GTA4L_WIFI_HTT_RX_RING_ENTRIES * 8u;
+	uint32_t buffer_bytes = GTA4L_WIFI_HTT_RX_RING_FILL *
+	    GTA4L_WIFI_HTT_RX_BUFFER_BYTES;
+	uint32_t frag_bytes = GTA4L_WIFI_HTT_FRAG_DESCRIPTORS *
+	    GTA4L_WIFI_HTT_FRAG_DESC_BYTES;
+
+	w4->htt_ring = wp_w4_alloc(w4, ring_bytes, &w4->htt_ring_iova);
+	w4->htt_index = wp_w4_alloc(w4, 4u, &w4->htt_index_iova);
+	w4->htt_buffers = wp_w4_alloc(w4, buffer_bytes,
+	    &w4->htt_buffers_iova);
+	w4->htt_frag = wp_w4_alloc(w4, frag_bytes, &w4->htt_frag_iova);
+	if (w4->htt_ring == NULL || w4->htt_index == NULL ||
+	    w4->htt_buffers == NULL || w4->htt_frag == NULL) {
+		GTA4L_WIFI_LOG("w4 htt alloc fail used=%u/%u", w4->used,
+		    GTA4L_WIFI_SMMU_DMA_MAX_BYTES);
+		return 0;
+	}
+	if (gta4l_wifi_htt_rx_ring_fill(w4->htt_ring, w4->htt_index,
+	    GTA4L_WIFI_HTT_RX_RING_ENTRIES,
+	    GTA4L_WIFI_HTT_RX_RING_FILL, w4->htt_buffers_iova,
+	    GTA4L_WIFI_HTT_RX_BUFFER_BYTES) != GTA4L_WIFI_OK) {
+		GTA4L_WIFI_LOG("w4 htt ring fill fail");
+		return 0;
+	}
+	wp_dsb();
+	GTA4L_WIFI_LOG("w4 htt prepared buffers=%u used=%u/%u "
+	    "ring=0x%x index=0x%x frag=0x%x", GTA4L_WIFI_HTT_RX_RING_FILL,
+	    w4->used, GTA4L_WIFI_SMMU_DMA_MAX_BYTES, w4->htt_ring_iova,
+	    w4->htt_index_iova, w4->htt_frag_iova);
+	return 1;
+}
+
+static int
+wp_w4_send_wmi_commands(struct wp_w4_state *w4)
+{
+	static const struct {
+		uint32_t id;
+		uint32_t value;
+	} pdev_params[7] = {
+		{ 0x22u, 1u }, { 0x0au, 1u }, { 0x2cu, 1u },
+		{ 0x01u, 3u }, { 0x02u, 3u }, { 0x23u, 0u },
+		{ 0x25u, 1u }
+	};
+	uint64_t now = wp_w4_now_ms();
+	size_t length = 0u;
+	uint8_t endpoint = (uint8_t)w4->htc_wmi;
+
+	while (w4->wmi_step < 13u) {
+		if (w4->wmi_step == 0u) {
+			length = gta4l_wifi_htt_build_frag_bank(w4->wmi_tx,
+			    sizeof(w4->wmi_tx), w4->htt_frag_iova);
+			endpoint = (uint8_t)w4->htc_htt;
+		} else if (w4->wmi_step == 1u) {
+			length = gta4l_wifi_htt_build_rx_ring(w4->wmi_tx,
+			    sizeof(w4->wmi_tx), w4->htt_index_iova,
+			    w4->htt_ring_iova);
+			endpoint = (uint8_t)w4->htc_htt;
+		} else if (w4->wmi_step == 2u) {
+			length = gta4l_wifi_htt_build_aggr(w4->wmi_tx,
+			    sizeof(w4->wmi_tx));
+			endpoint = (uint8_t)w4->htc_htt;
+		} else if (w4->wmi_step < 10u) {
+			const unsigned int parameter =
+			    (unsigned int)(w4->wmi_step - 3u);
+			length = gta4l_wifi_wmi_build_pdev_param(w4->wmi_tx,
+			    sizeof(w4->wmi_tx), pdev_params[parameter].id,
+			    pdev_params[parameter].value);
+			endpoint = (uint8_t)w4->htc_wmi;
+		} else if (w4->wmi_step == 10u) {
+			length = gta4l_wifi_wmi_build_regdomain(w4->wmi_tx,
+			    sizeof(w4->wmi_tx));
+			endpoint = (uint8_t)w4->htc_wmi;
+		} else if (w4->wmi_step == 11u) {
+			length = gta4l_wifi_wmi_build_scan_channel_list(
+			    w4->wmi_tx, sizeof(w4->wmi_tx));
+			endpoint = (uint8_t)w4->htc_wmi;
+		} else {
+			length = gta4l_wifi_wmi_build_vdev_create(w4->wmi_tx,
+			    sizeof(w4->wmi_tx), w4->mac);
+			endpoint = (uint8_t)w4->htc_wmi;
+		}
+		if (length == 0u) {
+			GTA4L_WIFI_LOG("w4 wmi build fail step=%u",
+			    w4->wmi_step);
+			return -1;
+		}
+		{
+			int sent = wp_w4_htc_send(w4, endpoint, w4->wmi_tx,
+			    (uint32_t)length);
+
+			if (sent == -2) {
+				if (now - w4->wmi_wait_ms >=
+				    WP_W4_WMI_CREDIT_TIMEOUT_MS) {
+					GTA4L_WIFI_LOG("w4 wmi credit timeout "
+					    "step=%u credits=%d", w4->wmi_step,
+					    w4->credits[endpoint]);
+					return -1;
+				}
+				return 1;
+			}
+			if (sent != 0) {
+				GTA4L_WIFI_LOG("w4 wmi send fail step=%u "
+				    "endpoint=%u status=%d", w4->wmi_step,
+				    endpoint, sent);
+				return -1;
+			}
+		}
+		w4->wmi_step++;
+		w4->wmi_wait_ms = now;
+	}
+	return 0;
+}
+
+static void
+wp_w4_step(void)
+{
+	struct wp_w4_state *w4 = &wp_w4;
+	uint64_t now;
+
+	if (w4->started == 0u || w4->failed != 0u ||
+	    w4->phase == WP_W4_PH_DONE ||
+	    w4->phase == WP_W4_PH_FAILED) {
+		return;
+	}
+	wp_w4_ce_poll(w4);
+	now = wp_w4_now_ms();
+	if (w4->phase != WP_W4_PH_WAIT_READY &&
+	    now - w4->summary_ms >= WP_W4_SUMMARY_MS) {
+		w4->summary_ms = now;
+		wp_w4_report(w4, 0, w4->phase, NULL);
+	}
+	switch (w4->phase) {
+	case WP_W4_PH_WAIT_READY:
+		if (w4->ctl_new != 0u) {
+			struct gta4l_wifi_htc_ready ready;
+			int sent;
+
+			w4->ctl_new = 0u;
+			if (gta4l_wifi_htc_parse_ready(w4->ctl_buf,
+			    w4->ctl_len, &ready) != GTA4L_WIFI_OK) {
+				wp_w4_fail(w4, "htc-ready-parse");
+				return;
+			}
+			w4->credit_count = ready.credit_count;
+			w4->credit_size = ready.credit_size;
+			w4->alt_credit_size = ready.alt_credit_size;
+			w4->max_eps = ready.max_endpoints;
+			w4->bundle = ready.bundle;
+			w4->total_credits = 1;
+			w4->htc_ready = 1u;
+			GTA4L_WIFI_LOG("w4 htc ready credits=%u/%u size=%u "
+			    "eps=%u ext=%u ver=%u bundle=%u alt=%u",
+			    w4->credit_count, w4->total_credits,
+			    w4->credit_size, w4->max_eps, ready.extended,
+			    ready.version, w4->bundle, w4->alt_credit_size);
+			sent = wp_w4_send_connect(w4,
+			    GTA4L_WIFI_HTC_SERVICE_HTT);
+			if (sent != 0) {
+				GTA4L_WIFI_LOG("w4 htc connect htt send=%d",
+				    sent);
+				wp_w4_fail(w4, "htc-connect-htt-send");
+				return;
+			}
+			w4->phase = WP_W4_PH_CONNECT_HTT;
+			w4->phase_started_ms = now;
+		} else if (now - w4->phase_started_ms >=
+		    WP_W4_HTC_READY_TIMEOUT_MS) {
+			wp_w4_fail(w4, "htc-ready-timeout");
+		}
+		break;
+	case WP_W4_PH_CONNECT_HTT:
+		if (w4->ctl_new != 0u) {
+			struct gta4l_wifi_htc_connect connect;
+			uint8_t ul = 0u;
+			uint8_t dl = 0u;
+			int sent;
+
+			memset(&connect, 0, sizeof(connect));
+			w4->ctl_new = 0u;
+			if (gta4l_wifi_htc_parse_connect(w4->ctl_buf,
+			    w4->ctl_len, GTA4L_WIFI_HTC_SERVICE_HTT,
+			    &connect) != GTA4L_WIFI_OK ||
+			    connect.status != 0u ||
+			    connect.endpoint >= WP_W4_EP_COUNT ||
+			    connect.max_len == 0u ||
+			    w4->ep[connect.endpoint].service != 0u ||
+			    gta4l_wifi_htc_service_map(
+			    GTA4L_WIFI_HTC_SERVICE_HTT, &ul, &dl) !=
+			    GTA4L_WIFI_OK) {
+				GTA4L_WIFI_LOG("w4 htc htt connect bad "
+				    "status=%u eid=%u max=%u",
+				    connect.status, connect.endpoint,
+				    connect.max_len);
+				wp_w4_fail(w4, "htc-connect-htt");
+				return;
+			}
+			w4->ep[connect.endpoint].service =
+			    GTA4L_WIFI_HTC_SERVICE_HTT;
+			w4->ep[connect.endpoint].max_len = connect.max_len;
+			w4->ep[connect.endpoint].ul = ul;
+			w4->ep[connect.endpoint].dl = dl;
+			w4->ep[connect.endpoint].flow = 0u;
+			w4->credits[connect.endpoint] = 0;
+			w4->htc_htt = connect.endpoint;
+			GTA4L_WIFI_LOG("w4 htc connect htt eid=%u max=%u",
+			    connect.endpoint, connect.max_len);
+			sent = wp_w4_send_connect(w4,
+			    GTA4L_WIFI_HTC_SERVICE_WMI);
+			if (sent != 0) {
+				GTA4L_WIFI_LOG("w4 htc connect wmi send=%d",
+				    sent);
+				wp_w4_fail(w4, "htc-connect-wmi-send");
+				return;
+			}
+			w4->phase = WP_W4_PH_CONNECT_WMI;
+			w4->phase_started_ms = now;
+		} else if (now - w4->phase_started_ms >=
+		    WP_W4_HTC_CONNECT_TIMEOUT_MS) {
+			wp_w4_fail(w4, "htc-connect-htt-timeout");
+		}
+		break;
+	case WP_W4_PH_CONNECT_WMI:
+		if (w4->ctl_new != 0u) {
+			struct gta4l_wifi_htc_connect connect;
+			uint8_t ul = 0u;
+			uint8_t dl = 0u;
+			int sent;
+
+			memset(&connect, 0, sizeof(connect));
+			w4->ctl_new = 0u;
+			if (gta4l_wifi_htc_parse_connect(w4->ctl_buf,
+			    w4->ctl_len, GTA4L_WIFI_HTC_SERVICE_WMI,
+			    &connect) != GTA4L_WIFI_OK ||
+			    connect.status != 0u ||
+			    connect.endpoint >= WP_W4_EP_COUNT ||
+			    connect.max_len == 0u ||
+			    w4->ep[connect.endpoint].service != 0u ||
+			    gta4l_wifi_htc_service_map(
+			    GTA4L_WIFI_HTC_SERVICE_WMI, &ul, &dl) !=
+			    GTA4L_WIFI_OK) {
+				GTA4L_WIFI_LOG("w4 htc wmi connect bad "
+				    "status=%u eid=%u max=%u",
+				    connect.status, connect.endpoint,
+				    connect.max_len);
+				wp_w4_fail(w4, "htc-connect-wmi");
+				return;
+			}
+			w4->ep[connect.endpoint].service =
+			    GTA4L_WIFI_HTC_SERVICE_WMI;
+			w4->ep[connect.endpoint].max_len = connect.max_len;
+			w4->ep[connect.endpoint].ul = ul;
+			w4->ep[connect.endpoint].dl = dl;
+			w4->ep[connect.endpoint].flow = 1u;
+			w4->credits[connect.endpoint] =
+			    w4->total_credits;
+			w4->htc_wmi = connect.endpoint;
+			GTA4L_WIFI_LOG("w4 htc connect wmi eid=%u max=%u "
+			    "credits=%d", connect.endpoint, connect.max_len,
+			    w4->credits[connect.endpoint]);
+			sent = wp_w4_send_setup_complete(w4);
+			if (sent != 0) {
+				GTA4L_WIFI_LOG("w4 htc setup-complete send=%d",
+				    sent);
+				wp_w4_fail(w4, "htc-setup-send");
+				return;
+			}
+			w4->phase = WP_W4_PH_WAIT_SERVICE_READY;
+			w4->phase_started_ms = now;
+		} else if (now - w4->phase_started_ms >=
+		    WP_W4_HTC_CONNECT_TIMEOUT_MS) {
+			wp_w4_fail(w4, "htc-connect-wmi-timeout");
+		}
+		break;
+	case WP_W4_PH_WAIT_SERVICE_READY:
+		if (w4->svc_rdy_seen != 0u) {
+			int sent;
+
+			if (w4->wmi_init_built == 0u &&
+			    wp_w4_prepare_service_ready(w4) == 0) {
+				wp_w4_fail(w4, "wmi-service-ready");
+				return;
+			}
+			sent = wp_w4_htc_send(w4, (uint8_t)w4->htc_wmi,
+			    w4->wmi_tx, w4->wmi_init_len);
+			if (sent == -2) {
+				if (now - w4->phase_started_ms >=
+				    WP_W4_WMI_CREDIT_TIMEOUT_MS) {
+					wp_w4_fail(w4, "wmi-init-credit");
+				}
+				break;
+			}
+			if (sent != 0) {
+				GTA4L_WIFI_LOG("w4 wmi init send=%d", sent);
+				wp_w4_fail(w4, "wmi-init-send");
+				return;
+			}
+			GTA4L_WIFI_LOG("w4 wmi init sent len=%u",
+			    w4->wmi_init_len);
+			w4->phase = WP_W4_PH_WAIT_WMI_READY;
+			w4->phase_started_ms = now;
+		} else if (now - w4->phase_started_ms >=
+		    WP_W4_SERVICE_READY_TIMEOUT_MS) {
+			wp_w4_fail(w4, "wmi-service-ready-timeout");
+		}
+		break;
+	case WP_W4_PH_WAIT_WMI_READY:
+		if (w4->rdy_seen != 0u) {
+			struct gta4l_wifi_wmi_ready_event ready;
+			uint8_t version_request[4];
+			size_t length;
+			int sent;
+
+			if (gta4l_wifi_wmi_parse_ready(w4->rdy,
+			    w4->rdy_len, &ready) != GTA4L_WIFI_OK) {
+				wp_w4_fail(w4, "wmi-ready-parse");
+				return;
+			}
+			GTA4L_WIFI_LOG("w4 wmi ready sw=0x%x abi=%u "
+			    "status=%u", ready.sw_version,
+			    ready.abi_version, ready.status);
+			if (ready.status != 0u) {
+				wp_w4_fail(w4, "wmi-ready-status");
+				return;
+			}
+			if (wp_w4_htt_prepare(w4) == 0) {
+				wp_w4_fail(w4, "htt-prepare");
+				return;
+			}
+			length = gta4l_wifi_htt_build_version(version_request,
+			    sizeof(version_request));
+			sent = wp_w4_htc_send(w4, (uint8_t)w4->htc_htt,
+			    version_request, (uint32_t)length);
+			if (sent != 0) {
+				GTA4L_WIFI_LOG("w4 htt version send=%d", sent);
+				wp_w4_fail(w4, "htt-version-send");
+				return;
+			}
+			w4->phase = WP_W4_PH_HTT_VERSION;
+			w4->phase_started_ms = now;
+		} else if (now - w4->phase_started_ms >=
+		    WP_W4_WMI_READY_TIMEOUT_MS) {
+			GTA4L_WIFI_LOG("w4 wmi ready timeout last=0x%x "
+			    "events=%u", w4->wmi_last, w4->wmi_events);
+			wp_w4_fail(w4, "wmi-ready-timeout");
+		}
+		break;
+	case WP_W4_PH_HTT_VERSION:
+		if (w4->htt_version != 0u) {
+			GTA4L_WIFI_LOG("w4 htt version %u.%u msgs=%u",
+			    w4->htt_major, w4->htt_minor,
+			    w4->htt_messages);
+			w4->phase = WP_W4_PH_WMI_COMMANDS;
+			w4->phase_started_ms = now;
+			w4->wmi_wait_ms = now;
+		} else if (now - w4->phase_started_ms >=
+		    WP_W4_HTT_VERSION_TIMEOUT_MS) {
+			GTA4L_WIFI_LOG("w4 htt version timeout msgs=%u",
+			    w4->htt_messages);
+			w4->phase = WP_W4_PH_WMI_COMMANDS;
+			w4->phase_started_ms = now;
+			w4->wmi_wait_ms = now;
+		}
+		break;
+	case WP_W4_PH_WMI_COMMANDS:
+		{
+			int result = wp_w4_send_wmi_commands(w4);
+
+			if (result < 0) {
+				wp_w4_fail(w4, "wmi-commands");
+				return;
+			}
+			if (result == 0) {
+				GTA4L_WIFI_LOG("w4 wmi commands sent=%u "
+				    "htt=3 pdev=7 regdomain=1 channels=%u "
+				    "vdev=1", w4->wmi_step,
+				    (unsigned)GTA4L_WIFI_WMI_CHANNELS);
+				w4->phase = WP_W4_PH_SCAN_DELAY;
+				w4->phase_started_ms = now;
+			}
+		}
+		break;
+	case WP_W4_PH_SCAN_DELAY:
+		if (now - w4->phase_started_ms >= WP_W4_SCAN_DELAY_MS) {
+			size_t length = gta4l_wifi_wmi_build_start_scan(
+			    w4->wmi_tx, sizeof(w4->wmi_tx),
+			    w4->scan_number);
+			int sent;
+
+			if (length == 0u) {
+				wp_w4_fail(w4, "scan-build");
+				return;
+			}
+			sent = wp_w4_htc_send(w4, (uint8_t)w4->htc_wmi,
+			    w4->wmi_tx, (uint32_t)length);
+			if (sent == -2) {
+				if (now - w4->phase_started_ms >=
+				    WP_W4_WMI_CREDIT_TIMEOUT_MS) {
+					wp_w4_fail(w4, "scan-credit");
+				}
+				break;
+			}
+			if (sent != 0) {
+				GTA4L_WIFI_LOG("w4 scan send=%d", sent);
+				wp_w4_fail(w4, "scan-send");
+				return;
+			}
+			w4->scan_started = 0u;
+			w4->scan_completed = 0u;
+			w4->scan_reason = 0u;
+			w4->scan_events = 0u;
+			w4->scan_channels = 0u;
+			w4->scan_last_type = 0u;
+			w4->scan_last_mhz = 0u;
+			w4->scan_bad = 0u;
+			GTA4L_WIFI_LOG("w4 scan start id=%u channels=%u",
+			    w4->scan_number,
+			    (unsigned)GTA4L_WIFI_WMI_CHANNELS);
+			w4->phase = WP_W4_PH_SCAN_RUN;
+			w4->phase_started_ms = now;
+		}
+		break;
+	case WP_W4_PH_SCAN_RUN:
+		if (w4->scan_completed != 0u ||
+		    now - w4->phase_started_ms >=
+		    WP_W4_SCAN_TIMEOUT_MS) {
+			w4->done = 1u;
+			w4->phase = WP_W4_PH_DONE;
+			wp_w4_report(w4, 1, w4->scan_completed != 0u ? 0u :
+			    1u, w4->scan_completed != 0u ? "done" :
+			    "timeout");
+		}
+		break;
+	default:
+		break;
+	}
+}
+
+static int
+wp_w4_start(struct wp_w3_state *w3)
+{
+	struct wp_w4_state *w4 = &wp_w4;
+	uint64_t seed;
+
+	memset(w4, 0, sizeof(*w4));
+	w4->w3 = w3;
+	w4->started = 1u;
+	w4->started_ms = wp_w4_now_ms();
+	w4->summary_ms = w4->started_ms;
+	w4->phase_started_ms = w4->started_ms;
+	w4->htc_htt = -1;
+	w4->htc_wmi = -1;
+	seed = w4->started_ms ^ 0x4754414c534d3631ull;
+	w4->mac[0] = 0x02u;
+	{
+		unsigned int i;
+		for (i = 1u; i < 6u; i++) {
+			seed = seed * 6364136223846793005ull +
+			    1442695040888963407ull;
+			w4->mac[i] = (uint8_t)(seed >> 40);
+		}
+	}
+	GTA4L_WIFI_LOG("w4 start mode=scan t=%u",
+	    (unsigned)w4->started_ms);
+	if (wp_w4_smmu_setup(w4) == 0) {
+		wp_w4_fail(w4, "smmu-setup");
+		return 0;
+	}
+	if (wp_w4_ce_power_up(w4) != 0) {
+		wp_w4_fail(w4, "ce-power-up");
+		return 0;
+	}
+	wp_w4_htc_init(w4);
+	wp_w4_ce_start(w4);
+	w4->phase = WP_W4_PH_WAIT_READY;
+	w4->phase_started_ms = wp_w4_now_ms();
+	GTA4L_WIFI_LOG("w4 ce start poll=1 phase=wait-ready");
+	return 1;
+}
+
+static void
+wp_w4_cleanup(struct wp_w4_state *w4)
+{
+	if (w4->started == 0u) {
+		return;
+	}
+	if (w4->smmu_active != 0u && w4->failed == 0u &&
+	    w4->done == 0u) {
+		uint32_t gfsr;
+		uint32_t gfsynr0;
+		uint32_t fsr;
+		uint64_t far;
+		uint32_t fsynr;
+
+		wp_w4_smmu_report_faults(w4, &gfsr, &gfsynr0, &fsr, &far,
+		    &fsynr);
+		GTA4L_WIFI_LOG("w4 abort gfsr=%08x gfsynr0=%08x fsr=%08x "
+		    "far=%llx fsynr=%08x", gfsr, gfsynr0, fsr,
+		    (unsigned long long)far, fsynr);
+	}
+	wp_w4_smmu_disable(w4);
+	if (w4->pool != NULL) {
+		ml_io_unmap((vm_offset_t)(uintptr_t)w4->pool,
+		    GTA4L_WIFI_SMMU_DMA_MAX_BYTES);
+		w4->pool = NULL;
+	}
+	if (w4->pool_alloc != NULL) {
+		IOFreeContiguous(w4->pool_alloc,
+		    GTA4L_WIFI_SMMU_DMA_MAX_BYTES);
+		w4->pool_alloc = NULL;
+	}
+	if (w4->tables_alloc != NULL) {
+		IOFreeContiguous(w4->tables_alloc, WP_W4_TABLES_ALLOC);
+		w4->tables_alloc = NULL;
+		w4->tables = NULL;
+	}
+	GTA4L_WIFI_LOG("w4 cleanup phase=%u failed=%u done=%u",
+	    w4->phase, w4->failed, w4->done);
+	w4->started = 0u;
+	w4->ce_up = 0u;
+}
+
 static int
 wp_w3_run(struct wp_w2_state *w2, struct wp_w3_state *w3)
 {
@@ -4450,6 +6281,18 @@ wp_w3_run(struct wp_w2_state *w2, struct wp_w3_state *w3)
 			GTA4L_WIFI_LOG("qrtr servers-announced bcast=1");
 		}
 		wp_w3_wlfw_step(w3);
+		if (wp_w4_enable != 0 && w3->wlfw_phase == WP_W3_PH_DONE) {
+			if (wp_w4.started == 0u && wp_w4.done == 0u &&
+			    wp_w4.failed == 0u) {
+				(void)wp_w4_start(w3);
+			}
+			if (wp_w4.started != 0u) {
+				wp_w4_step();
+			}
+			if (wp_w4.done != 0u || wp_w4.failed != 0u) {
+				break;
+			}
+		}
 		w3->loop_ms = (uint32_t)(wp_w3_now_ms() -
 		    loop_started);
 		if (w3->glink.channel_up != 0u &&
@@ -4513,6 +6356,9 @@ wp_w3_run(struct wp_w2_state *w2, struct wp_w3_state *w3)
 		}
 		IOSleep(WP_W3_POLL_MS);
 	}
+	if (wp_w4_enable != 0) {
+		wp_w4_cleanup(&wp_w4);
+	}
 	GTA4L_WIFI_LOG("w3 done glink=%u version=%u/%u open=%u "
 	    "rcid=%u features=0x%x rx=%u tx=%u kicks=%u qrtr-rx=%u "
 	    "qrtr-tx=%u servers=%u other=%u rmtfs-req=%u rmtfs-resp=%u "
@@ -4557,7 +6403,8 @@ wp_run_w2(int with_w3)
 
 	memset(w2, 0, sizeof(*w2));
 	if (with_w3 != 0) {
-		GTA4L_WIFI_LOG("start mode=3 probe=w2-mpss+w3-link");
+		GTA4L_WIFI_LOG("start mode=%u probe=w2-mpss+w3-link",
+		    wp_w4_enable != 0 ? 4u : 3u);
 	} else {
 		GTA4L_WIFI_LOG("start mode=2 probe=w2-mpss");
 	}
@@ -4633,9 +6480,11 @@ done:
 	}
 	wp_w2_cleanup(w2);
 	if (with_w3 != 0) {
-		GTA4L_WIFI_LOG("done mode=3 rpm=%d smp2p=%d fw=%d pas=%d "
-		    "mpss=%d w3=%d", rpm_ok, smp2p_ok, fw_ok, pas_ok,
-		    mpss_ok, w3_ok);
+		GTA4L_WIFI_LOG("done mode=%u rpm=%d smp2p=%d fw=%d pas=%d "
+		    "mpss=%d w3=%d w4=%d", wp_w4_enable != 0 ? 4u : 3u,
+		    rpm_ok, smp2p_ok, fw_ok, pas_ok, mpss_ok, w3_ok,
+		    (wp_w4_enable != 0 && wp_w4.done != 0u &&
+		    wp_w4.failed == 0u) ? 1 : 0);
 	} else {
 		GTA4L_WIFI_LOG("done mode=2 rpm=%d smp2p=%d fw=%d pas=%d "
 		    "mpss=%d", rpm_ok, smp2p_ok, fw_ok, pas_ok,
@@ -4652,8 +6501,9 @@ wp_thread(void *arg, wait_result_t wait_result)
 
 	(void)wait_result;
 	IOSleep(8000);
-	if (mode == 2u || mode == 3u) {
-		wp_run_w2(mode == 3u);
+	wp_w4_enable = (mode == 4u) ? 1 : 0;
+	if (mode == 2u || mode == 3u || mode == 4u) {
+		wp_run_w2(mode == 3u || mode == 4u);
 		thread_terminate(current_thread());
 		return;
 	}
@@ -4690,7 +6540,7 @@ gta4l_wifi_probe_start(void)
 	    mode == 0u) {
 		return;
 	}
-	if (mode != 1u && mode != 2u && mode != 3u) {
+	if (mode != 1u && mode != 2u && mode != 3u && mode != 4u) {
 		GTA4L_WIFI_LOG("unsupported mode=%u", mode);
 		return;
 	}

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Host regressions for the actual W3 adapter in Gta4lWifiMpss.c. */
+/* Host regressions for the actual W3/W4 adapter in Gta4lWifiMpss.c. */
 #define _POSIX_C_SOURCE 200809L
 #include <stdarg.h>
 #include <stdio.h>
@@ -34,6 +34,13 @@ get32(const uint8_t *data)
 {
 	return (uint32_t)data[0] | ((uint32_t)data[1] << 8) |
 	    ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
+}
+
+static void
+put16(uint8_t *data, uint16_t value)
+{
+	data[0] = (uint8_t)value;
+	data[1] = (uint8_t)(value >> 8);
 }
 
 static void
@@ -1376,6 +1383,256 @@ test_tftp_server(void)
 	    &option_value) && option_value == 4060u);
 }
 
+
+static uint32_t
+host_w4_htc_wrap(uint8_t *out, uint8_t eid, uint8_t flags,
+    const uint8_t *payload, uint32_t bytes)
+{
+	memset(out, 0, 8u);
+	out[0] = eid;
+	out[1] = flags;
+	out[2] = (uint8_t)bytes;
+	out[3] = (uint8_t)(bytes >> 8);
+	memcpy(out + 8u, payload, bytes);
+	return 8u + bytes;
+}
+
+static size_t
+host_w4_tlv(uint8_t *out, size_t at, uint16_t tag, const uint8_t *value,
+    uint16_t length)
+{
+	put16(out + at, length);
+	put16(out + at + 2u, tag);
+	if (length != 0u) {
+		memcpy(out + at + 4u, value, length);
+	}
+	return at + 4u + ((length + 3u) & ~3u);
+}
+
+static void
+test_w4_adapter_events(void)
+{
+	uint8_t wmi[512];
+	uint8_t frame[600];
+	uint8_t ev[128];
+	uint8_t reg[36];
+	uint8_t svc[8];
+	uint8_t avail[16];
+	uint8_t ready[36];
+	uint8_t scan[24];
+	uint8_t chan[24];
+	uint8_t hdr[24];
+	uint8_t mgmt[36];
+	uint8_t trailer[8];
+	uint8_t smmu[0x1000];
+	size_t at;
+	uint32_t total;
+	uint8_t i;
+
+	memset(&wp_w4, 0, sizeof(wp_w4));
+	wp_w4_htc_init(&wp_w4);
+	CHECK(wp_w4.ep[0].service == GTA4L_WIFI_HTC_SERVICE_CONTROL);
+	CHECK(wp_w4.ep[0].ul == 0u && wp_w4.ep[0].dl == 2u);
+	CHECK(wp_w4.ep[0].flow == 0u);
+	CHECK(wp_w4.htc_htt == -1 && wp_w4.htc_wmi == -1);
+	wp_w4.htc_htt = 1;
+	wp_w4.htc_wmi = 2;
+	wp_w4.credit_size = 512u;
+	wp_w4.ep[2].service = GTA4L_WIFI_HTC_SERVICE_WMI;
+	wp_w4.ep[2].flow = 1u;
+	wp_w4.credits[2] = 1;
+
+	/* CE shadow send-register map and the bounded pool helper. */
+	CHECK((wp_w4_ce_shadow_offset(0u)) == (GTA4L_WIFI_CE_SHADOW_SEND_0));
+	CHECK((wp_w4_ce_shadow_offset(3u)) == (GTA4L_WIFI_CE_SHADOW_SEND_3));
+	CHECK((wp_w4_ce_shadow_offset(4u)) == (GTA4L_WIFI_CE_SHADOW_SEND_4));
+	CHECK((wp_w4_ce_shadow_offset(5u)) == (GTA4L_WIFI_CE_SHADOW_SEND_5));
+	CHECK((wp_w4_ce_shadow_offset(7u)) == (GTA4L_WIFI_CE_SHADOW_SEND_7));
+	CHECK((wp_w4_ce_shadow_offset(1u)) == (0xffffffffu));
+	wp_w4.used = GTA4L_WIFI_SMMU_DMA_MAX_BYTES - 8u;
+	CHECK(wp_w4_alloc(&wp_w4, 16u, NULL) == NULL);
+	wp_w4.used = 0u;
+
+	/* WMI SERVICE_READY through the HTC endpoint: ABI check, zero memory
+	 * requests, init build. */
+	memset(ev, 0, sizeof(ev));
+	put32(ev + 0, 0x1234u);
+	put32(ev + 4, GTA4L_WIFI_WMI_ABI_VER0);
+	put32(ev + 8, GTA4L_WIFI_WMI_ABI_VER1);
+	put32(ev + 12, GTA4L_WIFI_WMI_ABI_NS0);
+	put32(ev + 16, GTA4L_WIFI_WMI_ABI_NS1);
+	put32(ev + 72, 0u);
+	put32(ev + 76, GTA4L_WIFI_WMI_CHANNELS);
+	memset(reg, 0, sizeof(reg));
+	put32(reg, 0x6cu);
+	memset(svc, 0, sizeof(svc));
+	put32(wmi, GTA4L_WIFI_WMI_EVENT_SERVICE_READY);
+	at = 4u;
+	at = host_w4_tlv(wmi, at, GTA4L_WIFI_WMI_TLV_SERVICE_READY, ev, 84u);
+	at = host_w4_tlv(wmi, at, GTA4L_WIFI_WMI_TLV_REG_CAPS, reg, 36u);
+	at = host_w4_tlv(wmi, at, 16u, svc, 4u);
+	at = host_w4_tlv(wmi, at, 18u, NULL, 0u);
+	total = host_w4_htc_wrap(frame, 2u, 0u, wmi, (uint32_t)at);
+	wp_w4_htc_rx(&wp_w4, 2u, frame, total);
+	CHECK(wp_w4.svc_rdy_seen == 1u);
+	CHECK(wp_w4.wmi_events == 1u && wp_w4.wmi_last == 1u);
+	CHECK(wp_w4.ep[2].rx == 1u);
+
+	/* SERVICE_AVAILABLE with the ACK-RSSI bit (174) set. */
+	memset(avail, 0, sizeof(avail));
+	put32(avail, 2u);
+	put32(avail + 8, 1u << 14);
+	put32(wmi, GTA4L_WIFI_WMI_EVENT_SERVICE_AVAILABLE);
+	at = 4u;
+	at = host_w4_tlv(wmi, at, 15u, avail, 16u);
+	total = host_w4_htc_wrap(frame, 2u, 0u, wmi, (uint32_t)at);
+	wp_w4_htc_rx(&wp_w4, 2u, frame, total);
+	CHECK(wp_w4.svc_avail_seen == 1u);
+	CHECK(wp_w4_prepare_service_ready(&wp_w4) == 1);
+	CHECK(wp_w4.ack_rssi == 1u && wp_w4.wmi_init_built == 1u);
+	CHECK(wp_w4.wmi_init_len > 0u);
+
+	/* READY event and scan/channel/mgmt events update only counters. */
+	memset(ready, 0, sizeof(ready));
+	put32(ready + 0, 0x12345678u);
+	put32(ready + 4, GTA4L_WIFI_WMI_ABI_VER1);
+	put32(ready + 32, 0u);
+	put32(wmi, GTA4L_WIFI_WMI_EVENT_READY);
+	at = 4u;
+	at = host_w4_tlv(wmi, at, GTA4L_WIFI_WMI_TLV_READY, ready, 36u);
+	total = host_w4_htc_wrap(frame, 2u, 0u, wmi, (uint32_t)at);
+	wp_w4_htc_rx(&wp_w4, 2u, frame, total);
+	CHECK(wp_w4.rdy_seen == 1u && wp_w4.rdy_len == 40u);
+
+	memset(scan, 0, sizeof(scan));
+	put32(scan + 0, 1u);
+	put32(wmi, GTA4L_WIFI_WMI_EVENT_SCAN);
+	at = 4u;
+	at = host_w4_tlv(wmi, at, 0x24u, scan, 24u);
+	total = host_w4_htc_wrap(frame, 2u, 0u, wmi, (uint32_t)at);
+	wp_w4_htc_rx(&wp_w4, 2u, frame, total);
+	CHECK(wp_w4.scan_started == 1u && wp_w4.scan_events == 1u);
+	put32(scan + 0, 8u);
+	put32(scan + 8, 2412u);
+	put32(wmi, GTA4L_WIFI_WMI_EVENT_SCAN);
+	at = 4u;
+	at = host_w4_tlv(wmi, at, 0x24u, scan, 24u);
+	total = host_w4_htc_wrap(frame, 2u, 0u, wmi, (uint32_t)at);
+	wp_w4_htc_rx(&wp_w4, 2u, frame, total);
+	CHECK(wp_w4.scan_channels == 1u && wp_w4.scan_last_mhz == 2412u);
+	put32(scan + 0, 2u);
+	put32(scan + 4, 3u);
+	put32(wmi, GTA4L_WIFI_WMI_EVENT_SCAN);
+	at = 4u;
+	at = host_w4_tlv(wmi, at, 0x24u, scan, 24u);
+	memset(trailer, 0, sizeof(trailer));
+	trailer[0] = 1u;
+	trailer[1] = 4u;
+	trailer[4] = 2u;
+	trailer[5] = 2u;
+	memcpy(wmi + at, trailer, sizeof(trailer));
+	at += sizeof(trailer);
+	memset(frame, 0, 8u);
+	frame[0] = 2u;
+	frame[1] = GTA4L_WIFI_HTC_FLAG_TRAILER;
+	frame[2] = (uint8_t)at;
+	frame[3] = (uint8_t)(at >> 8);
+	frame[4] = (uint8_t)sizeof(trailer);
+	memcpy(frame + 8u, wmi, at);
+	wp_w4_htc_rx(&wp_w4, 2u, frame, (uint32_t)(8u + at));
+	CHECK(wp_w4.scan_completed == 1u && wp_w4.scan_reason == 3u);
+	CHECK(wp_w4.credits[2] == 3);
+
+	/* Channel info min/max noise and busy percentage. */
+	memset(chan, 0, sizeof(chan));
+	put32(chan + 12, (uint32_t)-95);
+	put32(chan + 16, 30u);
+	put32(chan + 20, 100u);
+	put32(wmi, GTA4L_WIFI_WMI_EVENT_CHAN_INFO);
+	at = 4u;
+	at = host_w4_tlv(wmi, at, 0x26u, chan, 24u);
+	total = host_w4_htc_wrap(frame, 2u, 0u, wmi, (uint32_t)at);
+	wp_w4_htc_rx(&wp_w4, 2u, frame, total);
+	put32(chan + 12, (uint32_t)-90);
+	put32(chan + 16, 60u);
+	put32(wmi, GTA4L_WIFI_WMI_EVENT_CHAN_INFO);
+	at = 4u;
+	at = host_w4_tlv(wmi, at, 0x26u, chan, 24u);
+	total = host_w4_htc_wrap(frame, 2u, 0u, wmi, (uint32_t)at);
+	wp_w4_htc_rx(&wp_w4, 2u, frame, total);
+	CHECK(wp_w4.chan_infos == 2u && wp_w4.noise_low == -95);
+	CHECK(wp_w4.noise_high == -90 && wp_w4.busy_most == 60u);
+
+	/* Beacons on 2.4 and 5 GHz count by channel and unique BSSID hash. */
+	memset(mgmt, 0, sizeof(mgmt));
+	mgmt[0] = 0x80u;
+	for (i = 0u; i < 6u; i++) {
+		mgmt[16u + i] = (uint8_t)(0x20u + i);
+	}
+	memset(hdr, 0, sizeof(hdr));
+	put32(hdr + 0, 6u);
+	put32(hdr + 4, 40u);
+	put32(hdr + 16, 36u);
+	put32(wmi, GTA4L_WIFI_WMI_EVENT_MGMT_RX);
+	at = 4u;
+	at = host_w4_tlv(wmi, at, 0x2cu, hdr, 24u);
+	at = host_w4_tlv(wmi, at, 0x11u, mgmt, 36u);
+	total = host_w4_htc_wrap(frame, 2u, 0u, wmi, (uint32_t)at);
+	wp_w4_htc_rx(&wp_w4, 2u, frame, total);
+	put32(hdr + 0, 36u);
+	put32(hdr + 4, 47u);
+	put32(wmi, GTA4L_WIFI_WMI_EVENT_MGMT_RX);
+	at = 4u;
+	at = host_w4_tlv(wmi, at, 0x2cu, hdr, 24u);
+	at = host_w4_tlv(wmi, at, 0x11u, mgmt, 36u);
+	total = host_w4_htc_wrap(frame, 2u, 0u, wmi, (uint32_t)at);
+	wp_w4_htc_rx(&wp_w4, 2u, frame, total);
+	CHECK(wp_w4.mgmt_frames == 2u && wp_w4.beacons == 2u);
+	CHECK(wp_w4.band2 == 1u && wp_w4.band5 == 1u);
+	CHECK(wp_w4.bss_count == 1u && wp_w4.best_snr == 47u);
+	mgmt[16] = 0x33u;
+	put32(wmi, GTA4L_WIFI_WMI_EVENT_MGMT_RX);
+	at = 4u;
+	at = host_w4_tlv(wmi, at, 0x2cu, hdr, 24u);
+	at = host_w4_tlv(wmi, at, 0x11u, mgmt, 36u);
+	total = host_w4_htc_wrap(frame, 2u, 0u, wmi, (uint32_t)at);
+	wp_w4_htc_rx(&wp_w4, 2u, frame, total);
+	CHECK(wp_w4.bss_count == 2u && wp_w4.band5 == 2u);
+
+	/* Malformed WMI event increments the error counter, not beacons. */
+	put32(wmi, GTA4L_WIFI_WMI_EVENT_MGMT_RX);
+	total = host_w4_htc_wrap(frame, 2u, 0u, wmi, 4u);
+	wp_w4_htc_rx(&wp_w4, 2u, frame, total);
+	CHECK(wp_w4.scan_bad == 1u && wp_w4.beacons == 3u);
+
+	/* SMMU cleanup path restores the borrowed SMR/S2CR/CBAR/CBA2R and
+	 * clears SCTLR.M; fault reporting reads the same window. */
+	memset(smmu, 0, sizeof(smmu));
+	wp_w4.smmu = smmu;
+	wp_w4.gr1_offset = 0x100u;
+	wp_w4.cb_base = 0x400u;
+	wp_w4.smr_index = 0u;
+	wp_w4.cb_index = 1u;
+	wp_w4.orig_smr = 0x11111111u;
+	wp_w4.orig_s2cr = 0x22222222u;
+	wp_w4.orig_cbar = 0x33333333u;
+	wp_w4.orig_cba2r = 0x44444444u;
+	wp_w4.smmu_active = 1u;
+	wp_w4_smmu_disable(&wp_w4);
+	CHECK(wp_w4.smmu_active == 0u);
+	CHECK(wp_read32((uintptr_t)smmu, GTA4L_WIFI_SMMU_REG_SMR(0u)) ==
+	    0x11111111u);
+	CHECK(wp_read32((uintptr_t)smmu, GTA4L_WIFI_SMMU_REG_S2CR(0u)) ==
+	    0x22222222u);
+	CHECK(wp_read32((uintptr_t)smmu, 0x100u +
+	    GTA4L_WIFI_SMMU_GR1_CBAR(1u)) == 0x33333333u);
+	CHECK(wp_read32((uintptr_t)smmu, 0x100u +
+	    GTA4L_WIFI_SMMU_GR1_CBA2R(1u)) == 0x44444444u);
+	CHECK(wp_read32((uintptr_t)smmu, 0x400u +
+	    GTA4L_WIFI_SMMU_CB_SCTLR) == 0u);
+	memset(&wp_w4, 0, sizeof(wp_w4));
+}
+
 int
 main(void)
 {
@@ -1385,6 +1642,7 @@ main(void)
 	test_rmtfs_fixed_window();
 	test_qrtr_services_and_servloc();
 	test_tftp_server();
+	test_w4_adapter_events();
 	printf("PASS gta4l wifi adapter (%u checks)\n", checks);
 	return 0;
 }
