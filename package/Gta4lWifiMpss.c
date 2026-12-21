@@ -19,9 +19,12 @@
 #include <kern/thread.h>
 #include <kern/debug.h>
 #include <kern/clock.h>
+#include <kern/locks.h>
+#include <sys/random.h>
 #include <string.h>
 
 #include "Gta4lWifiCore.h"
+#include "Gta4lWifiNet.h"
 
 #define GTA4L_WIFI_ARG "gta4l-wifi"
 
@@ -48,6 +51,16 @@ extern int gta4l_emmc_wifi_read(uint64_t firstSector, uint32_t sectors,
 	kprintf("GTA4L-WIFI " fmt "\n", ##__VA_ARGS__)
 
 void gta4l_wifi_probe_start(void);
+
+void
+gta4l_wifi_net_log(const char *line)
+{
+	if (line == NULL) {
+		return;
+	}
+	kprintf("%s\n", line);
+	gta4l_log_flush_now();
+}
 
 static int gta4l_wifi_probe_ran;
 
@@ -4363,6 +4376,7 @@ enum wp_w4_phase {
 	WP_W4_PH_WMI_COMMANDS,
 	WP_W4_PH_SCAN_DELAY,
 	WP_W4_PH_SCAN_RUN,
+	WP_W4_PH_W5_ACTIVE,
 	WP_W4_PH_DONE,
 	WP_W4_PH_FAILED
 };
@@ -4511,6 +4525,7 @@ struct wp_w4_state {
 	uint32_t busy_most;
 	uint32_t wmi_errors;
 	uint32_t htc_errors;
+	uint8_t w5;
 };
 
 static struct wp_w4_state wp_w4;
@@ -4990,6 +5005,2617 @@ wp_w4_htc_send(struct wp_w4_state *w4, uint8_t eid,
 	return sent;
 }
 
+/* ---- W5 network side, station join and WPA2-Personal ----
+ * Adapted from chiba233/Trogdor-ipadOS bsd/dev/coachz_wifi.c and
+ * CoachzWifiNet.cpp (BSD-2-Clause-Patent), commit
+ * dc4041a8c0d3f411eb39ae9a38971764322c4bbd. Runs only when
+ * gta4l-wifi=5; W4 stays scan-only. Names, addresses and keys are never
+ * logged and the TX/mgmt buffers come from the bounded IOVA pool.
+ */
+#define WP_W5_BSS 96u
+#define WP_W5_TX_SLOTS 256u
+#define WP_W5_TX_SLOT 2048u
+#define WP_W5_MGMT_SLOTS 8u
+#define WP_W5_MGMT_SLOT 1024u
+#define WP_W5_CMDS 24u
+#define WP_W5_VDEV 0u
+#define WP_W5_RX_RING GTA4L_WIFI_HTT_RX_RING_ENTRIES
+#define WP_W5_RX_FILL GTA4L_WIFI_HTT_RX_RING_FILL
+#define WP_W5_RX_BUF GTA4L_WIFI_HTT_RX_BUFFER_BYTES
+#define WP_W5_FRAG_DESC GTA4L_WIFI_HTT_FRAG_DESC_BYTES
+#define WP_W5_BSS_MAX_AGE_MS 60000u
+
+#define WP_W5_TRACE(fmt, ...) GTA4L_WIFI_TRACE("w5 " fmt, ##__VA_ARGS__)
+
+enum {
+	WJ_IDLE, WJ_VDEV_START, WJ_PEER, WJ_AUTH, WJ_ASSOC, WJ_KEYS,
+	WJ_M4, WJ_UP, WJ_LEAVE_PEER, WJ_LEAVE_VDEV
+};
+
+struct wp_w5_bss {
+	struct nw_bss_info info;
+	uint64_t seen_ms;
+};
+
+struct wp_w5_class {
+	uint32_t group, to_me, to_other, sa_other, arp, arp_request,
+	    arp_reply, ip4, icmp, tcp, ip6, other, dhcp[9];
+};
+
+struct wp_w5_join {
+	unsigned int state, tries, seq, up_on, peer_on, vdev_on, started,
+	    stopped, peer_mapped, peer_unmapped, stage;
+	uint32_t waited_ms, tx_ms, second_ms;
+	struct nw_bss_info ap;
+	uint8_t ssid[32], ssid_len, secure, wmm, ht, vht, width, keyed,
+	    m4_acked;
+	uint8_t pmk[32], rsn[22], anonce[32], snonce[32], ptk[48], gtk[16],
+	    gtk_idx, gtk_len, replay[8], have_replay, eapol_ver;
+	uint32_t center_mhz, mode;
+	uint16_t aid, peer_id, m4_slot;
+	uint32_t rx_frames, rx_bytes, rx_eapol, rx_bad, rx_undone;
+	uint32_t tx_frames, tx_acked, tx_noack, tx_discard, tx_full;
+	uint32_t roam, kickout, mgmt_tx, mgmt_ok, mgmt_fail;
+	uint32_t bmiss_rx, bmiss_ms, bmiss_on, rx_ind, rx_in_ord;
+};
+
+static struct wp_w5_join wj;
+static struct {
+	uint8_t kind, ssid[32], ssid_len, bssid[6], has_bssid, has_pass,
+	    pass_len;
+	char pass[65];
+} wj_req;
+static struct nw_wifi_status wj_pub;
+static struct {
+	uint16_t bytes;
+	uint8_t m[256];
+} wj_cmd[WP_W5_CMDS];
+static unsigned int wj_cmd_in, wj_cmd_out;
+static uint8_t wj_cmd_drop[256];
+static uint8_t wj_cmd_overflow;
+static uint32_t wj_cmd_dropped;
+static struct wp_w5_bss ws_bss[WP_W5_BSS];
+static unsigned int ws_bss_count;
+static lck_grp_t *ws_group;
+static lck_mtx_t *ws_lock;
+static const struct nw_wifi_events *ws_events;
+static volatile uint32_t ws_scan_wanted;
+static int wp_w5_radio_failed;
+static uint8_t *wj_tx_mem, *wj_mgmt_mem;
+static uint32_t wj_tx_iova, wj_mgmt_iova;
+static uint32_t wr_alloc, wr_read;
+static unsigned int wj_mgmt_next;
+static uint16_t wj_tx_free[WP_W5_TX_SLOTS], wj_tx_q[WP_W5_TX_SLOTS];
+static uint16_t wj_tx_len[WP_W5_TX_SLOTS];
+static uint8_t wj_tx_busy[WP_W5_TX_SLOTS], wj_tx_flag[WP_W5_TX_SLOTS];
+static unsigned int wj_tx_free_n, wj_tx_head, wj_tx_tail;
+static uint8_t wj_ack_options[32];
+static uint32_t wj_ack_count, wj_ack_bytes;
+static struct wp_w5_class wj_txc, wj_rxc;
+static uint8_t wk_sbox[256], wk_inv[256];
+static int wp_w5_enable;
+static uint8_t wp_w5_boot_mac[6];
+
+static uint64_t
+wp_w5_now_ms(void)
+{
+	return wp_w4_now_ms();
+}
+
+static uint32_t
+wp_w5_u32(const uint8_t *v, unsigned int word)
+{
+	uint32_t x;
+
+	memcpy(&x, v + 4u * word, 4u);
+	return x;
+}
+
+static void
+wp_w5_init(void)
+{
+	memset(&wj, 0, sizeof(wj));
+	memset(&wj_req, 0, sizeof(wj_req));
+	memset(&wj_pub, 0, sizeof(wj_pub));
+	memset(&wj_cmd, 0, sizeof(wj_cmd));
+	memset(ws_bss, 0, sizeof(ws_bss));
+	memset(wj_ack_options, 0, sizeof(wj_ack_options));
+	memset(&wj_txc, 0, sizeof(wj_txc));
+	memset(&wj_rxc, 0, sizeof(wj_rxc));
+	memset(wk_sbox, 0, sizeof(wk_sbox));
+	memset(wk_inv, 0, sizeof(wk_inv));
+	wj_cmd_in = 0;
+	wj_cmd_out = 0;
+	wj_cmd_overflow = 0;
+	wj_cmd_dropped = 0;
+	ws_bss_count = 0;
+	ws_scan_wanted = 0;
+	wp_w5_radio_failed = 0;
+	wj_mgmt_next = 0;
+	wj_tx_head = 0;
+	wj_tx_tail = 0;
+	wj_tx_free_n = 0;
+	wj_ack_count = 0;
+	wj_ack_bytes = 0;
+	wr_alloc = WP_W5_RX_FILL;
+	wr_read = 0;
+	ws_events = NULL;
+	ws_group = lck_grp_alloc_init("gta4l-wifi-w5", LCK_GRP_ATTR_NULL);
+	ws_lock = lck_mtx_alloc_init(ws_group, LCK_ATTR_NULL);
+}
+
+static int
+wp_w5_htc_send(unsigned int eid, const void *payload, uint32_t bytes)
+{
+	if (payload == NULL) {
+		return -1;
+	}
+	return wp_w4_htc_send(&wp_w4, (uint8_t)eid, payload, bytes);
+}
+
+static int
+wp_w5_ce_send_gather(unsigned int id, const void *head,
+    uint32_t head_bytes, uint32_t iova, uint32_t bytes)
+{
+	const struct gta4l_wifi_ce_host_cfg *cfg;
+	struct wp_w4_ring *s;
+	uint32_t sw, shadow;
+	uint32_t head_iova;
+	uint32_t next;
+	uint8_t desc[GTA4L_WIFI_CE_DESC_BYTES];
+
+	if (id >= WP_W4_CE_COUNT || wp_w4.ce_up == 0u || head == NULL ||
+	    bytes == 0u) {
+		return -1;
+	}
+	cfg = &gta4l_wifi_ce_host_cfg[id];
+	s = &wp_w4.src[id];
+	if (s->n == 0u || s->buf == NULL || head_bytes > cfg->src_max) {
+		return -1;
+	}
+	sw = wp_w4.rri[id] & 0xffffu;
+	if ((((sw - 1u) - s->write) & s->mask) < 2u) {
+		return -2;
+	}
+	head_iova = s->buf_iova + s->write * cfg->src_max;
+	memcpy(s->buf + (size_t)s->write * cfg->src_max, head,
+	    head_bytes);
+	gta4l_wifi_ce_desc_build(desc, head_iova, (uint16_t)head_bytes,
+	    (uint16_t)GTA4L_WIFI_CE_DESC_FLAG_GATHER, 1);
+	memcpy(s->desc + (size_t)s->write * GTA4L_WIFI_CE_DESC_BYTES,
+	    desc, GTA4L_WIFI_CE_DESC_BYTES);
+	next = (s->write + 1u) & s->mask;
+	gta4l_wifi_ce_desc_build(desc, iova, (uint16_t)bytes, 0u, 0);
+	memcpy(s->desc + (size_t)next * GTA4L_WIFI_CE_DESC_BYTES, desc,
+	    GTA4L_WIFI_CE_DESC_BYTES);
+	s->write = (next + 1u) & s->mask;
+	wp_dsb();
+	shadow = wp_w4_ce_shadow_offset(id);
+	if (shadow != 0xffffffffu) {
+		wp_write32((uintptr_t)wp_w4.shadow, shadow, s->write);
+	}
+	wp_w4.ce_tx[id]++;
+	return 0;
+}
+
+static int
+wp_w5_prepare(struct wp_w4_state *w4)
+{
+	uint32_t tx_bytes = WP_W5_TX_SLOTS * WP_W5_TX_SLOT;
+	uint32_t mgmt_bytes = WP_W5_MGMT_SLOTS * WP_W5_MGMT_SLOT;
+
+	if (w4->w5 == 0u) {
+		return 1;
+	}
+	wj_tx_mem = wp_w4_alloc(w4, tx_bytes, &wj_tx_iova);
+	wj_mgmt_mem = wp_w4_alloc(w4, mgmt_bytes, &wj_mgmt_iova);
+	if (wj_tx_mem == NULL || wj_mgmt_mem == NULL) {
+		return 0;
+	}
+	memset(wj_tx_mem, 0, tx_bytes);
+	memset(wj_mgmt_mem, 0, mgmt_bytes);
+	wr_alloc = WP_W5_RX_FILL;
+	wr_read = 0;
+	wj_tx_head = 0;
+	wj_tx_tail = 0;
+	wj_tx_free_n = 0;
+	for (unsigned int i = 0; i < WP_W5_TX_SLOTS; i++) {
+		wj_tx_free[wj_tx_free_n++] =
+		    (uint16_t)(WP_W5_TX_SLOTS - 1u - i);
+		wj_tx_busy[i] = 0;
+	}
+	wp_dsb();
+	return 1;
+}
+
+/* ---- WPA2-Personal hashes: SHA-1, HMAC, PRF, PBKDF2 and AES unwrap ---- */
+static inline uint32_t
+wk_rol(uint32_t v, unsigned int n)
+{
+	return (v << n) | (v >> (32 - n));
+}
+
+static void
+wk_sha1_block(uint32_t h[5], const uint8_t *p)
+{
+	uint32_t w[80];
+
+	for (unsigned int i = 0; i < 16; i++) {
+		w[i] = (uint32_t)p[4 * i] << 24 |
+		    (uint32_t)p[4 * i + 1] << 16 |
+		    (uint32_t)p[4 * i + 2] << 8 | p[4 * i + 3];
+	}
+	for (unsigned int i = 16; i < 80; i++) {
+		w[i] = wk_rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^
+		    w[i - 16], 1);
+	}
+	uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+
+	for (unsigned int i = 0; i < 80; i++) {
+		const uint32_t f = i < 20 ?
+		    ((b & c) | (~b & d)) + 0x5a827999u :
+		    i < 40 ? (b ^ c ^ d) + 0x6ed9eba1u :
+		    i < 60 ? ((b & c) | (b & d) | (c & d)) + 0x8f1bbcdcu :
+		    (b ^ c ^ d) + 0xca62c1d6u;
+		const uint32_t t = wk_rol(a, 5) + f + e + w[i];
+
+		e = d;
+		d = c;
+		c = wk_rol(b, 30);
+		b = a;
+		a = t;
+	}
+	h[0] += a;
+	h[1] += b;
+	h[2] += c;
+	h[3] += d;
+	h[4] += e;
+}
+
+static void
+wk_sha1(const uint8_t *a, uint32_t an, const uint8_t *b, uint32_t bn,
+    uint8_t out[20])
+{
+	uint32_t h[5] = { 0x67452301u, 0xefcdab89u, 0x98badcfeu,
+	    0x10325476u, 0xc3d2e1f0u };
+	uint8_t block[64];
+	uint32_t fill = 0;
+	const uint64_t bits = ((uint64_t)an + bn) * 8u;
+
+	for (unsigned int piece = 0; piece < 2; piece++) {
+		const uint8_t *p = piece ? b : a;
+		uint32_t n = piece ? bn : an;
+
+		while (n) {
+			if (fill == 0u && n >= 64u) {
+				wk_sha1_block(h, p);
+				p += 64;
+				n -= 64;
+				continue;
+			}
+			const uint32_t take = n < 64u - fill ? n : 64u - fill;
+
+			memcpy(block + fill, p, take);
+			fill += take;
+			p += take;
+			n -= take;
+			if (fill == 64u) {
+				wk_sha1_block(h, block);
+				fill = 0;
+			}
+		}
+	}
+	block[fill++] = 0x80;
+	if (fill > 56u) {
+		memset(block + fill, 0, 64u - fill);
+		wk_sha1_block(h, block);
+		fill = 0;
+	}
+	memset(block + fill, 0, 56u - fill);
+	for (unsigned int i = 0; i < 8; i++) {
+		block[56 + i] = (uint8_t)(bits >> (56 - 8 * i));
+	}
+	wk_sha1_block(h, block);
+	for (unsigned int i = 0; i < 5; i++) {
+		for (unsigned int k = 0; k < 4; k++) {
+			out[4 * i + k] =
+			    (uint8_t)(h[i] >> (24 - 8 * k));
+		}
+	}
+}
+
+static void
+wk_hmac(const uint8_t *key, uint32_t kn, const uint8_t *data, uint32_t n,
+    uint8_t out[20])
+{
+	uint8_t pad[64], inner[20];
+
+	memset(pad, 0x36, sizeof(pad));
+	if (kn > 64u) {
+		kn = 64u;
+	}
+	for (uint32_t i = 0; i < kn; i++) {
+		pad[i] ^= key[i];
+	}
+	wk_sha1(pad, 64, data, n, inner);
+	for (unsigned int i = 0; i < 64; i++) {
+		pad[i] ^= 0x36 ^ 0x5c;
+	}
+	wk_sha1(pad, 64, inner, 20, out);
+}
+
+static void
+wk_prf(const uint8_t *key, uint32_t kn, const char *label,
+    const uint8_t *data, uint32_t n, uint8_t *out, uint32_t bytes)
+{
+	uint8_t m[128], digest[20];
+	const uint32_t ln = (uint32_t)strlen(label);
+
+	if (ln + 1u + n + 1u > sizeof(m)) {
+		return;
+	}
+	memcpy(m, label, ln);
+	m[ln] = 0;
+	memcpy(m + ln + 1u, data, n);
+	for (uint32_t i = 0, done = 0; done < bytes; i++) {
+		m[ln + 1u + n] = (uint8_t)i;
+		wk_hmac(key, kn, m, ln + 2u + n, digest);
+		const uint32_t take = bytes - done < 20 ? bytes - done : 20;
+
+		memcpy(out + done, digest, take);
+		done += take;
+	}
+}
+
+static void
+wk_pmk(const char *pass, uint32_t pn, const uint8_t *ssid, uint32_t sn,
+    uint8_t out[32])
+{
+	uint8_t salt[36];
+
+	if (sn > 32u) {
+		return;
+	}
+	memcpy(salt, ssid, sn);
+	for (uint32_t block = 1, done = 0; done < 32; block++) {
+		uint8_t u[20], t[20];
+
+		salt[sn] = salt[sn + 1] = salt[sn + 2] = 0;
+		salt[sn + 3] = (uint8_t)block;
+		wk_hmac((const uint8_t *)pass, pn, salt, sn + 4u, u);
+		memcpy(t, u, 20);
+		for (unsigned int round = 1; round < 4096; round++) {
+			wk_hmac((const uint8_t *)pass, pn, u, 20, u);
+			for (unsigned int i = 0; i < 20; i++) {
+				t[i] ^= u[i];
+			}
+		}
+		const uint32_t take = 32 - done < 20 ? 32 - done : 20;
+
+		memcpy(out + done, t, take);
+		done += take;
+	}
+}
+
+static inline uint8_t
+wk_xt(uint8_t v)
+{
+	return (uint8_t)(v << 1) ^ (v & 0x80 ? 0x1b : 0);
+}
+
+static uint8_t
+wk_mul(uint8_t a, uint8_t b)
+{
+	uint8_t r = 0;
+
+	while (b) {
+		if (b & 1) {
+			r ^= a;
+		}
+		a = wk_xt(a);
+		b >>= 1;
+	}
+	return r;
+}
+
+static void
+wk_tables(void)
+{
+	if (wk_sbox[0] != 0) {
+		return;
+	}
+	uint8_t p = 1, q = 1;
+
+	do {
+		p = p ^ wk_xt(p);
+		q ^= (uint8_t)(q << 1);
+		q ^= (uint8_t)(q << 2);
+		q ^= (uint8_t)(q << 4);
+		if (q & 0x80) {
+			q ^= 0x09;
+		}
+		const uint8_t x = q ^ (uint8_t)(q << 1 | q >> 7) ^
+		    (uint8_t)(q << 2 | q >> 6) ^
+		    (uint8_t)(q << 3 | q >> 5) ^
+		    (uint8_t)(q << 4 | q >> 4);
+
+		wk_sbox[p] = x ^ 0x63;
+	} while (p != 1);
+	wk_sbox[0] = 0x63;
+	for (unsigned int i = 0; i < 256; i++) {
+		wk_inv[wk_sbox[i]] = (uint8_t)i;
+	}
+}
+
+static void
+wk_aes_expand(const uint8_t key[16], uint8_t rk[176])
+{
+	uint8_t rcon = 1;
+
+	memcpy(rk, key, 16);
+	for (unsigned int i = 16; i < 176; i += 4) {
+		uint8_t t[4];
+
+		memcpy(t, rk + i - 4, 4);
+		if (!(i % 16)) {
+			const uint8_t first = t[0];
+
+			t[0] = wk_sbox[t[1]] ^ rcon;
+			t[1] = wk_sbox[t[2]];
+			t[2] = wk_sbox[t[3]];
+			t[3] = wk_sbox[first];
+			rcon = wk_xt(rcon);
+		}
+		for (unsigned int k = 0; k < 4; k++) {
+			rk[i + k] = rk[i - 16 + k] ^ t[k];
+		}
+	}
+}
+
+static void
+wk_aes_decrypt(const uint8_t rk[176], uint8_t s[16])
+{
+	for (unsigned int k = 0; k < 16; k++) {
+		s[k] ^= rk[160 + k];
+	}
+	for (int round = 9; round >= 0; round--) {
+		uint8_t t[16];
+
+		for (unsigned int c = 0; c < 4; c++) {
+			for (unsigned int r = 0; r < 4; r++) {
+				t[(4 * (c + r) + r) % 16] =
+				    wk_inv[s[4 * c + r]];
+			}
+		}
+		for (unsigned int k = 0; k < 16; k++) {
+			t[k] ^= rk[16 * (unsigned int)round + k];
+		}
+		if (round) {
+			for (unsigned int c = 0; c < 4; c++) {
+				const uint8_t *i = t + 4 * c;
+
+				s[4 * c] = wk_mul(i[0], 14) ^
+				    wk_mul(i[1], 11) ^ wk_mul(i[2], 13) ^
+				    wk_mul(i[3], 9);
+				s[4 * c + 1] = wk_mul(i[0], 9) ^
+				    wk_mul(i[1], 14) ^ wk_mul(i[2], 11) ^
+				    wk_mul(i[3], 13);
+				s[4 * c + 2] = wk_mul(i[0], 13) ^
+				    wk_mul(i[1], 9) ^ wk_mul(i[2], 14) ^
+				    wk_mul(i[3], 11);
+				s[4 * c + 3] = wk_mul(i[0], 11) ^
+				    wk_mul(i[1], 13) ^ wk_mul(i[2], 9) ^
+				    wk_mul(i[3], 14);
+			}
+		} else {
+			memcpy(s, t, 16);
+		}
+	}
+}
+
+static int
+wk_unwrap(const uint8_t kek[16], const uint8_t *in, uint32_t n,
+    uint8_t *out)
+{
+	uint8_t rk[176], a[8], b[16];
+
+	if (n < 24u || (n % 8u) != 0u) {
+		return -1;
+	}
+	wk_tables();
+	wk_aes_expand(kek, rk);
+	const uint32_t blocks = n / 8u - 1u;
+
+	memcpy(a, in, 8);
+	memcpy(out, in + 8, n - 8u);
+	for (int j = 5; j >= 0; j--) {
+		for (uint32_t i = blocks; i >= 1; i--) {
+			const uint64_t t =
+			    (uint64_t)blocks * (unsigned int)j + i;
+
+			memcpy(b, a, 8);
+			for (unsigned int k = 0; k < 8; k++) {
+				b[7 - k] ^= (uint8_t)(t >> (8 * k));
+			}
+			memcpy(b + 8, out + 8u * (i - 1u), 8);
+			wk_aes_decrypt(rk, b);
+			memcpy(a, b, 8);
+			memcpy(out + 8u * (i - 1u), b + 8, 8);
+		}
+	}
+	for (unsigned int k = 0; k < 8; k++) {
+		if (a[k] != 0xa6) {
+			return -1;
+		}
+	}
+	return 0;
+}
+
+/* ---- scan cache and station-side BSS list ---- */
+static void
+wp_w5_bss_note(const uint8_t *f, uint32_t n, uint32_t channel,
+    int32_t snr)
+{
+	if (n < 36u || ws_lock == NULL) {
+		return;
+	}
+	const uint8_t *bssid = f + 16, *ies = f + 36;
+	uint32_t ie_len = n - 36u;
+	uint32_t kept = 0;
+
+	while (kept + 2u <= ie_len &&
+	    kept + 2u + ies[kept + 1] <= ie_len &&
+	    kept + 2u + ies[kept + 1] <= sizeof(ws_bss[0].info.ie)) {
+		kept += 2u + ies[kept + 1];
+	}
+	lck_mtx_lock(ws_lock);
+	unsigned int at = 0;
+
+	while (at < ws_bss_count &&
+	    memcmp(ws_bss[at].info.bssid, bssid, 6) != 0) {
+		at++;
+	}
+	if (at == ws_bss_count) {
+		if (at == WP_W5_BSS) {
+			lck_mtx_unlock(ws_lock);
+			return;
+		}
+		ws_bss_count++;
+	}
+	struct nw_bss_info *b = &ws_bss[at].info;
+
+	memset(b, 0, sizeof(*b));
+	memcpy(b->bssid, bssid, 6);
+	b->freq_mhz = channel == 14 ? 2484u :
+	    channel < 14 ? 2407u + 5u * channel : 5000u + 5u * channel;
+	b->signal_dbm = (int8_t)(snr - 95);
+	b->beacon_int = (uint16_t)(f[32] | f[33] << 8);
+	b->caps = (uint16_t)(f[34] | f[35] << 8);
+	b->ie_len = (uint16_t)kept;
+	memcpy(b->ie, ies, kept);
+	if (kept >= 2u && ies[0] == 0u && ies[1] <= 32u) {
+		b->ssid_len = ies[1];
+		memcpy(b->ssid, ies + 2, ies[1]);
+	}
+	ws_bss[at].seen_ms = wp_w5_now_ms();
+	lck_mtx_unlock(ws_lock);
+}
+
+static void
+wp_w5_purge_bss(void)
+{
+	if (ws_lock == NULL) {
+		return;
+	}
+	lck_mtx_lock(ws_lock);
+	const uint64_t now = wp_w5_now_ms();
+	unsigned int kept = 0;
+
+	for (unsigned int i = 0; i < ws_bss_count; i++) {
+		if (now - ws_bss[i].seen_ms > WP_W5_BSS_MAX_AGE_MS) {
+			continue;
+		}
+		if (kept != i) {
+			ws_bss[kept] = ws_bss[i];
+		}
+		kept++;
+	}
+	ws_bss_count = kept;
+	lck_mtx_unlock(ws_lock);
+}
+
+/* ---- join command queue ---- */
+static uint32_t
+wp_w5_tlv(uint8_t *m, uint32_t at, uint16_t tag, uint16_t len)
+{
+	memcpy(m + at, &len, 2);
+	memcpy(m + at + 2, &tag, 2);
+	return at + 4;
+}
+
+static uint32_t
+wp_w5_u32_put(uint8_t *m, uint32_t at, uint32_t v)
+{
+	memcpy(m + at, &v, 4);
+	return at + 4;
+}
+
+static uint32_t
+wp_w5_mac_put(uint8_t *m, uint32_t at, const uint8_t *mac)
+{
+	memcpy(m + at, mac, 6);
+	m[at + 6] = m[at + 7] = 0;
+	return at + 8;
+}
+
+static uint8_t *
+wp_w5_cmd_new(uint32_t id)
+{
+	uint8_t *m;
+
+	if (wj_cmd_in - wj_cmd_out >= WP_W5_CMDS) {
+		wj_cmd_overflow = 1;
+		wj_cmd_dropped++;
+		m = wj_cmd_drop;
+	} else {
+		wj_cmd_overflow = 0;
+		m = wj_cmd[wj_cmd_in % WP_W5_CMDS].m;
+	}
+	memset(m, 0, 256u);
+	(void)wp_w5_u32_put(m, 0, id);
+	return m;
+}
+
+static void
+wp_w5_cmd_push(uint32_t bytes)
+{
+	if (wj_cmd_overflow != 0u) {
+		wj_cmd_overflow = 0;
+		return;
+	}
+	if (wj_cmd_in - wj_cmd_out >= WP_W5_CMDS ||
+	    bytes > sizeof(wj_cmd[0].m)) {
+		wj_cmd_dropped++;
+		return;
+	}
+	wj_cmd[wj_cmd_in % WP_W5_CMDS].bytes = (uint16_t)bytes;
+	wj_cmd_in++;
+}
+
+static void
+wp_w5_cmd_flush(void)
+{
+	while (wj_cmd_out != wj_cmd_in) {
+		const unsigned int at = wj_cmd_out % WP_W5_CMDS;
+		int sent = wp_w5_htc_send((unsigned int)wp_w4.htc_wmi,
+		    wj_cmd[at].m, wj_cmd[at].bytes);
+
+		if (sent == -2) {
+			return;
+		}
+		if (sent != 0) {
+			WP_W5_TRACE("join: command 0x%x not sent (%d)",
+			    wp_w5_u32(wj_cmd[at].m, 0), sent);
+		}
+		wj_cmd_out++;
+	}
+}
+
+static void
+wp_w5_vdev_param(uint32_t id, uint32_t value)
+{
+	uint8_t *m = wp_w5_cmd_new(0x5008);
+	uint32_t at = wp_w5_tlv(m, 4, 0x5f, 12);
+
+	at = wp_w5_u32_put(m, at, WP_W5_VDEV);
+	at = wp_w5_u32_put(m, at, id);
+	wp_w5_cmd_push(wp_w5_u32_put(m, at, value));
+}
+
+static void
+wp_w5_pdev_param(uint32_t id, uint32_t value)
+{
+	uint8_t *m = wp_w5_cmd_new(0x4003);
+	uint32_t at = wp_w5_tlv(m, 4, 0x52, 12);
+
+	at = wp_w5_u32_put(m, at, 0);
+	at = wp_w5_u32_put(m, at, id);
+	wp_w5_cmd_push(wp_w5_u32_put(m, at, value));
+}
+
+static void
+wp_w5_peer_param(uint32_t id, uint32_t value)
+{
+	uint8_t *m = wp_w5_cmd_new(0x6004);
+	uint32_t at = wp_w5_tlv(m, 4, 0x64, 20);
+
+	at = wp_w5_u32_put(m, at, WP_W5_VDEV);
+	at = wp_w5_mac_put(m, at, wj.ap.bssid);
+	at = wp_w5_u32_put(m, at, id);
+	wp_w5_cmd_push(wp_w5_u32_put(m, at, value));
+}
+
+static void
+wp_w5_sta_ps(uint32_t id, uint32_t value)
+{
+	uint8_t *m = wp_w5_cmd_new(0x9002);
+	uint32_t at = wp_w5_tlv(m, 4, 0x6d, 12);
+
+	at = wp_w5_u32_put(m, at, WP_W5_VDEV);
+	at = wp_w5_u32_put(m, at, id);
+	wp_w5_cmd_push(wp_w5_u32_put(m, at, value));
+}
+
+static void
+wp_w5_vdev_id_cmd(uint32_t id, uint16_t tag)
+{
+	uint8_t *m = wp_w5_cmd_new(id);
+	uint32_t at = wp_w5_tlv(m, 4, tag, 4);
+
+	wp_w5_cmd_push(wp_w5_u32_put(m, at, WP_W5_VDEV));
+}
+
+static void
+wp_w5_send_vdev_start(uint32_t dtim)
+{
+	uint8_t *m = wp_w5_cmd_new(0x5003);
+	uint32_t at = wp_w5_tlv(m, 4, 0x58, 72);
+
+	at = wp_w5_u32_put(m, at, WP_W5_VDEV);
+	at = wp_w5_u32_put(m, at, 0);
+	at = wp_w5_u32_put(m, at,
+	    wj.ap.beacon_int ? wj.ap.beacon_int : 100u);
+	at = wp_w5_u32_put(m, at, dtim ? dtim : 1u);
+	at = wp_w5_u32_put(m, at, 0);
+	at = wp_w5_u32_put(m, at, wj.ssid_len);
+	memcpy(m + at, wj.ssid, wj.ssid_len);
+	at += 32 + 16;
+	at = wp_w5_tlv(m, at, 0x50, 24);
+	at = wp_w5_u32_put(m, at, wj.ap.freq_mhz);
+	at = wp_w5_u32_put(m, at, wj.center_mhz);
+	at = wp_w5_u32_put(m, at, 0);
+	at = wp_w5_u32_put(m, at, wj.mode);
+	at = wp_w5_u32_put(m, at, 40u << 8 | 40u << 16);
+	at = wp_w5_u32_put(m, at, 6u | 40u << 8);
+	at = wp_w5_tlv(m, at, 0x12, 0);
+	wp_w5_cmd_push(at);
+}
+
+static void
+wp_w5_send_peer_create(void)
+{
+	uint8_t *m = wp_w5_cmd_new(0x6001);
+	uint32_t at = wp_w5_tlv(m, 4, 0x61, 16);
+
+	at = wp_w5_u32_put(m, at, WP_W5_VDEV);
+	at = wp_w5_mac_put(m, at, wj.ap.bssid);
+	wp_w5_cmd_push(wp_w5_u32_put(m, at, 0));
+}
+
+static void
+wp_w5_send_peer_delete(void)
+{
+	uint8_t *m = wp_w5_cmd_new(0x6002);
+	uint32_t at = wp_w5_tlv(m, 4, 0x62, 12);
+
+	at = wp_w5_u32_put(m, at, WP_W5_VDEV);
+	wp_w5_cmd_push(wp_w5_mac_put(m, at, wj.ap.bssid));
+}
+
+static void
+wp_w5_send_mgmt(const uint8_t *f, uint32_t n)
+{
+	if (wj_mgmt_mem == NULL || n > WP_W5_MGMT_SLOT) {
+		return;
+	}
+	const unsigned int slot = wj_mgmt_next++ % WP_W5_MGMT_SLOTS;
+
+	memcpy(wj_mgmt_mem + (size_t)slot * WP_W5_MGMT_SLOT, f, n);
+	wp_dsb();
+	const uint32_t iova = wj_mgmt_iova + slot * WP_W5_MGMT_SLOT;
+	uint32_t inline_bytes = n < 64 ? n : 64;
+
+	inline_bytes = (inline_bytes + 3u) & ~3u;
+	uint8_t *m = wp_w5_cmd_new(0x7008);
+	uint32_t at = wp_w5_tlv(m, 4, 0x1a6, 28);
+
+	at = wp_w5_u32_put(m, at, WP_W5_VDEV);
+	at = wp_w5_u32_put(m, at, slot);
+	at = wp_w5_u32_put(m, at, 0);
+	{
+		uint64_t pa = iova;
+
+		memcpy(m + at, &pa, 8);
+	}
+	at += 8;
+	at = wp_w5_u32_put(m, at, n);
+	at = wp_w5_u32_put(m, at, inline_bytes);
+	if (at + 4u + inline_bytes > sizeof(wj_cmd[0].m)) {
+		return;
+	}
+	at = wp_w5_tlv(m, at, 0x11, (uint16_t)inline_bytes);
+	memcpy(m + at, f, n < inline_bytes ? n : inline_bytes);
+	wp_w5_cmd_push(at + inline_bytes);
+	wj.mgmt_tx++;
+	wj.tx_ms = 0;
+}
+
+static const uint8_t *
+wp_w5_ie(uint8_t id)
+{
+	const uint8_t *e = wj.ap.ie;
+
+	for (uint32_t at = 0; at + 2u <= wj.ap.ie_len &&
+	    at + 2u + e[at + 1] <= wj.ap.ie_len; at += 2u + e[at + 1]) {
+		if (e[at] == id) {
+			return e + at;
+		}
+	}
+	return NULL;
+}
+
+static int
+wp_w5_has_wmm(void)
+{
+	const uint8_t *e = wj.ap.ie;
+
+	for (uint32_t at = 0; at + 2u <= wj.ap.ie_len &&
+	    at + 2u + e[at + 1] <= wj.ap.ie_len; at += 2u + e[at + 1]) {
+		if (e[at] == 221 && e[at + 1] >= 5 && e[at + 2] == 0 &&
+		    e[at + 3] == 0x50 && e[at + 4] == 0xf2 &&
+		    e[at + 5] == 2) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+#define WP_W5_HT_CAP 0x19efu
+#define WP_W5_VHT_CAP (0x739139b2u & ~(1u << 11 | 1u << 12 | 7u << 13 | 7u << 16 | 1u << 19 | 1u << 20))
+
+static void
+wp_w5_channel_plan(void)
+{
+	const uint8_t *htop = wp_w5_ie(61), *vhtop = wp_w5_ie(192);
+	const uint32_t f = wj.ap.freq_mhz;
+	const int five = f >= 4900;
+
+	wj.ht = wp_w5_ie(45) != NULL;
+	wj.vht = five && wj.ht && wp_w5_ie(191) != NULL;
+	wj.width = 20;
+	wj.center_mhz = f;
+	const uint32_t chan = five ? (f - 5000u) / 5u : 0;
+
+	if (wj.ht && htop && htop[1] >= 2 && (htop[3] & 4) &&
+	    (htop[3] & 3)) {
+		wj.width = 40;
+		wj.center_mhz = (htop[3] & 3) == 1 ? f + 10u : f - 10u;
+	}
+	if (wj.vht && vhtop && vhtop[1] >= 3 && vhtop[2] >= 1 &&
+	    wj.width == 40) {
+		static const uint8_t centres[] = {
+			42, 58, 106, 122, 138, 155
+		};
+
+		for (unsigned int i = 0; i < sizeof(centres); i++) {
+			if (chan + 6u >= centres[i] &&
+			    chan <= centres[i] + 6u) {
+				wj.width = 80;
+				wj.center_mhz =
+				    5000u + 5u * centres[i];
+			}
+		}
+	}
+	if (!five) {
+		wj.mode = !wj.ht ? 1u : wj.width == 40 ? 7u : 5u;
+	} else {
+		wj.mode = !wj.ht ? 0u : wj.width == 80 ? 10u :
+		    wj.width == 40 ? (wj.vht ? 9u : 6u) :
+		    (wj.vht ? 8u : 4u);
+	}
+}
+
+static int
+wp_w5_rsn_prepare(const uint8_t *e)
+{
+	static const uint8_t oui[3] = { 0x00, 0x0f, 0xac };
+
+	if (e == NULL || e[1] < 18) {
+		return -1;
+	}
+	const uint8_t *p = e + 2, *end = e + 2 + e[1];
+
+	p += 2;
+	if (memcmp(p, oui, 3) != 0 || p[3] != 4) {
+		return -1;
+	}
+	p += 4;
+	unsigned int n = (unsigned int)(p[0] | p[1] << 8), found = 0;
+
+	p += 2;
+	if (end - p < (long)(4u * n + 2u)) {
+		return -1;
+	}
+	for (unsigned int i = 0; i < n; i++, p += 4) {
+		if (memcmp(p, oui, 3) == 0 && p[3] == 4) {
+			found = 1;
+		}
+	}
+	if (!found) {
+		return -1;
+	}
+	n = (unsigned int)(p[0] | p[1] << 8);
+	found = 0;
+	p += 2;
+	if (end - p < (long)(4u * n)) {
+		return -1;
+	}
+	for (unsigned int i = 0; i < n; i++, p += 4) {
+		if (memcmp(p, oui, 3) == 0 && p[3] == 2) {
+			found = 1;
+		}
+	}
+	if (!found) {
+		return -1;
+	}
+	if (end - p >= 2 && (p[0] & 0x40)) {
+		return -1;
+	}
+	static const uint8_t rsn[22] = {
+		48, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f,
+		0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 2, 0, 0
+	};
+
+	memcpy(wj.rsn, rsn, sizeof(rsn));
+	return 0;
+}
+
+static void
+wp_w5_mgmt_header(uint8_t *f, uint8_t type)
+{
+	memset(f, 0, 24);
+	f[0] = type;
+	memcpy(f + 4, wj.ap.bssid, 6);
+	memcpy(f + 10, wp_w4.mac, 6);
+	memcpy(f + 16, wj.ap.bssid, 6);
+	const uint16_t seq = (uint16_t)(wj.seq++ << 4);
+
+	memcpy(f + 22, &seq, 2);
+}
+
+static void
+wp_w5_send_auth(void)
+{
+	uint8_t f[30];
+
+	wp_w5_mgmt_header(f, 0xb0);
+	memset(f + 24, 0, 6);
+	f[26] = 1;
+	wp_w5_send_mgmt(f, sizeof(f));
+}
+
+static void
+wp_w5_send_assoc(void)
+{
+	static uint8_t f[600];
+
+	wp_w5_mgmt_header(f, 0x00);
+	const uint16_t apcap = wj.ap.caps;
+	const int five = wj.ap.freq_mhz >= 4900;
+	const uint16_t cap = (uint16_t)(1u |
+	    (wj.secure ? 0x10u : 0) | (apcap & 0x20u) |
+	    (!five ? (apcap & 0x400u) : 0) |
+	    (five ? (apcap & 0x100u) : 0));
+
+	f[24] = (uint8_t)cap;
+	f[25] = (uint8_t)(cap >> 8);
+	f[26] = 10;
+	f[27] = 0;
+	uint32_t at = 28;
+
+	f[at++] = 0;
+	f[at++] = wj.ssid_len;
+	memcpy(f + at, wj.ssid, wj.ssid_len);
+	at += wj.ssid_len;
+	uint8_t rates[16], nr = 0;
+
+	for (unsigned int pass = 0; pass < 2; pass++) {
+		const uint8_t *e = wp_w5_ie(pass ? 50 : 1);
+
+		for (unsigned int i = 0; e && i < e[1] &&
+		    nr < sizeof(rates); i++) {
+			const uint8_t r = e[2 + i] & 0x7f;
+
+			if (r == 2 || r == 4 || r == 11 || r == 22) {
+				if (!five) {
+					rates[nr++] = r;
+				}
+			} else if (r == 12 || r == 18 || r == 24 ||
+			    r == 36 || r == 48 || r == 72 || r == 96 ||
+			    r == 108) {
+				rates[nr++] = r;
+			}
+		}
+	}
+	const uint8_t first = nr < 8 ? nr : 8;
+
+	f[at++] = 1;
+	f[at++] = first;
+	memcpy(f + at, rates, first);
+	at += first;
+	if (nr > 8) {
+		f[at++] = 50;
+		f[at++] = (uint8_t)(nr - 8u);
+		memcpy(f + at, rates + 8, nr - 8u);
+		at += nr - 8u;
+	}
+	if (cap & 0x100u) {
+		static const uint8_t power[4] = { 33, 2, 0, 20 };
+		static const uint8_t channels[10] = {
+			36, 8, 36, 4, 52, 4, 100, 12, 149, 5
+		};
+
+		memcpy(f + at, power, sizeof(power));
+		at += sizeof(power);
+		memcpy(f + at, channels, sizeof(channels));
+		at += sizeof(channels);
+	}
+	if (wj.secure) {
+		memcpy(f + at, wj.rsn, sizeof(wj.rsn));
+		at += sizeof(wj.rsn);
+	}
+	if (wj.ht) {
+		const uint16_t ht = wj.width >= 40 ? WP_W5_HT_CAP :
+		    WP_W5_HT_CAP & ~0x42u;
+
+		f[at++] = 45;
+		f[at++] = 26;
+		memset(f + at, 0, 26);
+		f[at] = (uint8_t)ht;
+		f[at + 1] = (uint8_t)(ht >> 8);
+		f[at + 2] = 0x1b;
+		f[at + 3] = f[at + 4] = 0xff;
+		f[at + 15] = 1;
+		at += 26;
+	}
+	if (wj.vht) {
+		const uint32_t vht = WP_W5_VHT_CAP;
+
+		f[at++] = 191;
+		f[at++] = 12;
+		memcpy(f + at, &vht, 4);
+		f[at + 4] = 0xfa;
+		f[at + 5] = 0xff;
+		f[at + 6] = f[at + 7] = 0;
+		f[at + 8] = 0xfa;
+		f[at + 9] = 0xff;
+		f[at + 10] = f[at + 11] = 0;
+		at += 12;
+	}
+	if (wj.wmm) {
+		static const uint8_t wmm[9] = {
+			221, 7, 0x00, 0x50, 0xf2, 2, 0, 1, 0
+		};
+
+		memcpy(f + at, wmm, sizeof(wmm));
+		at += sizeof(wmm);
+	}
+	wp_w5_send_mgmt(f, at);
+}
+
+static void
+wp_w5_send_peer_assoc(void)
+{
+	uint32_t flags = 1u, rate_caps = 0, max_mpdu = 0, density = 0,
+	    nss = 1, ht_caps = 0, vht_caps = 0, vht_rx = 0, vht_tx = 0,
+	    vht_rx_max = 0, vht_tx_max = 0;
+	const int five = wj.ap.freq_mhz >= 4900;
+
+	if (wj.secure) {
+		flags |= 4u;
+	}
+	if (wj.wmm) {
+		flags |= 2u;
+	}
+	uint8_t legacy[16], ht_rates[16], nl = 0, nh = 0;
+
+	for (unsigned int pass = 0; pass < 2; pass++) {
+		const uint8_t *e = wp_w5_ie(pass ? 50 : 1);
+
+		for (unsigned int i = 0; e && i < e[1] && nl < 12; i++) {
+			const uint8_t r = e[2 + i] & 0x7f;
+			const int cck = r == 2 || r == 4 || r == 11 ||
+			    r == 22;
+
+			if (cck && five) {
+				continue;
+			}
+			if (cck || r == 12 || r == 18 || r == 24 ||
+			    r == 36 || r == 48 || r == 72 || r == 96 ||
+			    r == 108) {
+				legacy[nl++] = cck ? (r | 0x80) : r;
+			}
+		}
+	}
+	const uint8_t *ht = wp_w5_ie(45);
+
+	if (wj.ht && ht && ht[1] >= 26) {
+		uint32_t cap = (uint32_t)(ht[2] | ht[3] << 8);
+
+		if (wj.width < 40) {
+			cap &= ~0x42u;
+		}
+		const uint8_t ampdu = ht[4];
+
+		flags |= 0x1000u;
+		rate_caps |= 8u;
+		max_mpdu = (1u << (13u + (ampdu & 3u))) - 1u;
+		const uint8_t d = (ampdu >> 2) & 7u;
+
+		density = d == 0 ? 0u : d <= 3 ? 1u : d == 4 ? 2u :
+		    d == 5 ? 4u : d == 6 ? 8u : 16u;
+		if (cap & 1u) {
+			flags |= 0x10000u;
+		}
+		if (wj.width >= 40) {
+			flags |= 0x2000u;
+			rate_caps |= 2u;
+		}
+		if ((cap & 0x20u) || (cap & 0x40u)) {
+			rate_caps |= 4u;
+		}
+		if (cap & 0x80u) {
+			rate_caps |= 0x20u;
+			flags |= 0x8000u;
+		}
+		if (cap & 0x300u) {
+			rate_caps |= ((cap >> 8) & 3u) << 6;
+			flags |= 0x8000u;
+		}
+		const uint8_t m0 = ht[5], m1 = ht[6];
+
+		if (m1) {
+			rate_caps |= 1u;
+		}
+		for (unsigned int i = 0; i < 16; i++) {
+			if (((i < 8 ? m0 : m1) >> (i % 8)) & 1u) {
+				ht_rates[nh++] = (uint8_t)i;
+				nss = i / 8u + 1u;
+			}
+		}
+		if (!nh) {
+			for (nh = 0; nh < 8; nh++) {
+				ht_rates[nh] = nh;
+			}
+		}
+		ht_caps = cap;
+	}
+	const uint8_t *vht = wp_w5_ie(191);
+
+	if (wj.vht && vht && vht[1] >= 12) {
+		memcpy(&vht_caps, vht + 2, 4);
+		vht_caps &= ~(1u << 11 | 1u << 12 | 7u << 13 |
+		    7u << 16 | 1u << 19 | 1u << 20);
+		flags |= 0x2000000u;
+		const uint32_t factor = (vht_caps >> 23) & 7u;
+		const uint32_t mpdu = (1u << (13u + factor)) - 1u;
+
+		if (mpdu > max_mpdu) {
+			max_mpdu = mpdu;
+		}
+		if (wj.width == 80) {
+			flags |= 0x4000000u;
+		}
+		vht_rx = (uint32_t)(vht[6] | vht[7] << 8);
+		vht_rx_max = (uint32_t)(vht[8] | vht[9] << 8);
+		vht_tx = (uint32_t)(vht[10] | vht[11] << 8);
+		vht_tx_max = (uint32_t)(vht[12] | vht[13] << 8);
+		vht_rx |= 0xfff0u;
+		vht_tx |= 0xfff0u;
+		unsigned int streams = 0;
+
+		for (unsigned int i = 0; i < 2; i++) {
+			if (((vht_rx >> (2 * i)) & 3u) != 3u) {
+				streams = i + 1u;
+			}
+		}
+		if (streams) {
+			nss = streams;
+		}
+	}
+	if (nss > 2) {
+		nss = 2;
+	}
+	uint32_t phy = wj.mode;
+	uint8_t *m = wp_w5_cmd_new(0x6005);
+	uint32_t at = wp_w5_tlv(m, 4, 0x65, 76);
+
+	at = wp_w5_mac_put(m, at, wj.ap.bssid);
+	at = wp_w5_u32_put(m, at, WP_W5_VDEV);
+	at = wp_w5_u32_put(m, at, 1);
+	at = wp_w5_u32_put(m, at, wj.aid);
+	at = wp_w5_u32_put(m, at, flags);
+	at = wp_w5_u32_put(m, at, wj.ap.caps);
+	at = wp_w5_u32_put(m, at, 10);
+	at = wp_w5_u32_put(m, at, ht_caps);
+	at = wp_w5_u32_put(m, at, max_mpdu);
+	at = wp_w5_u32_put(m, at, density);
+	at = wp_w5_u32_put(m, at, rate_caps);
+	at = wp_w5_u32_put(m, at, nss);
+	at = wp_w5_u32_put(m, at, vht_caps);
+	at = wp_w5_u32_put(m, at, phy);
+	at += 8;
+	at = wp_w5_u32_put(m, at, nl);
+	at = wp_w5_u32_put(m, at, nh);
+	const uint32_t lr = (nl + 3u) & ~3u, hr = (nh + 3u) & ~3u;
+
+	at = wp_w5_tlv(m, at, 0x11, (uint16_t)lr);
+	memcpy(m + at, legacy, nl);
+	at += lr;
+	at = wp_w5_tlv(m, at, 0x11, (uint16_t)hr);
+	memcpy(m + at, ht_rates, nh);
+	at += hr;
+	at = wp_w5_tlv(m, at, 0x66, 16);
+	at = wp_w5_u32_put(m, at, vht_rx_max);
+	at = wp_w5_u32_put(m, at, vht_rx);
+	at = wp_w5_u32_put(m, at, vht_tx_max);
+	at = wp_w5_u32_put(m, at, vht_tx);
+	wp_w5_cmd_push(at);
+	if (wj.ht && ht) {
+		static const uint8_t smps[4] = { 1, 2, 0, 0 };
+
+		wp_w5_peer_param(1, smps[(ht_caps >> 2) & 3u]);
+	}
+	WP_W5_TRACE("join: peer assoc flags 0x%x caps 0x%x mode %u "
+	    "streams %u rates %u/%u ht 0x%x vht 0x%x mpdu %u density %u",
+	    flags, rate_caps, phy, nss, nl, nh, ht_caps, vht_caps,
+	    max_mpdu, density);
+}
+
+static void
+wp_w5_send_vdev_up(void)
+{
+	uint8_t *m = wp_w5_cmd_new(0x5005);
+	uint32_t at = wp_w5_tlv(m, 4, 0x5c, 16);
+
+	at = wp_w5_u32_put(m, at, WP_W5_VDEV);
+	at = wp_w5_u32_put(m, at, wj.aid);
+	wp_w5_cmd_push(wp_w5_mac_put(m, at, wj.ap.bssid));
+}
+
+static void
+wp_w5_send_key(int pairwise, unsigned int index, const uint8_t key[16])
+{
+	uint8_t *m = wp_w5_cmd_new(0x5009);
+	uint32_t at = wp_w5_tlv(m, 4, 0x60, 92);
+
+	at = wp_w5_u32_put(m, at, WP_W5_VDEV);
+	at = wp_w5_mac_put(m, at, wj.ap.bssid);
+	at = wp_w5_u32_put(m, at, index);
+	at = wp_w5_u32_put(m, at, pairwise ? 0u : 1u);
+	at = wp_w5_u32_put(m, at, 4);
+	at += 8 + 8 + 8 + 16 + 16;
+	at = wp_w5_u32_put(m, at, 16);
+	at = wp_w5_u32_put(m, at, 0);
+	at = wp_w5_u32_put(m, at, 0);
+	at = wp_w5_tlv(m, at, 0x11, 16);
+	memcpy(m + at, key, 16);
+	wp_w5_cmd_push(at + 16);
+}
+
+/* ---- data: native Wi-Fi format through HTT ---- */
+static void
+wp_w5_tx_reset(void)
+{
+	if (ws_lock != NULL) {
+		lck_mtx_lock(ws_lock);
+	}
+	wj_tx_free_n = 0;
+	for (unsigned int i = 0; i < WP_W5_TX_SLOTS; i++) {
+		wj_tx_free[wj_tx_free_n++] =
+		    (uint16_t)(WP_W5_TX_SLOTS - 1u - i);
+		wj_tx_busy[i] = 0;
+	}
+	wj_tx_head = wj_tx_tail = 0;
+	if (ws_lock != NULL) {
+		lck_mtx_unlock(ws_lock);
+	}
+}
+
+static int
+wp_w5_tx_put(const uint8_t *da, const uint8_t *type, const uint8_t *body,
+    uint32_t n, int eapol)
+{
+	if (n + 32u > WP_W5_TX_SLOT || wj_tx_mem == NULL ||
+	    ws_lock == NULL) {
+		return -1;
+	}
+	lck_mtx_lock(ws_lock);
+	if (wj_tx_free_n == 0u) {
+		wj.tx_full++;
+		lck_mtx_unlock(ws_lock);
+		return -2;
+	}
+	const uint16_t slot = wj_tx_free[--wj_tx_free_n];
+
+	wj_tx_busy[slot] = 1;
+	uint8_t *f = wj_tx_mem + (size_t)slot * WP_W5_TX_SLOT;
+	uint8_t h[32];
+
+	memset(h, 0, sizeof(h));
+	h[0] = 0x08;
+	h[1] = (uint8_t)(0x01u | (wj.keyed ? 0x40u : 0));
+	memcpy(h + 4, wj.ap.bssid, 6);
+	memcpy(h + 10, wp_w4.mac, 6);
+	memcpy(h + 16, da, 6);
+	h[24] = h[25] = 0xaa;
+	h[26] = 3;
+	h[30] = type[0];
+	h[31] = type[1];
+	memcpy(f, h, sizeof(h));
+	memcpy(f + sizeof(h), body, n);
+	wj_tx_len[slot] = (uint16_t)(n + sizeof(h));
+	wj_tx_flag[slot] = (uint8_t)(eapol ? 1u : 0);
+	wj_tx_q[wj_tx_tail % WP_W5_TX_SLOTS] = slot;
+	wj_tx_tail++;
+	wj.tx_frames++;
+	if (eapol) {
+		wj.m4_slot = slot;
+	}
+	lck_mtx_unlock(ws_lock);
+	return 0;
+}
+
+static int
+wp_w5_tx_send(uint16_t slot)
+{
+	if (slot >= WP_W5_TX_SLOTS || wp_w4.htc_htt < 0) {
+		return -1;
+	}
+	const uint32_t len = wj_tx_len[slot];
+	const uint32_t pa = wj_tx_iova +
+	    (uint32_t)slot * WP_W5_TX_SLOT;
+	const uint64_t desc = (uint64_t)(wp_w4.htt_frag_iova +
+	    (uint32_t)slot * WP_W5_FRAG_DESC);
+	uint32_t prefetch = len < 50u ? len : 50u;
+
+	prefetch = (prefetch + 3u) & ~3u;
+	uint8_t ext[WP_W5_FRAG_DESC];
+
+	memset(ext, 0, sizeof(ext));
+	const uint32_t lo = pa;
+	const uint16_t hi = 0, fl = (uint16_t)len;
+
+	memcpy(ext + 24, &lo, 4);
+	memcpy(ext + 28, &hi, 2);
+	memcpy(ext + 30, &fl, 2);
+	memcpy(wp_w4.htt_frag +
+	    (size_t)slot * WP_W5_FRAG_DESC, ext, sizeof(ext));
+	wp_dsb();
+	uint8_t h[28];
+
+	memset(h, 0, sizeof(h));
+	const int eapol = wj_tx_flag[slot] != 0;
+	const uint8_t tid = !wj.wmm ? 16u : eapol ? 7u : 0u;
+	const uint16_t htc = (uint16_t)(20u + prefetch);
+	const uint16_t flags1 = (uint16_t)(tid << 6 | 1u << 11);
+	const uint16_t id = slot;
+	const uint16_t peer = 0xffff, freq = 0;
+
+	h[0] = (uint8_t)wp_w4.htc_htt;
+	memcpy(h + 2, &htc, 2);
+	h[8] = 1;
+	h[9] = (uint8_t)(1u | 1u << 5 |
+	    (eapol && !wj.keyed ? 4u : 0));
+	memcpy(h + 10, &flags1, 2);
+	memcpy(h + 12, &fl, 2);
+	memcpy(h + 14, &id, 2);
+	memcpy(h + 16, &desc, 8);
+	memcpy(h + 24, &peer, 2);
+	memcpy(h + 26, &freq, 2);
+	return wp_w5_ce_send_gather(
+	    (unsigned int)wp_w4.ep[wp_w4.htc_htt].ul, h, sizeof(h), pa,
+	    prefetch);
+}
+
+static void
+wp_w5_tx_drain(void)
+{
+	for (;;) {
+		if (ws_lock != NULL) {
+			lck_mtx_lock(ws_lock);
+		}
+		if (wj_tx_head == wj_tx_tail) {
+			if (ws_lock != NULL) {
+				lck_mtx_unlock(ws_lock);
+			}
+			return;
+		}
+		const uint16_t slot = wj_tx_q[wj_tx_head % WP_W5_TX_SLOTS];
+
+		if (ws_lock != NULL) {
+			lck_mtx_unlock(ws_lock);
+		}
+		if (wp_w5_tx_send(slot) != 0) {
+			return;
+		}
+		if (ws_lock != NULL) {
+			lck_mtx_lock(ws_lock);
+		}
+		wj_tx_head++;
+		if (ws_lock != NULL) {
+			lck_mtx_unlock(ws_lock);
+		}
+	}
+}
+
+static void
+wp_w5_tx_compl(const uint8_t *p, uint32_t n)
+{
+	if (n < 4u) {
+		return;
+	}
+	const uint8_t status = p[1] & 7u, count = p[2];
+
+	for (unsigned int i = 0; i < count && 4u + 2u * i + 2u <= n;
+	    i++) {
+		const uint16_t slot =
+		    (uint16_t)(p[4 + 2 * i] | p[5 + 2 * i] << 8);
+
+		if (slot >= WP_W5_TX_SLOTS) {
+			continue;
+		}
+		if (status == 0) {
+			wj.tx_acked++;
+		} else if (status == 2) {
+			wj.tx_noack++;
+		} else {
+			wj.tx_discard++;
+		}
+		if (ws_lock != NULL) {
+			lck_mtx_lock(ws_lock);
+		}
+		if (wj_tx_busy[slot]) {
+			wj_tx_busy[slot] = 0;
+			wj_tx_free[wj_tx_free_n++] = slot;
+		}
+		if (ws_lock != NULL) {
+			lck_mtx_unlock(ws_lock);
+		}
+		if (wj.state == WJ_M4 && slot == wj.m4_slot) {
+			wj.m4_acked = status == 0 ? 1 : 2;
+		}
+	}
+}
+
+static void
+wp_w5_eapol(const uint8_t *e, uint32_t n);
+
+static void
+wp_w5_classify(struct wp_w5_class *c, const uint8_t *e, uint32_t n)
+{
+	if (e[0] & 1) {
+		c->group++;
+	} else if (memcmp(e, wp_w4.mac, 6) == 0) {
+		c->to_me++;
+	} else {
+		c->to_other++;
+	}
+	if (memcmp(e + 6, wp_w4.mac, 6) != 0) {
+		c->sa_other++;
+	}
+	const uint32_t type = (uint32_t)e[12] << 8 | e[13];
+
+	if (type == 0x0806) {
+		c->arp++;
+		if (n >= 22u && e[20] == 0 && e[21] == 1) {
+			c->arp_request++;
+		}
+		if (n >= 22u && e[20] == 0 && e[21] == 2) {
+			c->arp_reply++;
+		}
+	} else if (type == 0x86dd) {
+		c->ip6++;
+	} else if (type != 0x0800) {
+		c->other++;
+	} else {
+		c->ip4++;
+		if (n < 34u) {
+			return;
+		}
+		const uint32_t udp = 14u + (e[14] & 15u) * 4u;
+
+		if (e[23] == 1) {
+			c->icmp++;
+		} else if (e[23] == 6) {
+			c->tcp++;
+		} else if (e[23] == 17 && n >= udp + 8u) {
+			const uint32_t from = (uint32_t)e[udp] << 8 |
+			    e[udp + 1];
+			const uint32_t to = (uint32_t)e[udp + 2] << 8 |
+			    e[udp + 3];
+
+			if ((from == 67 || from == 68) &&
+			    (to == 67 || to == 68)) {
+				unsigned int kind = 0;
+
+				for (uint32_t at = udp + 8u + 240u;
+				    at + 2u < n && e[at] != 255;) {
+					if (!e[at]) {
+						at++;
+						continue;
+					}
+					if (e[at] == 53) {
+						kind = e[at + 2];
+						break;
+					}
+					at += 2u + e[at + 1];
+				}
+				c->dhcp[kind < 9 ? kind : 0]++;
+				if (kind == 5) {
+					wj_ack_count = 0;
+					wj_ack_bytes = n;
+					for (uint32_t at = udp + 8u + 240u;
+					    at + 1u < n && e[at] != 255;) {
+						if (!e[at]) {
+							at++;
+							continue;
+						}
+						if (wj_ack_count <
+						    sizeof(wj_ack_options)) {
+							wj_ack_options[
+							    wj_ack_count++] =
+							    e[at];
+						}
+						at += 2u + e[at + 1];
+					}
+				}
+			}
+		}
+	}
+}
+
+static void
+wr_msdu(uint8_t *buf, uint32_t len)
+{
+	static uint8_t frame[WP_W5_RX_BUF];
+	uint32_t attention, start;
+
+	memcpy(&attention, buf + 4, 4);
+	memcpy(&start, buf + 36, 4);
+	const uint32_t decap = (start >> 8) & 3u;
+
+	if (!(attention & (1u << 31))) {
+		wj.rx_undone++;
+		return;
+	}
+	if (attention & (1u << 28 | 1u << 29 | 1u << 30 |
+	    1u << 16 | 1u << 17 | 1u << 27)) {
+		wj.rx_bad++;
+		return;
+	}
+	if (len < 14u || len > WP_W5_RX_BUF - 360u ||
+	    wj.state < WJ_KEYS || wj.state > WJ_UP) {
+		wj.rx_bad++;
+		return;
+	}
+	memcpy(frame, buf + 360, len);
+	uint8_t *eth;
+	uint32_t bytes;
+
+	if (decap == 1) {
+		if (len < 32u || frame[24] != 0xaa ||
+		    frame[25] != 0xaa || frame[26] != 3) {
+			wj.rx_bad++;
+			return;
+		}
+		uint8_t da[6], sa[6];
+
+		memcpy(da, frame + 4, 6);
+		memcpy(sa, frame + 16, 6);
+		eth = frame + 32 - 14;
+		bytes = len - 32u + 14u;
+		memmove(eth + 12, frame + 30, 2);
+		memcpy(eth, da, 6);
+		memcpy(eth + 6, sa, 6);
+	} else if (decap == 2) {
+		eth = frame;
+		bytes = len;
+	} else {
+		wj.rx_bad++;
+		return;
+	}
+	wj.rx_frames++;
+	wj.rx_bytes += bytes;
+	if (eth[12] == 0x88 && eth[13] == 0x8e) {
+		wj.rx_eapol++;
+		wp_w5_eapol(eth + 14, bytes - 14u);
+		return;
+	}
+	if (wj.state == WJ_UP) {
+		wp_w5_classify(&wj_rxc, eth, bytes);
+	}
+	if (wj.state == WJ_UP && ws_events && ws_events->rx) {
+		ws_events->rx(eth, bytes);
+	}
+}
+
+static void
+wr_post(uint32_t iova)
+{
+	const uint32_t zero = 0;
+
+	if (iova < wp_w4.htt_buffers_iova ||
+	    iova >= wp_w4.htt_buffers_iova +
+	    WP_W5_RX_FILL * WP_W5_RX_BUF) {
+		return;
+	}
+	const uint32_t offset = iova - wp_w4.htt_buffers_iova;
+
+	memcpy(wp_w4.htt_buffers + offset + 4, &zero, 4);
+	memcpy(wp_w4.htt_ring + 8u * wr_alloc, &iova, 4);
+	{
+		const uint32_t high = 0;
+
+		memcpy(wp_w4.htt_ring + 8u * wr_alloc + 4, &high, 4);
+	}
+	wr_alloc = (wr_alloc + 1u) & (WP_W5_RX_RING - 1u);
+	wp_dsb();
+	memcpy(wp_w4.htt_index, &wr_alloc, 4);
+}
+
+static void
+wr_in_ord(const uint8_t *p, uint32_t n)
+{
+	wj.rx_in_ord++;
+	if (n < 8u) {
+		return;
+	}
+	const uint32_t count = (uint32_t)(p[6] | p[7] << 8);
+	const int skip = (p[1] & 0x60u) != 0;
+
+	for (uint32_t i = 0; i < count && 8u + 12u * (i + 1u) <= n;
+	    i++) {
+		uint64_t pa64;
+		uint16_t len;
+
+		memcpy(&pa64, p + 8 + 12 * i, 8);
+		memcpy(&len, p + 16 + 12 * i, 2);
+		const uint32_t pa = (uint32_t)pa64;
+
+		if (pa64 >> 32 ||
+		    pa < wp_w4.htt_buffers_iova ||
+		    pa >= wp_w4.htt_buffers_iova +
+		    WP_W5_RX_FILL * WP_W5_RX_BUF ||
+		    ((pa - wp_w4.htt_buffers_iova) % WP_W5_RX_BUF) != 0u) {
+			wj.rx_bad++;
+			continue;
+		}
+		if (!skip) {
+			wr_msdu(wp_w4.htt_buffers +
+			    (pa - wp_w4.htt_buffers_iova), len);
+		}
+		wr_post(pa);
+	}
+}
+
+static void
+wr_rx_ind(const uint8_t *p, uint32_t n)
+{
+	wj.rx_ind++;
+	if (n < 48u) {
+		return;
+	}
+	uint32_t info1;
+
+	memcpy(&info1, p + 4, 4);
+	const uint32_t ranges = info1 >> 24;
+	const uint32_t fw = ((uint32_t)(p[44] | p[45] << 8) + 3u) &
+	    ~3u;
+	const uint8_t *r = p + 48 + fw;
+
+	if (48u + fw + 4u * ranges > n) {
+		return;
+	}
+	for (uint32_t i = 0; i < ranges; i++, r += 4) {
+		for (uint32_t m = 0; m < r[0]; m++) {
+			for (unsigned int guard = 0; guard < 64; guard++) {
+				uint64_t pa64;
+
+				memcpy(&pa64,
+				    wp_w4.htt_ring + 8u * wr_read, 8);
+				wr_read = (wr_read + 1u) &
+				    (WP_W5_RX_RING - 1u);
+				const uint32_t pa = (uint32_t)pa64;
+
+				if (pa64 >> 32 ||
+				    pa < wp_w4.htt_buffers_iova ||
+				    pa >= wp_w4.htt_buffers_iova +
+				    WP_W5_RX_FILL * WP_W5_RX_BUF) {
+					return;
+				}
+				uint8_t *buf = wp_w4.htt_buffers +
+				    (pa - wp_w4.htt_buffers_iova);
+				uint32_t start, end;
+
+				memcpy(&start, buf + 28, 4);
+				memcpy(&end, buf + 64, 4);
+				if (r[1] == 1) {
+					wr_msdu(buf, start & 0x3fffu);
+				}
+				wr_post(pa);
+				if (end & (1u << 15)) {
+					break;
+				}
+			}
+		}
+	}
+}
+
+static void
+wp_w5_htt_message(const uint8_t *p, uint32_t n)
+{
+	if (n == 0u) {
+		return;
+	}
+	switch (p[0]) {
+	case 1:
+		wr_rx_ind(p, n);
+		break;
+	case 3:
+	case 4:
+		{
+			if (p[0] == 3 && n >= 10 &&
+			    memcmp(p + 4, wj.ap.bssid, 6) == 0) {
+				wj.peer_mapped = 1;
+				wj.peer_id =
+				    (uint16_t)(p[2] | p[3] << 8);
+			} else if (p[0] == 4 && n >= 4 &&
+			    (uint16_t)(p[2] | p[3] << 8) ==
+			    wj.peer_id) {
+				wj.peer_unmapped = 1;
+			}
+		}
+		break;
+	case 7:
+		wp_w5_tx_compl(p, n);
+		break;
+	case 0x12:
+		wr_in_ord(p, n);
+		break;
+	default:
+		break;
+	}
+}
+
+/* ---- the four-way handshake ---- */
+#define WK_FIXED 99u
+static uint16_t
+wk_be16(const uint8_t *p)
+{
+	return (uint16_t)(p[0] << 8 | p[1]);
+}
+
+static void
+wk_reply(uint16_t info, const uint8_t *replay, const uint8_t *nonce,
+    const uint8_t *data, uint16_t data_len)
+{
+	static uint8_t f[WK_FIXED + 64];
+	const uint16_t body = (uint16_t)(WK_FIXED - 4u + data_len);
+
+	memset(f, 0, sizeof(f));
+	f[0] = wj.eapol_ver;
+	f[1] = 3;
+	f[2] = (uint8_t)(body >> 8);
+	f[3] = (uint8_t)body;
+	f[4] = 2;
+	f[5] = (uint8_t)(info >> 8);
+	f[6] = (uint8_t)info;
+	memcpy(f + 9, replay, 8);
+	if (nonce) {
+		memcpy(f + 17, nonce, 32);
+	}
+	f[97] = (uint8_t)(data_len >> 8);
+	f[98] = (uint8_t)data_len;
+	if (data_len) {
+		memcpy(f + 99, data, data_len);
+	}
+	uint8_t digest[20];
+
+	wk_hmac(wj.ptk, 16, f, WK_FIXED + data_len, digest);
+	memcpy(f + 81, digest, 16);
+	static const uint8_t type[2] = { 0x88, 0x8e };
+
+	(void)wp_w5_tx_put(wj.ap.bssid, type, f, WK_FIXED + data_len, 1);
+}
+
+static void
+wk_derive(void)
+{
+	uint8_t d[76];
+	const int own_low = memcmp(wp_w4.mac, wj.ap.bssid, 6) < 0;
+	const int nonce_low = memcmp(wj.snonce, wj.anonce, 32) < 0;
+
+	memcpy(d, own_low ? wp_w4.mac : wj.ap.bssid, 6);
+	memcpy(d + 6, own_low ? wj.ap.bssid : wp_w4.mac, 6);
+	memcpy(d + 12, nonce_low ? wj.snonce : wj.anonce, 32);
+	memcpy(d + 44, nonce_low ? wj.anonce : wj.snonce, 32);
+	wk_prf(wj.pmk, 32, "Pairwise key expansion", d, sizeof(d),
+	    wj.ptk, sizeof(wj.ptk));
+}
+
+static void wp_w5_join_fail(int result);
+static void wp_w5_join_leave(void);
+static void wp_w5_publish(unsigned int state, int result);
+
+static void
+wp_w5_eapol(const uint8_t *e, uint32_t n)
+{
+	static uint8_t copy[512], plain[400];
+
+	if (!wj.secure || n < WK_FIXED || e[1] != 3 ||
+	    (e[4] != 2 && e[4] != 254)) {
+		return;
+	}
+	const uint32_t total = 4u + wk_be16(e + 2);
+
+	if (total < WK_FIXED || total > n || total > sizeof(copy)) {
+		return;
+	}
+	const uint16_t info = wk_be16(e + 5), data_len = wk_be16(e + 97);
+
+	if (WK_FIXED + (uint32_t)data_len > total) {
+		return;
+	}
+	if ((info & 7u) != 2u) {
+		WP_W5_TRACE("join: key descriptor version %u not handled",
+		    info & 7u);
+		return;
+	}
+	const int pairwise = (info & 0x0008u) != 0;
+	const int ack = (info & 0x0080u) != 0;
+	const int mic = (info & 0x0100u) != 0;
+
+	wj.eapol_ver = e[0];
+	if (pairwise && ack && !mic) {
+		memcpy(wj.anonce, e + 17, 32);
+		read_frandom(wj.snonce, sizeof(wj.snonce));
+		wk_derive();
+		wj.stage = 1;
+		wk_reply(0x010a, e + 9, wj.snonce, wj.rsn, sizeof(wj.rsn));
+		WP_W5_TRACE("join: message 1 heard, message 2 sent");
+		return;
+	}
+	if (!mic || !wj.stage) {
+		return;
+	}
+	memcpy(copy, e, total);
+	memset(copy + 81, 0, 16);
+	uint8_t digest[20];
+
+	wk_hmac(wj.ptk, 16, copy, total, digest);
+	if (memcmp(digest, e + 81, 16) != 0) {
+		WP_W5_TRACE("join: message MIC mismatch");
+		if (wj.state == WJ_KEYS && pairwise) {
+			wp_w5_join_fail(NW_RES_BAD_KEY);
+		}
+		return;
+	}
+	if (wj.have_replay && memcmp(e + 9, wj.replay, 8) < 0) {
+		return;
+	}
+	memcpy(wj.replay, e + 9, 8);
+	wj.have_replay = 1;
+	const uint8_t *kd = e + WK_FIXED;
+	uint32_t kn = data_len;
+
+	if (info & 0x1000u) {
+		if (data_len > sizeof(plain) + 8u ||
+		    wk_unwrap(wj.ptk + 16, e + WK_FIXED, data_len,
+		    plain) != 0) {
+			WP_W5_TRACE("join: key data did not unwrap");
+			return;
+		}
+		kd = plain;
+		kn = data_len - 8u;
+	}
+	const uint8_t *gtk = NULL;
+	uint32_t gtk_bytes = 0, gtk_id = 0;
+
+	for (uint32_t at = 0; at + 2u <= kn &&
+	    at + 2u + kd[at + 1] <= kn; at += 2u + kd[at + 1]) {
+		if (kd[at] == 0xdd && kd[at + 1] >= 6 &&
+		    kd[at + 2] == 0x00 && kd[at + 3] == 0x0f &&
+		    kd[at + 4] == 0xac && kd[at + 5] == 1) {
+			gtk_id = kd[at + 6] & 3u;
+			gtk = kd + at + 8;
+			gtk_bytes = kd[at + 1] - 6u;
+		}
+		if (!kd[at] && !kd[at + 1]) {
+			break;
+		}
+	}
+	if (pairwise && ack) {
+		if (memcmp(e + 17, wj.anonce, 32) != 0) {
+			return;
+		}
+		wk_reply(0x030a, e + 9, NULL, NULL, 0);
+		if (wj.state == WJ_KEYS) {
+			wj.gtk_len = gtk && gtk_bytes >= 16 ? 16 : 0;
+			wj.gtk_idx = (uint8_t)gtk_id;
+			if (wj.gtk_len) {
+				memcpy(wj.gtk, gtk, 16);
+			}
+			wj.m4_acked = 0;
+			wj.waited_ms = 0;
+			wj.state = WJ_M4;
+			WP_W5_TRACE("join: message 3 heard, message 4 sent");
+		}
+		return;
+	}
+	if (!pairwise && ack) {
+		if (gtk && gtk_bytes >= 16) {
+			wp_w5_send_key(0, gtk_id, gtk);
+		}
+		wk_reply(0x0302, e + 9, NULL, NULL, 0);
+		WP_W5_TRACE("join: group key updated");
+	}
+}
+
+/* ---- join sequence ---- */
+static void
+wp_w5_join_leave(void)
+{
+	wj.keyed = 0;
+	memset(wj.ptk, 0, sizeof(wj.ptk));
+	memset(wj.pmk, 0, sizeof(wj.pmk));
+	if (wj.up_on) {
+		wp_w5_vdev_id_cmd(0x5007, 0x5e);
+	}
+	wj.up_on = 0;
+	wj.waited_ms = 0;
+	wj.state = WJ_LEAVE_PEER;
+	if (wj.peer_on) {
+		wj.peer_unmapped = 0;
+		wp_w5_send_peer_delete();
+	}
+}
+
+static void
+wp_w5_join_fail(int result)
+{
+	WP_W5_TRACE("join: stopped state %u result %d tries %u",
+	    wj.state, result, wj.tries);
+	wp_w5_join_leave();
+	if (ws_events && ws_events->connect_done) {
+		ws_events->connect_done(result);
+	}
+}
+
+static void
+wp_w5_join_lost(int reason)
+{
+	WP_W5_TRACE("join: link lost reason %d", reason);
+	wp_w5_join_leave();
+	if (ws_events && ws_events->link_lost) {
+		ws_events->link_lost(reason);
+	}
+}
+
+static void
+wp_w5_join_mgmt(const uint8_t *f, uint32_t n)
+{
+	if (n < 24u || wj.state < WJ_AUTH || wj.state > WJ_UP ||
+	    memcmp(f + 10, wj.ap.bssid, 6) != 0) {
+		return;
+	}
+	const uint8_t type = f[0] & 0xfc;
+
+	if (type == 0xb0 && wj.state == WJ_AUTH && n >= 30u) {
+		const uint16_t transaction =
+		    (uint16_t)(f[26] | f[27] << 8);
+		const uint16_t status = (uint16_t)(f[28] | f[29] << 8);
+
+		if (transaction != 2) {
+			return;
+		}
+		if (status) {
+			WP_W5_TRACE("join: authentication refused status "
+			    "%u", status);
+			wp_w5_join_fail(NW_RES_REJECTED);
+			return;
+		}
+		WP_W5_TRACE("join: authenticated after %u tries",
+		    wj.tries + 1u);
+		wj.tries = 0;
+		wj.state = WJ_ASSOC;
+		wp_w5_publish(NW_STA_ASSOC, 0);
+		wp_w5_send_assoc();
+		return;
+	}
+	if ((type == 0x10 || type == 0x30) && wj.state == WJ_ASSOC &&
+	    n >= 30u) {
+		const uint16_t status = (uint16_t)(f[26] | f[27] << 8);
+
+		if (status) {
+			WP_W5_TRACE("join: association refused status %u",
+			    status);
+			wp_w5_join_fail(NW_RES_REJECTED);
+			return;
+		}
+		wj.aid = (uint16_t)((f[28] | f[29] << 8) & 0x3fffu);
+		WP_W5_TRACE("join: associated aid %u", wj.aid);
+		wp_w5_send_peer_assoc();
+		wp_w5_send_vdev_up();
+		wp_w5_peer_param(0xff, 1);
+		wj.up_on = 1;
+		wj.waited_ms = 0;
+		if (wj.secure) {
+			wj.state = WJ_KEYS;
+			wp_w5_publish(NW_STA_KEYS, 0);
+		} else {
+			wp_w5_peer_param(3, 1);
+			wj.state = WJ_UP;
+			wp_w5_publish(NW_STA_UP, 0);
+			if (ws_events && ws_events->connect_done) {
+				ws_events->connect_done(NW_RES_OK);
+			}
+		}
+		return;
+	}
+	if (type == 0xc0 || type == 0xa0) {
+		const uint16_t reason =
+		    n >= 26u ? (uint16_t)(f[24] | f[25] << 8) : 0;
+
+		WP_W5_TRACE("join: access point ended it frame 0x%x reason "
+		    "%u", type, reason);
+		if (wj.state == WJ_UP) {
+			wp_w5_join_lost(reason);
+		} else {
+			wp_w5_join_fail(NW_RES_REJECTED);
+		}
+	}
+}
+
+static void
+wp_w5_join_begin(void)
+{
+	static uint8_t once;
+	char pass[65];
+	uint8_t has_pass, pass_len;
+
+	lck_mtx_lock(ws_lock);
+	int best = -1;
+
+	for (unsigned int i = 0; i < ws_bss_count; i++) {
+		const struct nw_bss_info *b = &ws_bss[i].info;
+
+		if (b->ssid_len != wj_req.ssid_len ||
+		    memcmp(b->ssid, wj_req.ssid, b->ssid_len) != 0) {
+			continue;
+		}
+		if (wj_req.has_bssid &&
+		    memcmp(b->bssid, wj_req.bssid, 6) != 0) {
+			continue;
+		}
+		if (best < 0 ||
+		    b->signal_dbm > ws_bss[best].info.signal_dbm) {
+			best = (int)i;
+		}
+	}
+	if (best >= 0) {
+		wj.ap = ws_bss[best].info;
+	}
+	memset(wj.ssid, 0, sizeof(wj.ssid));
+	memcpy(wj.ssid, wj_req.ssid, wj_req.ssid_len);
+	wj.ssid_len = wj_req.ssid_len;
+	has_pass = wj_req.has_pass;
+	pass_len = wj_req.pass_len;
+	memcpy(pass, wj_req.pass, sizeof(pass));
+	memset(wj_req.pass, 0, sizeof(wj_req.pass));
+	lck_mtx_unlock(ws_lock);
+	int result = 0;
+
+	if (best < 0) {
+		WP_W5_TRACE("join: network not in list (%u entries)",
+		    ws_bss_count);
+		result = NW_RES_NOT_FOUND;
+	}
+	wj.secure = has_pass;
+	if (!result) {
+		const uint8_t *rsn = wp_w5_ie(48);
+
+		if (has_pass && wp_w5_rsn_prepare(rsn) != 0) {
+			WP_W5_TRACE("join: only WPA2-Personal with CCMP "
+			    "is handled");
+			result = NW_RES_UNSUPPORTED;
+		} else if (!has_pass && rsn) {
+			result = NW_RES_BAD_KEY;
+		}
+	}
+	if (result) {
+		memset(pass, 0, sizeof(pass));
+		if (ws_events && ws_events->connect_done) {
+			ws_events->connect_done(result);
+		}
+		return;
+	}
+	if (has_pass) {
+		if (pass_len == 64) {
+			for (unsigned int i = 0; i < 32; i++) {
+				const char a = pass[2 * i];
+				const char b = pass[2 * i + 1];
+
+				wj.pmk[i] = (uint8_t)(
+				    ((a <= '9' ? a - '0' :
+				    (a | 32) - 'a' + 10) << 4) |
+				    (b <= '9' ? b - '0' :
+				    (b | 32) - 'a' + 10));
+			}
+		} else {
+			wk_pmk(pass, pass_len, wj.ssid, wj.ssid_len,
+			    wj.pmk);
+		}
+	}
+	memset(pass, 0, sizeof(pass));
+	wj.wmm = (uint8_t)wp_w5_has_wmm();
+	wp_w5_channel_plan();
+	const uint8_t *tim = wp_w5_ie(5);
+
+	WP_W5_TRACE("join: %u MHz %d dBm width %u center %u mode %u "
+	    "ht %u vht %u wmm %u %s",
+	    wj.ap.freq_mhz, wj.ap.signal_dbm, wj.width, wj.center_mhz,
+	    wj.mode, wj.ht, wj.vht, wj.wmm,
+	    wj.secure ? "WPA2-Personal" : "open");
+	if (!once) {
+		once = 1;
+		wp_w5_pdev_param(0x3, 40);
+		wp_w5_pdev_param(0x4, 40);
+		wp_w5_vdev_param(34, 2);
+		wp_w5_vdev_param(48, 1);
+		wp_w5_vdev_param(1, 2347);
+		wp_w5_sta_ps(0, 0);
+		wp_w5_sta_ps(1, 1);
+		wp_w5_sta_ps(2, 0);
+	}
+	{
+		uint8_t *m = wp_w5_cmd_new(0x9001);
+		uint32_t at = wp_w5_tlv(m, 4, 0x6c, 8);
+
+		at = wp_w5_u32_put(m, at, WP_W5_VDEV);
+		wp_w5_cmd_push(wp_w5_u32_put(m, at, 0));
+	}
+	wj.started = wj.peer_mapped = 0;
+	wj.keyed = wj.have_replay = 0;
+	memset(&wj_txc, 0, sizeof(wj_txc));
+	memset(&wj_rxc, 0, sizeof(wj_rxc));
+	wj.stage = wj.tries = wj.waited_ms = 0;
+	wj.up_on = wj.peer_on = 0;
+	wj.vdev_on = 1;
+	wj.bmiss_on = 0;
+	wp_w5_tx_reset();
+	wp_w5_send_vdev_start(tim && tim[1] >= 2 ? tim[3] : 1u);
+	wj.state = WJ_VDEV_START;
+	wp_w5_publish(NW_STA_AUTH, 0);
+}
+
+static void
+wp_w5_join_step(void)
+{
+	wp_w5_cmd_flush();
+	if (wj_cmd_in == wj_cmd_out) {
+		wp_w5_tx_drain();
+	}
+	uint8_t kind = 0;
+
+	lck_mtx_lock(ws_lock);
+	if (wj.state == WJ_IDLE || wj_req.kind == 2) {
+		kind = wj_req.kind;
+		if (kind == 2 || kind == 1) {
+			wj_req.kind = 0;
+		}
+	}
+	lck_mtx_unlock(ws_lock);
+	if (kind == 1 && wj.state == WJ_IDLE) {
+		wp_w5_join_begin();
+	} else if (kind == 2 && wj.state >= WJ_VDEV_START &&
+	    wj.state <= WJ_UP) {
+		wp_w5_join_leave();
+	}
+	wj.waited_ms++;
+	wj.tx_ms++;
+	switch (wj.state) {
+	case WJ_VDEV_START:
+		if (wj.started == 1) {
+			wp_w5_send_peer_create();
+			wj.peer_on = 1;
+			wj.waited_ms = 0;
+			wj.state = WJ_PEER;
+		} else if (wj.started == 2 || wj.waited_ms >= 3000) {
+			wp_w5_join_fail(NW_RES_FAILED);
+		}
+		break;
+	case WJ_PEER:
+		if (wj.peer_mapped) {
+			wp_w5_vdev_param(7,
+			    (wj.ap.caps & 0x400u) ? 2u : 1u);
+			wp_w5_vdev_param(8,
+			    (wj.ap.caps & 0x20u) ? 2u : 1u);
+			wj.tries = 0;
+			wj.state = WJ_AUTH;
+			wp_w5_send_auth();
+			WP_W5_TRACE("join: peer %u mapped, auth sent",
+			    wj.peer_id);
+		} else if (wj.waited_ms >= 3000) {
+			wp_w5_join_fail(NW_RES_FAILED);
+		}
+		break;
+	case WJ_AUTH:
+	case WJ_ASSOC:
+		if (wj.tx_ms >= 300) {
+			if (++wj.tries >= 8) {
+				WP_W5_TRACE("join: %u mgmt sent %u ok %u "
+				    "fail", wj.mgmt_tx, wj.mgmt_ok,
+				    wj.mgmt_fail);
+				wp_w5_join_fail(NW_RES_TIMEOUT);
+				break;
+			}
+			if (wj.state == WJ_AUTH) {
+				wp_w5_send_auth();
+			} else {
+				wp_w5_send_assoc();
+			}
+		}
+		break;
+	case WJ_KEYS:
+		if (wj.waited_ms >= 8000) {
+			WP_W5_TRACE("join: key handshake stopped stage %u "
+			    "keyframes %u", wj.stage, wj.rx_eapol);
+			wp_w5_join_fail(wj.stage ? NW_RES_BAD_KEY :
+			    NW_RES_TIMEOUT);
+		}
+		break;
+	case WJ_M4:
+		if (wj.m4_acked || wj.waited_ms >= 300) {
+			wp_w5_send_key(1, 0, wj.ptk + 32);
+			if (wj.gtk_len) {
+				wp_w5_send_key(0, wj.gtk_idx, wj.gtk);
+			}
+			wp_w5_peer_param(3, 1);
+			wj.keyed = 1;
+			wj.state = WJ_UP;
+			wj.waited_ms = 0;
+			WP_W5_TRACE("join: keys in (message 4 %s)",
+			    wj.m4_acked == 1 ? "acked" :
+			    wj.m4_acked ? "not acked" : "unanswered");
+			wp_w5_publish(NW_STA_UP, 0);
+			if (ws_events && ws_events->connect_done) {
+				ws_events->connect_done(NW_RES_OK);
+			}
+		}
+		break;
+	case WJ_UP:
+		if (wj.bmiss_on && ++wj.bmiss_ms >= 5000) {
+			wj.bmiss_on = 0;
+			if (wj.rx_frames == wj.bmiss_rx) {
+				wp_w5_join_lost(0);
+			}
+		}
+		break;
+	case WJ_LEAVE_PEER:
+		if (!wj.peer_on || wj.peer_unmapped ||
+		    wj.waited_ms >= 1000) {
+			wj.peer_on = 0;
+			wj.stopped = 0;
+			wp_w5_vdev_id_cmd(0x5006, 0x5d);
+			wj.waited_ms = 0;
+			wj.state = WJ_LEAVE_VDEV;
+		}
+		break;
+	case WJ_LEAVE_VDEV:
+		if (wj.stopped || wj.waited_ms >= 3000) {
+			wj.vdev_on = 0;
+			wj.state = WJ_IDLE;
+			wp_w5_publish(NW_STA_IDLE, 0);
+			WP_W5_TRACE("join: left the channel");
+		}
+		break;
+	default:
+		break;
+	}
+	if (wj.state >= WJ_VDEV_START && ++wj.second_ms >= 10000) {
+		wj.second_ms = 0;
+		WP_W5_TRACE("join: state %u rx %u frames %u bytes (%u key "
+		    "%u bad %u undone %u ind %u inord) tx %u acked %u "
+		    "noack %u discard %u full %u mgmt %u/%u/%u roam %u "
+		    "kick %u cmd_drop %u",
+		    wj.state, wj.rx_frames, wj.rx_bytes, wj.rx_eapol,
+		    wj.rx_bad, wj.rx_undone, wj.rx_ind, wj.rx_in_ord,
+		    wj.tx_frames, wj.tx_acked, wj.tx_noack, wj.tx_discard,
+		    wj.tx_full, wj.mgmt_tx, wj.mgmt_ok, wj.mgmt_fail,
+		    wj.roam, wj.kickout, wj_cmd_dropped);
+		WP_W5_TRACE("join: tx group %u unicast %u srcother %u arp "
+		    "%u/%u/%u ip4 %u icmp %u tcp %u ip6 %u other %u dhcp "
+		    "%u/%u/%u/%u/%u",
+		    wj_txc.group, wj_txc.to_other, wj_txc.sa_other,
+		    wj_txc.arp, wj_txc.arp_request, wj_txc.arp_reply,
+		    wj_txc.ip4, wj_txc.icmp, wj_txc.tcp, wj_txc.ip6,
+		    wj_txc.other, wj_txc.dhcp[1], wj_txc.dhcp[3],
+		    wj_txc.dhcp[4], wj_txc.dhcp[7], wj_txc.dhcp[8]);
+		WP_W5_TRACE("join: rx group %u to_us %u to_other %u arp "
+		    "%u/%u/%u ip4 %u icmp %u tcp %u ip6 %u other %u dhcp "
+		    "%u/%u/%u/%u",
+		    wj_rxc.group, wj_rxc.to_me, wj_rxc.to_other,
+		    wj_rxc.arp, wj_rxc.arp_request, wj_rxc.arp_reply,
+		    wj_rxc.ip4, wj_rxc.icmp, wj_rxc.tcp, wj_rxc.ip6,
+		    wj_rxc.other, wj_rxc.dhcp[2], wj_rxc.dhcp[5],
+		    wj_rxc.dhcp[6], wj_rxc.dhcp[0]);
+		if (wj_ack_count) {
+			WP_W5_TRACE("join: dhcp ack %u bytes options %u",
+			    wj_ack_bytes, wj_ack_count);
+		}
+	}
+}
+
+static void
+wp_w5_publish(unsigned int state, int result)
+{
+	if (ws_lock == NULL) {
+		return;
+	}
+	lck_mtx_lock(ws_lock);
+	wj_pub.state = state;
+	wj_pub.result = result;
+	if (state >= NW_STA_AUTH) {
+		memcpy(wj_pub.bssid, wj.ap.bssid, 6);
+		wj_pub.ssid_len = wj.ssid_len;
+		memcpy(wj_pub.ssid, wj.ssid, 32);
+		wj_pub.freq_mhz = wj.ap.freq_mhz;
+		wj_pub.signal_dbm = wj.ap.signal_dbm;
+	} else {
+		memset(wj_pub.bssid, 0, 6);
+		wj_pub.ssid_len = 0;
+		memset(wj_pub.ssid, 0, 32);
+	}
+	lck_mtx_unlock(ws_lock);
+}
+
+static void
+wp_w5_wmi_event(uint32_t id, const uint8_t *m, uint32_t n)
+{
+	uint16_t l = 0;
+
+	if (id == 0x5001) {
+		const uint8_t *e = gta4l_wifi_wmi_tlv(m, n, 0x28, 0, &l);
+
+		if (e && l >= 16) {
+			const uint32_t status = wp_w5_u32(e, 3);
+
+			WP_W5_TRACE("join: vdev started status %u",
+			    status);
+			wj.started = status ? 2 : 1;
+		}
+	} else if (id == 0x5002) {
+		wj.stopped = 1;
+	} else if (id == 0x7006) {
+		const uint8_t *e = gta4l_wifi_wmi_tlv(m, n, 0x1a7, 0, &l);
+
+		if (e && l >= 8) {
+			if (wp_w5_u32(e, 1)) {
+				wj.mgmt_fail++;
+			} else {
+				wj.mgmt_ok++;
+			}
+		}
+	} else if (id == 0xb001) {
+		const uint8_t *e = gta4l_wifi_wmi_tlv(m, n, 0x30, 0, &l);
+
+		wj.roam++;
+		if (e && l >= 8 && wp_w5_u32(e, 1) == 2 &&
+		    wj.state == WJ_UP && !wj.bmiss_on) {
+			wj.bmiss_on = 1;
+			wj.bmiss_ms = 0;
+			wj.bmiss_rx = wj.rx_frames;
+			WP_W5_TRACE("join: beacon miss reported");
+		}
+	} else if (id == 0x6001) {
+		wj.kickout++;
+	}
+}
+
+static void
+wp_w5_mgmt_rx(struct wp_w4_state *w4,
+    const struct gta4l_wifi_wmi_mgmt_rx *info)
+{
+	if (w4->w5 == 0u || info == NULL) {
+		return;
+	}
+	if (info->frame_type != 0x80u && info->frame_type != 0x50u) {
+		if (info->frame != NULL && info->frame_bytes >= 24u) {
+			wp_w5_join_mgmt(info->frame, info->frame_bytes);
+		}
+		return;
+	}
+	if (info->status == 0u && info->frame != NULL &&
+	    info->frame_bytes >= 36u) {
+		wp_w5_bss_note(info->frame, info->frame_bytes,
+		    info->channel, (int32_t)info->snr);
+	}
+}
+
+static void
+wp_w5_scan_done_event(void)
+{
+	if (ws_events && ws_events->scan_done) {
+		ws_events->scan_done();
+	}
+}
+
+static void
+wp_w5_after_scan(struct wp_w4_state *w4)
+{
+	const uint64_t now = wp_w4_now_ms();
+	const uint32_t elapsed = now >= w4->phase_started_ms ?
+	    (uint32_t)(now - w4->phase_started_ms) : 0u;
+
+	GTA4L_WIFI_LOG("w5 scan %u %s after %u ms events=%u channels=%u "
+	    "mgmt=%u beacons=%u bss=%u band2=%u band5=%u best_snr=%u "
+	    "chaninfo=%u noise=%d..%d busy=%u%% htt=%u",
+	    w4->scan_number, w4->scan_completed != 0u ? "done" :
+	    "timeout", elapsed, w4->scan_events, w4->scan_channels,
+	    w4->mgmt_frames, w4->beacons, w4->bss_count, w4->band2,
+	    w4->band5, w4->best_snr, w4->chan_infos, w4->noise_low,
+	    w4->noise_high, w4->busy_most, w4->htt_messages);
+	w4->scan_number++;
+	wp_w5_scan_done_event();
+}
+
+static void
+wp_w5_step(struct wp_w4_state *w4)
+{
+	if (w4->w5 == 0u || w4->failed != 0u) {
+		return;
+	}
+	wp_w5_join_step();
+	if (wj.state == WJ_IDLE && wj_req.kind == 0 &&
+	    __atomic_exchange_n(&ws_scan_wanted, 0u, __ATOMIC_ACQ_REL)) {
+		w4->phase = WP_W4_PH_SCAN_DELAY;
+		w4->phase_started_ms = wp_w4_now_ms();
+	}
+}
+
+static void
+wp_w5_on_radio_failed(void)
+{
+	if (wp_w5_enable == 0) {
+		return;
+	}
+	wp_w5_radio_failed = 1;
+	if (wj.state == WJ_UP) {
+		wp_w5_join_lost(0);
+	} else if (wj.state >= WJ_VDEV_START && wj.state <= WJ_KEYS) {
+		wp_w5_join_fail(NW_RES_FAILED);
+	}
+}
+
+/* ---- station interface called by Gta4lWifiNet.cpp ---- */
+void
+nw_wifi_set_events(const struct nw_wifi_events *ev)
+{
+	ws_events = ev;
+}
+
+int
+nw_wifi_scan(const uint8_t *ssid, size_t len)
+{
+	(void)ssid;
+	(void)len;
+	if (wp_w5_radio_failed) {
+		wp_w5_scan_done_event();
+		return 0;
+	}
+	__atomic_store_n(&ws_scan_wanted, 1u, __ATOMIC_RELEASE);
+	return 0;
+}
+
+int
+nw_wifi_bss_count(void)
+{
+	return (int)ws_bss_count;
+}
+
+int
+nw_wifi_bss_get(int i, struct nw_bss_info *out)
+{
+	if (ws_lock == NULL || out == NULL || i < 0) {
+		return -1;
+	}
+	lck_mtx_lock(ws_lock);
+	const int found = (unsigned int)i < ws_bss_count;
+
+	if (found) {
+		*out = ws_bss[i].info;
+		const uint64_t now = wp_w5_now_ms();
+		uint64_t age = now >= ws_bss[i].seen_ms ?
+		    now - ws_bss[i].seen_ms : 0u;
+
+		if (age > 0xffffffffu) {
+			age = 0xffffffffu;
+		}
+		out->age_ms = (uint32_t)age;
+	}
+	lck_mtx_unlock(ws_lock);
+	return found ? 0 : -1;
+}
+
+int
+nw_wifi_connect(const uint8_t *ssid, size_t len, const uint8_t *bssid,
+    const char *pass, size_t plen)
+{
+	if (wp_w5_radio_failed || ws_lock == NULL || ssid == NULL ||
+	    len > 32 || plen > 64 || (pass != NULL && plen < 8)) {
+		return -1;
+	}
+	lck_mtx_lock(ws_lock);
+	wj_req.kind = 1;
+	wj_req.ssid_len = (uint8_t)len;
+	memset(wj_req.ssid, 0, 32);
+	memcpy(wj_req.ssid, ssid, len);
+	wj_req.has_bssid = bssid != NULL;
+	if (bssid) {
+		memcpy(wj_req.bssid, bssid, 6);
+	}
+	wj_req.has_pass = pass != NULL;
+	wj_req.pass_len = (uint8_t)(pass ? plen : 0);
+	memset(wj_req.pass, 0, sizeof(wj_req.pass));
+	if (pass) {
+		memcpy(wj_req.pass, pass, plen);
+	}
+	lck_mtx_unlock(ws_lock);
+	return 0;
+}
+
+void
+nw_wifi_disconnect(void)
+{
+	if (ws_lock == NULL) {
+		return;
+	}
+	lck_mtx_lock(ws_lock);
+	wj_req.kind = 2;
+	lck_mtx_unlock(ws_lock);
+}
+
+int
+nw_wifi_tx(const uint8_t *eth, size_t len)
+{
+	if (eth == NULL || len < 14 || len > 1600 || wj.state != WJ_UP) {
+		return -1;
+	}
+	wp_w5_classify(&wj_txc, eth, (uint32_t)len);
+	return wp_w5_tx_put(eth, eth + 12, eth + 14,
+	    (uint32_t)len - 14u, 0);
+}
+
+void
+nw_wifi_status_get(struct nw_wifi_status *st)
+{
+	if (st == NULL) {
+		return;
+	}
+	memset(st, 0, sizeof(*st));
+	if (ws_lock != NULL) {
+		lck_mtx_lock(ws_lock);
+		*st = wj_pub;
+		lck_mtx_unlock(ws_lock);
+	}
+	if (st->state < NW_STA_AUTH) {
+		st->state = (wp_w4.phase == WP_W4_PH_SCAN_RUN &&
+		    wp_w4.failed == 0u) ? NW_STA_SCANNING : NW_STA_IDLE;
+	}
+	memcpy(st->mac, wp_w4.mac, 6);
+}
+
 static void
 wp_w4_smmu_report_faults(struct wp_w4_state *w4, uint32_t *gfsr,
     uint32_t *gfsynr0, uint32_t *fsr, uint64_t *far, uint32_t *fsynr)
@@ -5323,6 +7949,7 @@ wp_w4_mgmt_rx(struct wp_w4_state *w4, const uint8_t *data,
 		w4->scan_bad++;
 		return;
 	}
+	wp_w5_mgmt_rx(w4, &info);
 	w4->mgmt_frames++;
 	if (info.frame_type != 0x80u && info.frame_type != 0x50u) {
 		return;
@@ -5399,6 +8026,9 @@ wp_w4_htc_rx(struct wp_w4_state *w4, unsigned int pipe,
 		w4->wmi_last_len = rx.payload_length;
 		w4->wmi_events++;
 		wp_w4_wmi_note_event(w4, event_id);
+		if (w4->w5 != 0u && event != NULL) {
+			wp_w5_wmi_event(event_id, event, event_length);
+		}
 		if (event_id == GTA4L_WIFI_WMI_EVENT_SERVICE_READY &&
 		    w4->svc_rdy_seen == 0u &&
 		    event_length <= sizeof(w4->svc_rdy)) {
@@ -5439,6 +8069,9 @@ wp_w4_htc_rx(struct wp_w4_state *w4, unsigned int pipe,
 		    rx.payload_length, &w4->htt_major,
 		    &w4->htt_minor) == GTA4L_WIFI_OK) {
 			w4->htt_version = 1u;
+		}
+		if (w4->w5 != 0u && rx.payload_length >= 1u) {
+			wp_w5_htt_message(rx.payload, rx.payload_length);
 		}
 		return;
 	}
@@ -5514,6 +8147,7 @@ wp_w4_fail(struct wp_w4_state *w4, const char *reason)
 	w4->failed = 1u;
 	w4->phase = WP_W4_PH_FAILED;
 	wp_w4_smmu_disable(w4);
+	wp_w5_on_radio_failed();
 }
 
 static int
@@ -5656,6 +8290,11 @@ wp_w4_htt_prepare(struct wp_w4_state *w4)
 		return 0;
 	}
 	wp_dsb();
+	if (w4->w5 != 0u && wp_w5_prepare(w4) == 0) {
+		GTA4L_WIFI_LOG("w4 htt w5-alloc fail used=%u/%u",
+		    w4->used, GTA4L_WIFI_SMMU_DMA_MAX_BYTES);
+		return 0;
+	}
 	GTA4L_WIFI_LOG("w4 htt prepared buffers=%u used=%u/%u "
 	    "ring=0x%x index=0x%x frag=0x%x", GTA4L_WIFI_HTT_RX_RING_FILL,
 	    w4->used, GTA4L_WIFI_SMMU_DMA_MAX_BYTES, w4->htt_ring_iova,
@@ -5757,7 +8396,8 @@ wp_w4_step(void)
 	}
 	wp_w4_ce_poll(w4);
 	now = wp_w4_now_ms();
-	if (w4->phase != WP_W4_PH_WAIT_READY &&
+	if (!(w4->w5 != 0u && w4->phase == WP_W4_PH_W5_ACTIVE) &&
+	    w4->phase != WP_W4_PH_WAIT_READY &&
 	    now - w4->summary_ms >= WP_W4_SUMMARY_MS) {
 		w4->summary_ms = now;
 		wp_w4_report(w4, 0, w4->phase, NULL);
@@ -6045,6 +8685,9 @@ wp_w4_step(void)
 			w4->scan_last_type = 0u;
 			w4->scan_last_mhz = 0u;
 			w4->scan_bad = 0u;
+			if (w4->w5 != 0u) {
+				wp_w5_purge_bss();
+			}
 			GTA4L_WIFI_LOG("w4 scan start id=%u channels=%u",
 			    w4->scan_number,
 			    (unsigned)GTA4L_WIFI_WMI_CHANNELS);
@@ -6055,13 +8698,23 @@ wp_w4_step(void)
 	case WP_W4_PH_SCAN_RUN:
 		if (w4->scan_completed != 0u ||
 		    now - w4->phase_started_ms >=
-		    WP_W4_SCAN_TIMEOUT_MS) {
-			w4->done = 1u;
-			w4->phase = WP_W4_PH_DONE;
-			wp_w4_report(w4, 1, w4->scan_completed != 0u ? 0u :
-			    1u, w4->scan_completed != 0u ? "done" :
-			    "timeout");
+		    (w4->w5 != 0u ? 30000u : WP_W4_SCAN_TIMEOUT_MS)) {
+			if (w4->w5 != 0u) {
+				wp_w5_after_scan(w4);
+				w4->phase = WP_W4_PH_W5_ACTIVE;
+				w4->phase_started_ms = now;
+			} else {
+				w4->done = 1u;
+				w4->phase = WP_W4_PH_DONE;
+				wp_w4_report(w4, 1,
+				    w4->scan_completed != 0u ? 0u : 1u,
+				    w4->scan_completed != 0u ? "done" :
+				    "timeout");
+			}
 		}
+		break;
+	case WP_W4_PH_W5_ACTIVE:
+		wp_w5_step(w4);
 		break;
 	default:
 		break;
@@ -6082,18 +8735,29 @@ wp_w4_start(struct wp_w3_state *w3)
 	w4->phase_started_ms = w4->started_ms;
 	w4->htc_htt = -1;
 	w4->htc_wmi = -1;
-	seed = w4->started_ms ^ 0x4754414c534d3631ull;
-	w4->mac[0] = 0x02u;
-	{
-		unsigned int i;
-		for (i = 1u; i < 6u; i++) {
-			seed = seed * 6364136223846793005ull +
-			    1442695040888963407ull;
-			w4->mac[i] = (uint8_t)(seed >> 40);
+	w4->w5 = wp_w5_enable != 0 ? 1u : 0u;
+	if (w4->w5 != 0u) {
+		memcpy(w4->mac, wp_w5_boot_mac, 6);
+		w4->mac[0] = (uint8_t)((w4->mac[0] & 0xfe) | 0x02);
+	} else {
+		seed = w4->started_ms ^ 0x4754414c534d3631ull;
+		w4->mac[0] = 0x02u;
+		{
+			unsigned int i;
+			for (i = 1u; i < 6u; i++) {
+				seed = seed * 6364136223846793005ull +
+				    1442695040888963407ull;
+				w4->mac[i] = (uint8_t)(seed >> 40);
+			}
 		}
 	}
-	GTA4L_WIFI_LOG("w4 start mode=scan t=%u",
-	    (unsigned)w4->started_ms);
+	if (w4->w5 != 0u) {
+		GTA4L_WIFI_LOG("w4 start mode=station t=%u",
+		    (unsigned)w4->started_ms);
+	} else {
+		GTA4L_WIFI_LOG("w4 start mode=scan t=%u",
+		    (unsigned)w4->started_ms);
+	}
 	if (wp_w4_smmu_setup(w4) == 0) {
 		wp_w4_fail(w4, "smmu-setup");
 		return 0;
@@ -6404,7 +9068,8 @@ wp_run_w2(int with_w3)
 	memset(w2, 0, sizeof(*w2));
 	if (with_w3 != 0) {
 		GTA4L_WIFI_LOG("start mode=%u probe=w2-mpss+w3-link",
-		    wp_w4_enable != 0 ? 4u : 3u);
+		    wp_w4_enable != 0 ? (wp_w5_enable != 0 ? 5u : 4u) :
+		    3u);
 	} else {
 		GTA4L_WIFI_LOG("start mode=2 probe=w2-mpss");
 	}
@@ -6481,7 +9146,9 @@ done:
 	wp_w2_cleanup(w2);
 	if (with_w3 != 0) {
 		GTA4L_WIFI_LOG("done mode=%u rpm=%d smp2p=%d fw=%d pas=%d "
-		    "mpss=%d w3=%d w4=%d", wp_w4_enable != 0 ? 4u : 3u,
+		    "mpss=%d w3=%d w4=%d",
+		    wp_w4_enable != 0 ? (wp_w5_enable != 0 ? 5u : 4u) :
+		    3u,
 		    rpm_ok, smp2p_ok, fw_ok, pas_ok, mpss_ok, w3_ok,
 		    (wp_w4_enable != 0 && wp_w4.done != 0u &&
 		    wp_w4.failed == 0u) ? 1 : 0);
@@ -6501,9 +9168,27 @@ wp_thread(void *arg, wait_result_t wait_result)
 
 	(void)wait_result;
 	IOSleep(8000);
-	wp_w4_enable = (mode == 4u) ? 1 : 0;
-	if (mode == 2u || mode == 3u || mode == 4u) {
-		wp_run_w2(mode == 3u || mode == 4u);
+	wp_w4_enable = (mode == 4u || mode == 5u) ? 1 : 0;
+	wp_w5_enable = (mode == 5u) ? 1 : 0;
+	if (mode == 2u || mode == 3u || mode == 4u || mode == 5u) {
+		if (mode == 5u) {
+			if (!gta4l_wifi_board_mac(wp_w5_boot_mac)) {
+				uint64_t seed = wp_w4_now_ms() ^
+				    0x4754414c534d3631ull;
+				unsigned int i;
+				for (i = 0u; i < 6u; i++) {
+					seed = seed * 6364136223846793005ull +
+					    1442695040888963407ull;
+					wp_w5_boot_mac[i] =
+					    (uint8_t)(seed >> 40);
+				}
+			}
+			wp_w5_boot_mac[0] = (uint8_t)(
+			    (wp_w5_boot_mac[0] & 0xfe) | 0x02);
+			wp_w5_init();
+			gta4l_wifi_net_start(wp_w5_boot_mac);
+		}
+		wp_run_w2(mode == 3u || mode == 4u || mode == 5u);
 		thread_terminate(current_thread());
 		return;
 	}
@@ -6540,7 +9225,8 @@ gta4l_wifi_probe_start(void)
 	    mode == 0u) {
 		return;
 	}
-	if (mode != 1u && mode != 2u && mode != 3u && mode != 4u) {
+	if (mode != 1u && mode != 2u && mode != 3u && mode != 4u &&
+	    mode != 5u) {
 		GTA4L_WIFI_LOG("unsupported mode=%u", mode);
 		return;
 	}

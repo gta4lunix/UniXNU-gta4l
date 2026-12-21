@@ -54,6 +54,7 @@ DIAGNOSTIC_NAMES = {
     'wifi-w2': 'gta4l-wifi=2',
     'wifi-w3': 'gta4l-wifi=3',
     'wifi-w4': 'gta4l-wifi=4',
+    'wifi-w5': 'gta4l-wifi=5',
 }
 
 # Derived from the name map so a new stage cannot be added to one list and

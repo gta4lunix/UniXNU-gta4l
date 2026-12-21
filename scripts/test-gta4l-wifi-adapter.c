@@ -115,6 +115,61 @@ gta4l_log_flush_now(void)
 	flush_calls++;
 }
 
+static int host_lock_grp, host_lock_mtx;
+
+lck_grp_t *
+lck_grp_alloc_init(const char *name, void *attr)
+{
+	(void)name;
+	(void)attr;
+	return (lck_grp_t *)&host_lock_grp;
+}
+
+lck_mtx_t *
+lck_mtx_alloc_init(lck_grp_t *grp, void *attr)
+{
+	(void)grp;
+	(void)attr;
+	return (lck_mtx_t *)&host_lock_mtx;
+}
+
+void
+lck_mtx_lock(lck_mtx_t *lock)
+{
+	(void)lock;
+}
+
+void
+lck_mtx_unlock(lck_mtx_t *lock)
+{
+	(void)lock;
+}
+
+void
+read_frandom(void *buffer, unsigned int numBytes)
+{
+	memset(buffer, 0x5a, numBytes);
+}
+
+int
+gta4l_wifi_board_mac(uint8_t mac[6])
+{
+	uint64_t h = 0xcbf29ce484222325ull;
+
+	for (unsigned int i = 0u; i < 6u; i++) {
+		h *= 0x100000001b3ull;
+		mac[i] = (uint8_t)(h >> 32);
+	}
+	mac[0] = (uint8_t)((mac[0] & 0xfe) | 0x02);
+	return 1;
+}
+
+void
+gta4l_wifi_net_start(const uint8_t mac[6])
+{
+	(void)mac;
+}
+
 vm_offset_t
 ml_io_map(vm_offset_t address, vm_size_t size)
 {
@@ -1633,6 +1688,76 @@ test_w4_adapter_events(void)
 	memset(&wp_w4, 0, sizeof(wp_w4));
 }
 
+static void
+test_w5_crypto_and_station(void)
+{
+	static const uint8_t sha_abc[20] = {
+		0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e,
+		0x25, 0x71, 0x78, 0x50, 0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d
+	};
+	static const uint8_t pmk_ieee[32] = {
+		0xf4, 0x2c, 0x6f, 0xc5, 0x2d, 0xf0, 0xeb, 0xef,
+		0x9e, 0xbb, 0x4b, 0x90, 0xb3, 0x8a, 0x5f, 0x90,
+		0x2e, 0x83, 0xfe, 0x1b, 0x13, 0x5a, 0x70, 0xe2,
+		0x3a, 0xed, 0x76, 0x2e, 0x97, 0x10, 0xa1, 0x2e
+	};
+	uint8_t digest[20], pmk[32], frame[64];
+	struct nw_bss_info info;
+
+	wk_sha1((const uint8_t *)"abc", 3u, NULL, 0u, digest);
+	CHECK(memcmp(digest, sha_abc, sizeof sha_abc) == 0);
+	memset(pmk, 0, sizeof(pmk));
+	wk_pmk("password", 8u, (const uint8_t *)"IEEE", 4u, pmk);
+	CHECK(memcmp(pmk, pmk_ieee, sizeof pmk_ieee) == 0);
+
+	memset(&wp_w4, 0, sizeof(wp_w4));
+	for (unsigned int i = 0u; i < 6u; i++) {
+		wp_w4.mac[i] = (uint8_t)(0x02u + 3u * i);
+	}
+	wp_w5_init();
+	memset(frame, 0, sizeof(frame));
+	for (unsigned int i = 0u; i < 6u; i++) {
+		frame[16u + i] = (uint8_t)(0x20u + 3u * i);
+	}
+	put16(frame + 32u, 100u);
+	put16(frame + 34u, 0x0431u);
+	frame[36] = 0u;
+	frame[37] = 4u;
+	memcpy(frame + 38, "Test", 4u);
+	frame[42] = 1u;
+	frame[43] = 1u;
+	frame[44] = 6u;
+	wp_w5_bss_note(frame, 45u, 6u, 60);
+	CHECK(nw_wifi_bss_count() == 1);
+	CHECK(nw_wifi_bss_get(0, &info) == 0);
+	CHECK(info.freq_mhz == 2437u && info.signal_dbm == -35);
+	CHECK(info.ssid_len == 4u && memcmp(info.ssid, "Test", 4u) == 0);
+	CHECK(info.beacon_int == 100u && info.caps == 0x0431u);
+	CHECK(nw_wifi_bss_get(1, &info) == -1);
+	fake_ms += 61000u;
+	wp_w5_purge_bss();
+	CHECK(nw_wifi_bss_count() == 0);
+
+	CHECK(nw_wifi_scan(NULL, 0u) == 0);
+	CHECK(__atomic_load_n(&ws_scan_wanted, __ATOMIC_ACQUIRE) == 1u);
+	CHECK(nw_wifi_connect((const uint8_t *)"OpenNet", 7u, NULL, NULL,
+	    0u) == 0);
+	CHECK(wj_req.kind == 1u && wj_req.ssid_len == 7u &&
+	    !wj_req.has_bssid && !wj_req.has_pass);
+	CHECK(nw_wifi_connect((const uint8_t *)"x", 1u, NULL, "short",
+	    5u) == -1);
+	nw_wifi_disconnect();
+	CHECK(wj_req.kind == 2u);
+	CHECK(nw_wifi_tx(frame, 45u) == -1);
+	{
+		struct nw_wifi_status st;
+
+		nw_wifi_status_get(&st);
+		CHECK(memcmp(st.mac, wp_w4.mac, 6) == 0);
+	}
+	memset(&wp_w4, 0, sizeof(wp_w4));
+}
+
 int
 main(void)
 {
@@ -1643,6 +1768,7 @@ main(void)
 	test_qrtr_services_and_servloc();
 	test_tftp_server();
 	test_w4_adapter_events();
+	test_w5_crypto_and_station();
 	printf("PASS gta4l wifi adapter (%u checks)\n", checks);
 	return 0;
 }

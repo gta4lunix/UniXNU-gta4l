@@ -19,6 +19,9 @@ ROOT = Path(__file__).resolve().parents[1]
 HEADER = ROOT / 'package' / 'Gta4lWifiCore.h'
 CORE = ROOT / 'package' / 'Gta4lWifiCore.c'
 MPSS = ROOT / 'package' / 'Gta4lWifiMpss.c'
+NET_CPP = ROOT / 'package' / 'Gta4lWifiNet.cpp'
+NET_H = ROOT / 'package' / 'Gta4lWifiNet.h'
+DTS = ROOT / 'dts' / 'gta4l.dts'
 EMMC = ROOT / 'package' / 'Gta4lEmmcBlock.cpp'
 TEST_C = ROOT / 'scripts' / 'test-gta4l-wifi-core.c'
 ADAPTER_TEST = ROOT / 'scripts' / 'test-gta4l-wifi-adapter.c'
@@ -221,6 +224,9 @@ def check_static():
     # 18-only. The W1 section stays read-only; W2 writes are confined to the
     # RPM/SMP2P/module loader path below.
     mpss = MPSS.read_text()
+    net_cpp = NET_CPP.read_text()
+    net_h = NET_H.read_text()
+    dts = DTS.read_text()
     emmc = EMMC.read_text()
     build = BUILD.read_text()
     patch = PATCH.read_text()
@@ -252,7 +258,7 @@ def check_static():
             'smem status=', 'smmu-hdr', 'smmu-scan',
             'tz info-pil-supported', 'tz pas-supported',
             'mode != 1u && mode != 2u && mode != 3u && mode != 4u',
-            'mode == 3u || mode == 4u', 'wp_w4_enable = (mode == 4u)',
+            'mode == 3u || mode == 4u', 'wp_w4_enable = (mode == 4u || mode == 5u)',
             'gta4l_wifi_probe_start'):
         assert needle in mpss, needle
     w2_marker = '/* ---- W2 MPSS boot: RPM votes, modem firmware and TZ PAS'
@@ -461,6 +467,111 @@ def check_static():
     assert 'GTA4L_WIFI_GLINK_POLL_MAX' in core
     assert 'GTA4L_WIFI_TRACE' in mpss
     assert 'gta4l_emmc_wifi_write' not in mpss
+    # W5 layer: en0, Apple80211, station join and WPA2-Personal behind
+    # gta4l-wifi=5. The network side is self-contained; no original
+    # IONetworkingFamily prelink or bindings are required.
+    for needle in (
+            '#ifdef __cplusplus', 'extern "C" {', 'struct nw_bss_info',
+            'struct nw_wifi_status', 'struct nw_wifi_events',
+            'NW_STA_OFF', 'NW_STA_IDLE', 'NW_STA_SCANNING',
+            'NW_STA_AUTH', 'NW_STA_ASSOC', 'NW_STA_KEYS', 'NW_STA_UP',
+            'NW_RES_OK', 'NW_RES_NOT_FOUND', 'NW_RES_TIMEOUT',
+            'NW_RES_REJECTED', 'NW_RES_BAD_KEY', 'NW_RES_UNSUPPORTED',
+            'NW_RES_FAILED', 'nw_wifi_set_events', 'nw_wifi_scan',
+            'nw_wifi_bss_count', 'nw_wifi_bss_get', 'nw_wifi_connect',
+            'nw_wifi_disconnect', 'nw_wifi_tx', 'nw_wifi_status_get',
+            'gta4l_wifi_board_mac', 'gta4l_wifi_net_start',
+            'gta4l_wifi_net_log'):
+        assert needle in net_h, needle
+    for needle in (
+            'Gta4lWifiNet.h', 'IOKit/IOService.h', 'sys/kpi_mbuf.h',
+            'OSMetaClass::preModLoad', 'OSMetaClass::postModLoad',
+            'gta4l_wifi_net_static_init', '__GLOBAL__sub_I_Gta4lWifiNet.cpp',
+            'IO80211Controller', 'IO80211Interface', 'IONetworkInterface',
+            'IONetworkStack', 'IONetworkStackUserClient',
+            'OSDefineMetaClassAndStructors', 'ifnet_allocate_extended',
+            'ifnet_attach', 'bpf_attach', 'DLT_EN10MB', 'bpf_tap_in',
+            'bpf_tap_out', 'ifnet_input', 'SIOCSA80211', 'SIOCGA80211',
+            'mac-address-wifi0', 'local-mac-address', '/arm-io/wlan',
+            '/chosen', 'unique-chip-id', '0xcbf29ce484222325ull',
+            '0x100000001b3ull', 'sizeof(scan_result) == 1164',
+            'sizeof(assoc_request) == 592',
+            'sizeof(assoc_request27) == 656',
+            'sizeof(channels_list) == 4824', 'sizeof(link_event) == 32',
+            'gta4l_wifi_board_mac', 'gta4l_wifi_net_start'):
+        assert needle in net_cpp, needle
+    assert 'Gta4lWifiNet.cpp' in build
+    assert 'Gta4lWifiNet.h' in build
+    assert 'CXX_RECORD' in build and 'IOPlatformExpert.cpo.json' in build
+    assert 'llvm-objcopy' in build
+    assert '--remove-section=__DATA,__mod_init_func' in build
+    assert '--globalize-symbol=__GLOBAL__sub_I_Gta4lWifiNet.cpp' in build
+    assert 'com.apple.iokit.IONetworkingFamily' not in net_cpp
+    assert 'com.apple.iokit.IONetworkingFamily' not in board
+    assert 'compatible = "qcom,wcn3990-wifi"' in dts
+    assert 'unixnu,adt-name = "wlan"' in dts
+    assert 'status = "okay"' in dts
+    w5_marker = '/* ---- W5 network side, station join and WPA2-Personal'
+    assert w5_marker in w4_code
+    w5_and_tail = w4_code.split(w5_marker, 1)[1]
+    w4_report_marker = 'static void\nwp_w4_smmu_report_faults'
+    assert w4_report_marker in w5_and_tail
+    w5_code = w5_marker + w5_and_tail.split(w4_report_marker, 1)[0]
+    for label, code in (('W4', w4_code), ('W5', w5_code)):
+        clean = re.sub(r'/\*.*?\*/', '', code, flags=re.S)
+        clean = re.sub(r'//[^\n]*', '', clean)
+        for banned in ('0x003d3000', '3d3000', 'TCSR', 'tcsr',
+                       'reboot', 'PE_halt', 'ADSP', 'SLPI', 'CDSP',
+                       '/dev/pmem', 'SCTLR.M=0'):
+            assert banned not in clean, (label, banned)
+    for needle in (
+            '#define WP_W5_BSS 96u', '#define WP_W5_TX_SLOTS 256u',
+            '#define WP_W5_TX_SLOT 2048u', '#define WP_W5_MGMT_SLOTS 8u',
+            '#define WP_W5_MGMT_SLOT 1024u', '#define WP_W5_CMDS 24u',
+            '#define WP_W5_FRAG_DESC',
+            '#define WP_W5_BSS_MAX_AGE_MS 60000u',
+            'wp_w5_init', 'wp_w5_prepare', 'wp_w5_htt_message',
+            'wp_w5_wmi_event', 'wp_w5_mgmt_rx', 'wp_w5_step',
+            'wp_w5_after_scan', 'wp_w5_bss_note', 'wp_w5_join_step',
+            'wp_w5_eapol', 'wk_sha1', 'wk_hmac', 'wk_prf', 'wk_pmk',
+            'wk_unwrap', 'wp_w5_tx_put', 'wp_w5_ce_send_gather',
+            'wp_w5_rsn_prepare', 'wp_w5_send_peer_delete',
+            'wp_w5_on_radio_failed', 'nw_wifi_set_events',
+            'nw_wifi_scan', 'nw_wifi_bss_count', 'nw_wifi_bss_get',
+            'nw_wifi_connect', 'nw_wifi_disconnect', 'nw_wifi_tx',
+            'nw_wifi_status_get'):
+        assert needle in w5_code, needle
+    for needle in (
+            'wp_w4_enable = (mode == 4u || mode == 5u) ? 1 : 0;',
+            'wp_w5_enable = (mode == 5u) ? 1 : 0;',
+            'w4->w5 = wp_w5_enable != 0 ? 1u : 0u;',
+            'mode != 1u && mode != 2u && mode != 3u && mode != 4u &&',
+            'mode != 5u', 'WP_W4_PH_W5_ACTIVE',
+            'gta4l_wifi_board_mac(wp_w5_boot_mac)',
+            'gta4l_wifi_net_start(wp_w5_boot_mac)',
+            'wp_w5_on_radio_failed();'):
+        assert needle in mpss, needle
+    assert 'mode == 4u' in mpss and 'mode == 5u' in mpss
+    assert 'gta4l_wifi_net_start' in mpss
+    # W5 logging must never print network names, addresses or credentials.
+    w5_clean = re.sub(r'/\*.*?\*/', '', w5_code, flags=re.S)
+    w5_clean = re.sub(r'//[^\n]*', '', w5_clean)
+    w5_clean = re.sub(r'^#define WP_W5_TRACE.*$', '', w5_clean, flags=re.M)
+    for call in re.findall(
+            r'(?:WP_W5_TRACE|GTA4L_WIFI_(?:LOG|TRACE))\((.*?)\);',
+            w5_clean, flags=re.S):
+        lower = call.lower()
+        for banned in ('ssid', 'bssid', 'mac', 'pass', 'pmk', 'ptk',
+                       'nonce', 'key[', 'wj_req'):
+            assert banned not in lower, (banned, call)
+    for call in re.findall(r'\blog\((.*?)\);', net_cpp, flags=re.S):
+        lower = call.lower()
+        for allowed in ('a.ssid_length', 'a.key_length', 'a.key_cipher',
+                        'hasbssid'):
+            lower = lower.replace(allowed, '')
+        for banned in ('%s', 'req_data', 'ssid', 'bssid', 'mac', 'pass',
+                       'pmk', 'ptk', 'nonce', 'key'):
+            assert banned not in lower, (banned, call)
     # Raw eMMC firmware export is read-only and aligned.
     for needle in ('gta4l_emmc_wifi_ready', 'gta4l_emmc_wifi_read',
                    'firmwareRead'):
@@ -586,6 +697,23 @@ void clock_get_uptime(uint64_t *abstime);
 void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *nanoseconds);
 #endif
 """,
+    'kern/locks.h': """#ifndef TEST_KERN_LOCKS_H
+#define TEST_KERN_LOCKS_H
+typedef struct test_lck_grp lck_grp_t;
+typedef struct test_lck_mtx lck_mtx_t;
+#define LCK_GRP_ATTR_NULL ((void *)0)
+#define LCK_ATTR_NULL ((void *)0)
+lck_grp_t *lck_grp_alloc_init(const char *name, void *attr);
+lck_mtx_t *lck_mtx_alloc_init(lck_grp_t *grp, void *attr);
+void lck_mtx_lock(lck_mtx_t *lock);
+void lck_mtx_unlock(lck_mtx_t *lock);
+#endif
+""",
+    'sys/random.h': """#ifndef TEST_SYS_RANDOM_H
+#define TEST_SYS_RANDOM_H
+void read_frandom(void *buffer, unsigned int numBytes);
+#endif
+""",
 }
 
 
@@ -637,8 +765,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--require', action='store_true')
     args = parser.parse_args()
-    inputs = [HEADER, CORE, MPSS, TEST_C, ADAPTER_TEST, BUILD, PATCH,
-              INVENTORY, AUDIT, PLAN, BOARD, DEFCONFIG, DEFAULTS,
+    inputs = [HEADER, CORE, MPSS, NET_CPP, NET_H, DTS, TEST_C, ADAPTER_TEST,
+              BUILD, PATCH, INVENTORY, AUDIT, PLAN, BOARD, DEFCONFIG, DEFAULTS,
               *SERIES18, *SERIES17]
     for path in inputs:
         if not path.is_file():
@@ -661,7 +789,7 @@ def main():
         check_binary(binary)
         check_adapter(scratch)
         check_inventory(scratch)
-    print('PASS gta4l wifi host core + W1/W2/W3/W4 wiring (static, ASan/UBSan '
+    print('PASS gta4l wifi host core + W1/W2/W3/W4/W5 wiring (static, ASan/UBSan '
           'wire and adapter tests, fuzz, pins, audit, inventory)')
 
 
