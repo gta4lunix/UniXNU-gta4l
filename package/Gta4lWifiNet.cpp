@@ -8,10 +8,11 @@
 // interface (Gta4lWifiNet.h). Names of networks, addresses and keys are never
 // logged here.
 //
-// The networking classes are self-contained (the original IONetworkingFamily
-// is not prelinked in this kernel): IOService subclasses carry the class names
-// the system's network configuration and wireless daemon look for, and the
-// ifnet is this file's own.
+// The registry classes derive from the original IONetworkingFamily (prelinked
+// in 22H390; its own IONetworkStack personality is removed before IOBSD):
+// OriginalIONetworkingABI.h and network-original-bindings.S, written by
+// scripts/record-gta4l-network-bindings.py. The interface is not made by the
+// family and its ifnet is this file's own.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
@@ -19,9 +20,11 @@
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <libkern/OSAtomic.h>
+#include <libkern/OSKextLib.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSMetaClass.h>
+#include <libkern/c++/OSSerialize.h>
 #include <sys/kern_event.h>
 #include <sys/socket.h>
 #include <sys/sockio.h>
@@ -43,6 +46,7 @@ extern "C" {
 #include <stdarg.h>
 #include <mach/kmod.h>
 #include "Gta4lWifiNet.h"
+#include "OriginalIONetworkingABI.h"
 
 extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" void gta4l_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_Gta4lWifiNet.cpp");
@@ -305,14 +309,16 @@ int copy_in(const apple80211req &rq, void *dst, size_t size) {
 }
 int copy_association(const apple80211req &rq, assoc_parameters &out) {
   // Select only an observed wire layout, never infer it from credential contents.
-  if (rq.req_len != sizeof(assoc_request) && rq.req_len != sizeof(assoc_request27) && rq.req_len != 856) {
+  // 22H390 __performAssociation sends 900 bytes with the 32-bit authentication prefix (network at 0x10).
+  if (rq.req_len != sizeof(assoc_request) && rq.req_len != sizeof(assoc_request27) &&
+      rq.req_len != 856 && rq.req_len != 900) {
     log(4, "wifi-net: unsupported association layout: %u bytes", rq.req_len);
     return EINVAL;
   }
   union { assoc_request legacy; assoc_request27 current; uint8_t os17[856]; } wire;
   int error = copy_in(rq, &wire, sizeof wire);
   if (!error) {
-    if (rq.req_len == sizeof(assoc_request27)) {
+    if (rq.req_len == sizeof(assoc_request27) || rq.req_len == 900) {
       if (wire.current.version != 1) error = EINVAL;
       else { out = wire.current.network; log(6, "wifi-net: join auth lower %x upper %x", wire.current.auth_lower, wire.current.auth_upper); }
     } else {
@@ -417,10 +423,10 @@ int apple80211(bool set, apple80211req &rq) {
   case kOpMode: return answer_value(rq, 1);   // station
   case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x10 : 0; w[3] = 0; return copy_out(rq, w, 16);   // {version, lower: open system, upper: WPA2 personal, extension}
   case kPowerSave: return answer_value(rq, 0);
-  case kCardCaps: {   // a bitmap, bit n in byte n / 8: AES, AES-CCM, power management, short slot and preamble, WPA2, WME, short guard interval at 20 MHz
-    static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
+  case kCardCaps: {   // bitmap, bit n in byte n / 8; 22H390 requests 19 bytes: AES, AES-CCM, power management, short slot and preamble, WPA2, WME, short guard interval, named scan (22) and scan-done event (46)
+    static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19, 22, 46 };
     for (uint8_t b : has) out.raw[b / 8] |= static_cast<uint8_t>(1u << (b % 8));
-    return answer_bytes(rq, out.raw, 12); }
+    return answer_bytes(rq, out.raw, 19); }
   case kPhyMode: w[0] = 1; w[1] = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40; w[2] = st.state == NW_STA_UP ? 0x8 : 0; return copy_out(rq, w, 12);
   case kSsid: if (st.state < NW_STA_ASSOC) return ENOENT; return answer_bytes(rq, st.ssid, st.ssid_len);
   case kBssid: if (st.state < NW_STA_ASSOC) return ENOENT; return answer_bytes(rq, st.bssid, 6);
@@ -459,6 +465,10 @@ int apple80211(bool set, apple80211req &rq) {
     nw_bss_info b; const int count = nw_wifi_bss_count();
     for (int i = 0; i < count; i++) if (!nw_wifi_bss_get(i, &b) && !memcmp(b.bssid, st.bssid, 6)) { fill_result(out.res, b); return copy_out(rq, &out.res, sizeof out.res); }
     return ENOENT; }
+  case kChannelsInfo: {
+    // IO80211 passes a 0x2720-byte buffer and reads the channel count at offset 0xc; version 1, count 0 is an empty list.
+    const uint32_t hdr[4] = { 1, 0, 0, 0 };
+    return copy_out(rq, hdr, sizeof hdr); }
   default: return EOPNOTSUPP;
   }
 }
@@ -494,39 +504,104 @@ errno_t if_ioctl(ifnet_t, unsigned long cmd, void *data) {
 
 class IO80211Controller : public IOService { OSDeclareDefaultStructors(IO80211Controller); };
 OSDefineMetaClassAndStructors(IO80211Controller, IOService);
-class IONetworkInterface : public IOService { OSDeclareDefaultStructors(IONetworkInterface); };
-OSDefineMetaClassAndStructors(IONetworkInterface, IOService);
-// The system's network configuration and wireless daemon tell a wireless interface by its class name.
+// The system's network configuration and wireless daemon tell a wireless interface by its class name, IO80211Interface, and find it
+// as an IONetworkInterface. That base is the original IONetworkingFamily's: the interface is not made by the family and its ifnet is
+// this file's own, so every IOService slot the original overrides is replaced by the IOService one and no original
+// IONetworkInterface method runs on this object; the build checks that in the compiled table.
 class IO80211Interface : public IONetworkInterface {
   OSDeclareDefaultStructors(IO80211Interface);
  public:
-  IOReturn newUserClient(task_t, void *, UInt32 type, OSDictionary *, IOUserClient **) APPLE_KEXT_OVERRIDE {
+  void free() APPLE_KEXT_OVERRIDE { IOService::free(); }
+  bool serializeProperties(OSSerialize *s) const APPLE_KEXT_OVERRIDE { return IOService::serializeProperties(s); }
+  bool requestTerminate(IOService *provider, IOOptionBits options) APPLE_KEXT_OVERRIDE { return IOService::requestTerminate(provider, options); }
+  bool willTerminate(IOService *provider, IOOptionBits options) APPLE_KEXT_OVERRIDE { return IOService::willTerminate(provider, options); }
+  bool handleOpen(IOService *client, IOOptionBits options, void *arg) APPLE_KEXT_OVERRIDE { return IOService::handleOpen(client, options, arg); }
+  void handleClose(IOService *client, IOOptionBits options) APPLE_KEXT_OVERRIDE { IOService::handleClose(client, options); }
+  bool handleIsOpen(const IOService *client) const APPLE_KEXT_OVERRIDE { return IOService::handleIsOpen(client); }
+  IOReturn message(UInt32 type, IOService *provider, void *argument) APPLE_KEXT_OVERRIDE { return IOService::message(type, provider, argument); }
+  IOReturn newUserClient(task_t, void *, UInt32 type, IOUserClient **) APPLE_KEXT_OVERRIDE { return refuse(type); }
+  IOReturn newUserClient(task_t, void *, UInt32 type, OSDictionary *, IOUserClient **) APPLE_KEXT_OVERRIDE { return refuse(type); }
+  IOReturn powerStateWillChangeTo(IOPMPowerFlags flags, unsigned long state, IOService *device) APPLE_KEXT_OVERRIDE {
+    return IOService::powerStateWillChangeTo(flags, state, device);
+  }
+  IOReturn powerStateDidChangeTo(IOPMPowerFlags flags, unsigned long state, IOService *device) APPLE_KEXT_OVERRIDE {
+    return IOService::powerStateDidChangeTo(flags, state, device);
+  }
+  // Pure in the original; only the family's own code would call it, and none of it holds this object.
+  void original178() APPLE_KEXT_OVERRIDE { log(3, "wifi-net: an original IONetworkInterface method was called on the Wi-Fi interface"); }
+ private:
+  static IOReturn refuse(UInt32 type) {
     static unsigned said; if (said++ < 4) log(6, "wifi-net: a user client of type %u was asked for: none offered (ioctl path)", static_cast<unsigned>(type));
     return kIOReturnUnsupported;
   }
 };
 OSDefineMetaClassAndStructors(IO80211Interface, IONetworkInterface);
 
-// The network configuration's interface namer waits for a service of this class, opens it and only then publishes that IOKit is quiet;
-// everything that lists interfaces (the wireless daemon among them) waits for that. Interfaces here are named when they are made, so the
-// commands it sends (as properties of its connection) are only logged.
-class IONetworkStackUserClient : public IOUserClient {
-  OSDeclareDefaultStructors(IONetworkStackUserClient);
+// The network configuration's interface namer waits for an IONetworkStack, opens it and only then publishes that IOKit is quiet;
+// everything that lists interfaces (the wireless daemon among them) waits for that. Interfaces here are named when they are made, so
+// the commands it sends (as properties of its connection) are only logged. The stack class is the original family's; its own
+// personality is removed before IOBSD (patches/xnu-11417/gta4l-wifi-network-family.patch), and every IOService slot the original
+// overrides is replaced here. This class supplies the user client's methods; the client itself is an original
+// IONetworkStackUserClient (gta4l_stack_client below).
+class Gta4lNetworkStackUserClient : public IOUserClient {
+  OSDeclareDefaultStructors(Gta4lNetworkStackUserClient);
  public:
   IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE {
-    (void)properties;
     static unsigned said;
-    if (said++ < 16) log(6, "wifi-net: network stack command received");
+    if (said++ < 16) log(6, "wifi-net: network stack command received (properties %d)", properties != nullptr);
     return kIOReturnSuccess;
   }
   IOReturn clientClose() APPLE_KEXT_OVERRIDE { terminate(); return kIOReturnSuccess; }
 };
-OSDefineMetaClassAndStructors(IONetworkStackUserClient, IOUserClient);
-class IONetworkStack : public IOService {
-  OSDeclareDefaultStructors(IONetworkStack);
+OSDefineMetaClassAndStructors(Gta4lNetworkStackUserClient, IOUserClient);
+
+// The configuration daemon's sandbox lets it open a user client of the class IONetworkStackUserClient only (a client of another name
+// failed MACF in configd, the interface namer never finished and the wireless daemon waited for it). That class is the original
+// family's, so the client is an original instance allocated by name, whose table is a copy of its own with the IOUserClient slots the
+// original overrides (OriginalIONetworkingABI.h) taken from Gta4lNetworkStackUserClient's: setProperties and clientClose are this
+// file's, start, initWithTask and clientDied the native IOUserClient ones. Its destructors and getMetaClass stay the original's.
+// Every other slot must already be the same in both tables, or no client is made.
+extern "C" void *gta4l_stack_client_table[] __asm__("__ZTV27Gta4lNetworkStackUserClient");
+static IOUserClient *gta4l_stack_client() {
+  static void **table;
+  static bool refused;
+  OSObject *object = refused ? nullptr : OSMetaClass::allocClassWithName("IONetworkStackUserClient");
+  IOUserClient *client = OSDynamicCast(IOUserClient, object);
+  if (!client) { OSSafeReleaseNULL(object); return nullptr; }
+  void **original = *reinterpret_cast<void ***>(client);
+  if (!table) {
+    void **ours = gta4l_stack_client_table + 2;
+    bool replaced[kIONetworkStackUserClientSlots] = {};
+    for (unsigned slot : kIONetworkStackUserClientReplaced) replaced[slot] = true;
+    for (unsigned slot = 0; slot < kIONetworkStackUserClientSlots; ++slot) {
+      if (slot == 0 || slot == 1 || slot == 7 || replaced[slot] || original[slot] == ours[slot]) continue;
+      log(3, "wifi-net: the original stack client's slot %u differs from IOUserClient; no client is made", slot);
+      refused = true; client->release(); return nullptr;
+    }
+    void **copy = static_cast<void **>(IOMalloc(kIONetworkStackUserClientSlots * sizeof(void *)));
+    if (!copy) { client->release(); return nullptr; }
+    memcpy(copy, original, kIONetworkStackUserClientSlots * sizeof(void *));
+    for (unsigned slot : kIONetworkStackUserClientReplaced) copy[slot] = ours[slot];
+    table = copy;
+  }
+  *reinterpret_cast<void ***>(client) = table;
+  return client;
+}
+
+class Gta4lNetworkStack : public IONetworkStack {
+  OSDeclareDefaultStructors(Gta4lNetworkStack);
  public:
+  void free() APPLE_KEXT_OVERRIDE { IOService::free(); }
+  IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE { return IOService::setProperties(properties); }
+  bool didTerminate(IOService *provider, IOOptionBits options, bool *defer) APPLE_KEXT_OVERRIDE { return IOService::didTerminate(provider, options, defer); }
+  bool start(IOService *provider) APPLE_KEXT_OVERRIDE { return IOService::start(provider); }
+  void stop(IOService *provider) APPLE_KEXT_OVERRIDE { IOService::stop(provider); }
+  bool finalize(IOOptionBits options) APPLE_KEXT_OVERRIDE { return IOService::finalize(options); }
+  IOReturn newUserClient(task_t task, void *security, UInt32 type, IOUserClient **handler) APPLE_KEXT_OVERRIDE {
+    return newUserClient(task, security, type, nullptr, handler);
+  }
   IOReturn newUserClient(task_t task, void *security, UInt32 type, OSDictionary *, IOUserClient **handler) APPLE_KEXT_OVERRIDE {
-    IONetworkStackUserClient *client = OSTypeAlloc(IONetworkStackUserClient);
+    IOUserClient *client = gta4l_stack_client();
     if (!client || !client->initWithTask(task, security, type)) { OSSafeReleaseNULL(client); return kIOReturnNoMemory; }
     if (!client->attach(this)) { client->release(); return kIOReturnError; }
     if (!client->start(this)) { client->detach(this); client->release(); return kIOReturnError; }
@@ -534,7 +609,7 @@ class IONetworkStack : public IOService {
     *handler = client; return kIOReturnSuccess;
   }
 };
-OSDefineMetaClassAndStructors(IONetworkStack, IOService);
+OSDefineMetaClassAndStructors(Gta4lNetworkStack, IONetworkStack);
 
 namespace {
 
@@ -547,7 +622,7 @@ IOService *publish(IOService *service, IOService *provider, const char *name) {
 }
 void publish_registry(const char *ifname) {
   IOService *platform = IOService::getPlatform();
-  if (IONetworkStack *stack = OSTypeAlloc(IONetworkStack)) {
+  if (Gta4lNetworkStack *stack = OSTypeAlloc(Gta4lNetworkStack)) {
     if (!stack->init() || !publish(stack, platform, "IONetworkStack")) log(3, "wifi-net: the network stack service did not start"); else { log(6, "wifi-net: network stack published"); stack->release(); } }
   IO80211Controller *controller = OSTypeAlloc(IO80211Controller);
   IO80211Interface *wlan = OSTypeAlloc(IO80211Interface);
@@ -607,6 +682,12 @@ extern "C" int gta4l_wifi_board_mac(uint8_t mac[6]) {
 
 extern "C" void gta4l_wifi_net_start(const uint8_t mac[6]) {
   if (gIf) return;
+  // The registry classes derive from the original family's; its metaclasses exist once the family is loaded. Nothing else loads it
+  // at this point: its own IONetworkStack personality is removed before IOBSD.
+  const OSReturn family = OSKextLoadKextWithIdentifier("com.apple.iokit.IONetworkingFamily");
+  if (family != kOSReturnSuccess) {
+    log(3, "wifi-net: the original IONetworkingFamily did not load: 0x%x", static_cast<unsigned>(family)); return;
+  }
   void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
   if (!handle) { log(3, "wifi-net: network classes: no module handle"); return; }
   gta4l_wifi_net_static_init();

@@ -63,7 +63,8 @@ def main():
         expected = prof['kernel']['prelink']['roots']
         assert roots[:len(expected)] == expected, '18 prelink roots must keep the profile roots'
         assert roots[len(expected):] == ['com.apple.iokit.IOUSBDeviceFamily',
-                                         'com.apple.driver.AppleUSBDeviceMux']
+                                         'com.apple.driver.AppleUSBDeviceMux',
+                                         'com.apple.iokit.IONetworkingFamily']
     if PROFILE17.is_file():
         prof = tomllib.loads(PROFILE17.read_text())
         expected = prof['kernel']['prelink']['roots']
@@ -81,9 +82,12 @@ def main():
         lines = series.read_text().splitlines()
         assert 'device:patches/xnu-11417/gta4l-union-one-volume.patch' in lines, series.name
         assert 'device:patches/xnu/gta4l-union-statfs-fsid.patch' not in lines, series.name
-        assert lines[-1].endswith('gta4l-usb.patch') or (
-            lines[-1].endswith('gta4l-wifi-probe.patch') and
-            lines[-2].endswith('gta4l-usb.patch')
+        assert (lines[-1].endswith('gta4l-usb.patch') or
+                (lines[-1].endswith('gta4l-wifi-probe.patch') and
+                 lines[-2].endswith('gta4l-usb.patch')) or
+                (lines[-1].endswith('gta4l-wifi-network-family.patch') and
+                 lines[-2].endswith('gta4l-wifi-probe.patch') and
+                 lines[-3].endswith('gta4l-usb.patch'))
         ), f'{series.name}: USB patch must precede the Wi-Fi probe patch'
         assert lines.index('device:patches/xnu-11417/gta4l-union-one-volume.patch') < lines.index(
             'device:patches/xnu/gta4l-reset.patch'), series.name

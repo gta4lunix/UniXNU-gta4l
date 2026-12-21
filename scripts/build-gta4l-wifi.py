@@ -15,11 +15,20 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import shutil
+import struct
 import subprocess
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'build/gta4l-wifi'
 OUT.mkdir(parents=True, exist_ok=True)
+PRELINK = ROOT / 'kits/XnuPrelink'
+if not (PRELINK / 'native_prelink.py').is_file():
+    PRELINK = ROOT.parent / 'UniXNU/kits/XnuPrelink'
+sys.path.insert(0, str(PRELINK))
+import native_prelink as np  # noqa: E402
 
 CANDIDATES = []
 if os.environ.get('UNIXNU_DEVICE'):
@@ -40,6 +49,9 @@ SOURCES = [
 CXX_SOURCES = [
     ('Gta4lWifiNet.cpp', 'Gta4lWifiNet.h', 'Gta4lWifiNet.o'),
 ]
+BINDINGS = DEVICE / 'network-original-bindings.S'
+ABI_HEADER = DEVICE / 'OriginalIONetworkingABI.h'
+ABI_JSON = DEVICE / 'network-original.json'
 RECORD = (ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
           / 'bsd/DEVELOPMENT/bsd_init.o.json')
 CXX_RECORD = (ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
@@ -51,6 +63,9 @@ for source, header, _ in SOURCES + CXX_SOURCES:
         raise SystemExit(f'missing source: {DEVICE / source}')
     if not (DEVICE / header).is_file():
         raise SystemExit(f'missing header: {DEVICE / header}')
+for path in (BINDINGS, ABI_HEADER, ABI_JSON):
+    if not path.is_file():
+        raise SystemExit(f'missing source: {path}')
 
 if not RECORD.is_file():
     stub = OUT / 'FirstPassStub.c'
@@ -131,11 +146,89 @@ for source, header, obj in CXX_SOURCES:
             (OUT / obj).read_bytes()).hexdigest(),
     })
 
+def require(value, why):
+    if not value:
+        raise SystemExit('build-gta4l-wifi: ' + why)
+
+
+# The registry classes derive from the original IONetworkingFamily (OriginalIONetworkingABI.h and
+# network-original-bindings.S, written by scripts/record-gta4l-network-bindings.py). Every IOService slot
+# the original class overrides must be this file's own, and each original class's own slots must reach
+# the recorded original methods.
+raw = (OUT / 'Gta4lWifiNet.o').read_bytes()
+image = np.macho(raw)
+symtab = next(offset for c, offset, _ in image['commands'] if c == 2)
+sym_off, count, str_off, _ = struct.unpack_from('<4I', raw, symtab + 8)
+symbols = []
+for i in range(count):
+    name_at, kind, _, _, value = struct.unpack_from('<IBBHQ', raw, sym_off + i * 16)
+    symbols.append((raw[str_off + name_at:raw.index(b'\0', str_off + name_at)].decode(), value, kind))
+relocations = {}
+for segment in image['segments']:
+    for section in segment['sections']:
+        reloc_off, reloc_count = struct.unpack_from('<2I', raw, section['command_offset'] + 56)
+        for i in range(reloc_count):
+            address, bits = struct.unpack_from('<2I', raw, reloc_off + i * 8)
+            if bits >> 27 & 1 and bits >> 28 == 0 and bits >> 25 & 3 == 3:
+                relocations[section['va'] + address] = symbols[bits & 0xffffff][0]
+original = json.loads(ABI_JSON.read_text())['classes']
+bound = set(re.findall(r'^\.set (\S+),', BINDINGS.read_text(), re.M))
+for ours, base in {'IO80211Interface': 'IONetworkInterface', 'Gta4lNetworkStack': 'IONetworkStack'}.items():
+    spec = original[base]
+    table = next(value for name, value, _ in symbols if name == f'__ZTV{len(ours)}{ours}')
+    names = [relocations.get(table + 16 + i * 8) for i in range(spec['slots'])]
+    require(all(names) and table + 16 + spec['slots'] * 8 not in relocations, f'{ours}: exactly {spec["slots"]} compiled slots')
+    own = (f'__ZN{len(ours)}{ours}', f'__ZNK{len(ours)}{ours}')
+    for slot in spec['overrides']:
+        require(names[slot].startswith(own), f'{ours}: slot {slot} is the original {base} override, compiled to {names[slot]}')
+    for slot in range(168, spec['slots']):
+        if slot in spec['pure']:
+            require(names[slot].startswith(own), f'{ours}: pure slot {slot} must be its own')
+        else:
+            require(names[slot] == f'__ZN{len(base)}{base}11original{slot}Ev' and names[slot] in bound,
+                    f'{ours}: slot {slot} reaches the original')
+# The stack user client is an original instance whose IOUserClient overrides come from this table at
+# run time (slots in OriginalIONetworkingABI.h): it owns only setProperties and clientClose of them.
+ours = 'Gta4lNetworkStackUserClient'
+client = original['IONetworkStackUserClient']
+table = next(value for name, value, _ in symbols if name == f'__ZTV{len(ours)}{ours}')
+names = [relocations.get(table + 16 + i * 8) for i in range(client['slots'])]
+require(all(names) and table + 16 + client['slots'] * 8 not in relocations, f'{ours}: exactly {client["slots"]} slots')
+owned = [i for i, name in enumerate(names) if name.startswith((f'__ZN{len(ours)}{ours}', f'__ZNK{len(ours)}{ours}'))]
+require(owned == [0, 1, 7, 44, 172], f'{ours} owns ' + str(owned))
+require(set(client['overrides']) - {0, 1, 7} == {44, 86, 170, 172, 173}, 'recorded stack client overrides')
+undefined = {name for name, _, kind in symbols if kind == 1 and re.search(r'IONetwork(Interface|Stack)', name)}
+require(undefined and undefined <= bound, 'unrecorded original imports: ' + ', '.join(sorted(undefined - bound)))
+require(not any(re.search(r'IONetwork(Interface|Stack)D[01]Ev$', name) for name in undefined),
+        'abstract original destructors must not be used')
+
+xcrun = os.environ.get('XCRUN') or shutil.which('xcrun')
+if not xcrun:
+    candidate = Path(os.environ.get('UNIXNU_TOOLCHAIN', '/opt/unixnu-linux')) / 'bin/xcrun'
+    if candidate.is_file():
+        xcrun = str(candidate)
+if not xcrun:
+    raise SystemExit('build-gta4l-wifi: xcrun not found for the original bindings')
+sdk = subprocess.check_output([xcrun, '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+bindings_obj = OUT / 'network-original-bindings.o'
+subprocess.run([xcrun, '--sdk', 'iphoneos', 'clang',
+                '-target', os.environ.get('DARWIN_TRIPLE', 'arm64-apple-ios17.0'),
+                '-isysroot', sdk, '-c', str(BINDINGS), '-o', str(bindings_obj)], check=True)
+objects.append(bindings_obj)
+source_records.append({
+    'source': 'network-original-bindings.S',
+    'source_sha256': hashlib.sha256(BINDINGS.read_bytes()).hexdigest(),
+    'header': 'OriginalIONetworkingABI.h',
+    'header_sha256': hashlib.sha256(ABI_HEADER.read_bytes()).hexdigest(),
+    'object_sha256': hashlib.sha256(bindings_obj.read_bytes()).hexdigest(),
+})
+
 ARCHIVE.unlink(missing_ok=True)
 subprocess.run(['ar', 'rcs', str(ARCHIVE), *[str(o) for o in objects]],
                check=True)
 report = {
     'sources': source_records,
+    'abi_json_sha256': hashlib.sha256(ABI_JSON.read_bytes()).hexdigest(),
     'archive_sha256': hashlib.sha256(ARCHIVE.read_bytes()).hexdigest(),
     'mode': 'W1 read-only probe plus W2 MPSS boot, W3 GLINK/QRTR/rmtfs/WLFW link, W4 SMMU/CE/HTC/WMI/HTT passive scan and W5 en0/Apple80211/station join',
     'runtime_qualified': False,

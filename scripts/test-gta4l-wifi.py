@@ -9,6 +9,7 @@ pin manifest and W0 audit document, and verifies the W1 read-only probe, W2
 MPSS boot, W3 link and W4 SMMU/CE/HTC/WMI/HTT scan wiring. No kernel, image or device is touched.
 """
 import argparse
+import json
 import re
 import subprocess
 import sys
@@ -483,8 +484,9 @@ def check_static():
     assert 'GTA4L_WIFI_TRACE' in mpss
     assert 'gta4l_emmc_wifi_write' not in mpss
     # W5 layer: en0, Apple80211, station join and WPA2-Personal behind
-    # gta4l-wifi=5. The network side is self-contained; no original
-    # IONetworkingFamily prelink or bindings are required.
+    # gta4l-wifi=5. The registry classes derive from the original prelinked
+    # IONetworkingFamily; its IONetworkStack personality is removed before
+    # IOBSD and the original IONetworkStackUserClient instance is used.
     for needle in (
             '#ifdef __cplusplus', 'extern "C" {', 'struct nw_bss_info',
             'struct nw_wifi_status', 'struct nw_wifi_events',
@@ -513,7 +515,14 @@ def check_static():
             'sizeof(assoc_request) == 592',
             'sizeof(assoc_request27) == 656',
             'sizeof(channels_list) == 4824', 'sizeof(link_event) == 32',
-            'gta4l_wifi_board_mac', 'gta4l_wifi_net_start'):
+            'gta4l_wifi_board_mac', 'gta4l_wifi_net_start',
+            'OriginalIONetworkingABI.h', 'OSKextLoadKextWithIdentifier',
+            'com.apple.iokit.IONetworkingFamily',
+            'kIONetworkStackUserClientReplaced', 'Gta4lNetworkStack',
+            'Gta4lNetworkStackUserClient', 'gta4l_stack_client',
+            'IOService::serializeProperties', 'original178',
+            'rq.req_len != 900', 'answer_bytes(rq, out.raw, 19)',
+            'case kChannelsInfo'):
         assert needle in net_cpp, needle
     assert 'Gta4lWifiNet.cpp' in build
     assert 'Gta4lWifiNet.h' in build
@@ -521,8 +530,27 @@ def check_static():
     assert 'llvm-objcopy' in build
     assert '--remove-section=__DATA,__mod_init_func' in build
     assert '--globalize-symbol=__GLOBAL__sub_I_Gta4lWifiNet.cpp' in build
-    assert 'com.apple.iokit.IONetworkingFamily' not in net_cpp
-    assert 'com.apple.iokit.IONetworkingFamily' not in board
+    assert 'com.apple.iokit.IONetworkingFamily' in net_cpp
+    assert board.count('"com.apple.iokit.IONetworkingFamily"') == 1
+    assert 'network-original-bindings.S' in build
+    assert 'OriginalIONetworkingABI.h' in build
+    assert 'network-original.json' in build
+    abi = (ROOT / 'package' / 'OriginalIONetworkingABI.h').read_text()
+    bindings = (ROOT / 'package' / 'network-original-bindings.S').read_text()
+    abi_json = json.loads((ROOT / 'package' / 'network-original.json').read_text())
+    assert abi_json['kernelcache_sha256'] == (
+        '6cbf58bc00841c3e76af9c6731a6435a788088b9497c0cd8d675b37fceb0e028')
+    assert 'class IONetworkInterface' in abi and 'class IONetworkStack' in abi
+    assert 'kIONetworkStackUserClientSlots = 186' in abi
+    assert '{44, 86, 170, 172, 173}' in abi
+    assert '.set __ZN14IONetworkStackC2EPK11OSMetaClass,' in bindings
+    assert '.set __ZTV18IONetworkInterface,' in bindings
+    family_patch = (ROOT / 'patches' / 'xnu-11417' /
+                    'gta4l-wifi-network-family.patch').read_text()
+    assert 'GTA4L net: original IONetworkStack personalities' in family_patch
+    assert 'gIOCatalogue->removeDrivers(match, false)' in family_patch
+    assert 'gta4l-wifi-network-family.patch' in SERIES18[1].read_text()
+    assert 'gta4l-wifi-network-family.patch' not in SERIES17[0].read_text()
     assert 'compatible = "qcom,wcn3990-wifi"' in dts
     assert 'unixnu,adt-name = "wlan"' in dts
     assert 'status = "okay"' in dts
@@ -596,7 +624,8 @@ def check_static():
     # behind the normal bsd_init compile record.
     for needle in ('Gta4lWifiCore.c', 'Gta4lWifiMpss.c',
                    'libGta4lWifi.a', 'bsd_init.o.json',
-                   'gta4l_wifi_probe_start'):
+                   'gta4l_wifi_probe_start', 'network-original-bindings.S',
+                   'Gta4lWifiNet.o'):
         assert needle in build, needle
     # 18-only wiring; absent from 17 and from the default boot line.
     assert 'build-gta4l-wifi.py' in board

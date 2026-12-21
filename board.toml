@@ -460,7 +460,9 @@ security-domain = 1
 
 # 22H390 kernel prelink roots: the profile's list plus Apple's native USB device
 # stack (IOUSBDeviceFamily, its AppleUSBCommon dependency and AppleUSBDeviceMux)
-# so a 22H390 IOUSBDeviceController subclass can attach to the system usbmux.
+# so a 22H390 IOUSBDeviceController subclass can attach to the system usbmux,
+# and the original IONetworkingFamily whose classes the Wi-Fi registry derives
+# from (its IONetworkStack personality is removed before IOBSD).
 [os_overrides."ipados-18.7.12-22H390".kernel.prelink]
 roots = [
   "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib",
@@ -496,4 +498,5 @@ roots = [
   "com.apple.iokit.IOHIDEventDriver",
   "com.apple.iokit.IOUSBDeviceFamily",
   "com.apple.driver.AppleUSBDeviceMux",
+  "com.apple.iokit.IONetworkingFamily",
 ]

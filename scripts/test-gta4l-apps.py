@@ -83,9 +83,12 @@ def main():
         lines = [line.strip() for line in series.read_text().splitlines() if line.strip()]
         entry = 'device:patches/xnu-11417/gta4l-staged-apps.patch'
         assert entry in lines, series.name
-        assert lines[-1].endswith('gta4l-usb.patch') or (
-            lines[-1].endswith('gta4l-wifi-probe.patch') and
-            lines[-2].endswith('gta4l-usb.patch')), series.name
+        assert (lines[-1].endswith('gta4l-usb.patch') or
+                (lines[-1].endswith('gta4l-wifi-probe.patch') and
+                 lines[-2].endswith('gta4l-usb.patch')) or
+                (lines[-1].endswith('gta4l-wifi-network-family.patch') and
+                 lines[-2].endswith('gta4l-wifi-probe.patch') and
+                 lines[-3].endswith('gta4l-usb.patch'))), series.name
         assert lines.index(entry) < lines.index('device:patches/xnu-11417/gta4l-union-one-volume.patch')
     lines17 = [line.strip() for line in SERIES17.read_text().splitlines() if line.strip() and not line.lstrip().startswith('#')]
     assert 'gta4l-staged-apps.patch' not in '\n'.join(lines17)

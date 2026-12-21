@@ -265,9 +265,12 @@ def main():
         text = series.read_text()
         assert 'gta4l-usb.patch' in text, series.name
         lines = [l for l in text.splitlines() if l.strip() and not l.startswith('#')]
-        assert lines[-1].endswith('gta4l-usb.patch') or (
-            lines[-1].endswith('gta4l-wifi-probe.patch') and
-            lines[-2].endswith('gta4l-usb.patch')
+        assert (lines[-1].endswith('gta4l-usb.patch') or
+                (lines[-1].endswith('gta4l-wifi-probe.patch') and
+                 lines[-2].endswith('gta4l-usb.patch')) or
+                (lines[-1].endswith('gta4l-wifi-network-family.patch') and
+                 lines[-2].endswith('gta4l-wifi-probe.patch') and
+                 lines[-3].endswith('gta4l-usb.patch'))
         ), f'{series.name}: usb patch must precede the Wi-Fi probe patch'
     for series in SERIES17:
         lines = [l for l in series.read_text().splitlines()
