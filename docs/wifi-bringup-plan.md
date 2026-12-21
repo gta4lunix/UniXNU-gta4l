@@ -243,6 +243,7 @@ Still to add for W5:
 - **Exit criterion:** Passive scan receives valid 802.11 beacons across 2.4 GHz and 5 GHz with zero SMMU global/CB faults and zero `smp2p-wlan` crash indications.
 
 ### Stage W5 — iPadOS `en0`, Apple80211, DHCP & `wpa_supplicant` 2.12 (`gta4l-wifi=5`)
+- **Hardware status (2026-12-21, `w5fix`, BOOT `2460d08e…`, payload `8e37feeb…`, kernel `8a517be6…`, log generations 203/204):** Wi-Fi MMIO mappings no longer use the fixed 8 MiB `io_submap`; `ml_io_map_unmappable(..., 7u)` plus cleanup unmaps fixed the `kmem_alloc` panic at ~89 s in the SPMI/buttons path. The tablet booted to SpringBoard and stayed up 600 s, auto-returned to TWRP at 669.4 s, and logged `/chosen` + `/arm-io/wlan` address properties, `IONetworkStack`/controller/interface publication, `en0` attachment, W4 scan (38 channels, 18 BSS, best SNR 63) and `wifid` Apple80211 requests (`kCardCaps`, `kPower`, `kSsid`, `kChannel`, `kRssi`). No scan/join request from `wifid` was observed yet, so DHCP and join remain open.
 - **W5a (Open network + OS plumbing):**
   1. Add `com.apple.iokit.IONetworkingFamily` to `board.toml` prelink roots, add `/arm-io/wlan` and `/chosen/mac-address-wifi0` in ADT, and link `Gta4lWifiNet.cpp` behind `nw_wifi_*`.
   2. Verify `en0` attaches, `wifid` discovers the `IO80211Controller` (`Infrastructure`), Settings → Wi-Fi lists scanned networks, open-network join (`PE_PEER_ASSOC` + `VDEV_UP`) succeeds, `bpf_attach` delivers DHCP offer/ack, and `curl`/Safari loads HTTP/HTTPS.

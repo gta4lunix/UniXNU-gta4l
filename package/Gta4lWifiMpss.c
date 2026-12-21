@@ -28,7 +28,6 @@
 
 #define GTA4L_WIFI_ARG "gta4l-wifi"
 
-extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern void IOSleep(unsigned int milliseconds);
 extern void thread_terminate(thread_t thread);
 extern void gta4l_log_flush_now(void);
@@ -816,9 +815,12 @@ wp_w2_rpm_init(struct wp_w2_state *w2)
 	uint32_t elapsed = 0u;
 	int status;
 
-	w2->rpm = (uintptr_t)ml_io_map(GTA4L_WIFI_RPM_MSG_RAM_BASE,
-	    GTA4L_WIFI_RPM_MSG_RAM_SIZE);
-	w2->apcs = (uintptr_t)ml_io_map(GTA4L_WIFI_APCS_GLB_BASE, 0x1000u);
+	/* Wi-Fi never consumes the fixed 8 MiB io_submap; map through
+	 * kernel_map and unmap in cleanup. */
+	w2->rpm = (uintptr_t)ml_io_map_unmappable(
+	    GTA4L_WIFI_RPM_MSG_RAM_BASE, GTA4L_WIFI_RPM_MSG_RAM_SIZE, 7u);
+	w2->apcs = (uintptr_t)ml_io_map_unmappable(
+	    GTA4L_WIFI_APCS_GLB_BASE, 0x1000u, 7u);
 	if (w2->rpm == 0u || w2->apcs == 0u) {
 		GTA4L_WIFI_LOG("rpm map=0 msg=0x%x apcs=0x%x",
 		    (unsigned)w2->rpm, (unsigned)w2->apcs);
@@ -1329,6 +1331,24 @@ wp_w2_cleanup(struct wp_w2_state *w2)
 		IOFreeContiguous(w2->meta, WP_W2_META_BYTES);
 		w2->meta = NULL;
 		w2->meta_pa = 0u;
+	}
+	if (w2->modem != 0u) {
+		ml_io_unmap((vm_offset_t)w2->modem,
+		    GTA4L_WIFI_MODEM_REGION_SIZE);
+		w2->modem = 0u;
+	}
+	if (w2->smem != 0u) {
+		ml_io_unmap((vm_offset_t)w2->smem, GTA4L_WIFI_SMEM_SIZE);
+		w2->smem = 0u;
+	}
+	if (w2->rpm != 0u) {
+		ml_io_unmap((vm_offset_t)w2->rpm,
+		    GTA4L_WIFI_RPM_MSG_RAM_SIZE);
+		w2->rpm = 0u;
+	}
+	if (w2->apcs != 0u) {
+		ml_io_unmap((vm_offset_t)w2->apcs, 0x1000u);
+		w2->apcs = 0u;
 	}
 }
 
@@ -4759,14 +4779,14 @@ wp_w4_ce_power_up(struct wp_w4_state *w4)
 {
 	unsigned int id;
 
-	w4->regs = (uint8_t *)(uintptr_t)ml_io_map(WP_W4_CE_MAP_BASE,
-	    WP_W4_CE_MAP_BYTES);
+	w4->regs = (uint8_t *)(uintptr_t)ml_io_map_unmappable(
+	    WP_W4_CE_MAP_BASE, WP_W4_CE_MAP_BYTES, 7u);
 	if (w4->regs == NULL) {
 		GTA4L_WIFI_LOG("w4 ce-map regs=0");
 		return -2;
 	}
-	w4->shadow = (uint8_t *)(uintptr_t)ml_io_map(
-	    WP_W4_SHADOW_MAP_BASE, WP_W4_SHADOW_MAP_BYTES);
+	w4->shadow = (uint8_t *)(uintptr_t)ml_io_map_unmappable(
+	    WP_W4_SHADOW_MAP_BASE, WP_W4_SHADOW_MAP_BYTES, 7u);
 	if (w4->shadow == NULL) {
 		GTA4L_WIFI_LOG("w4 ce-map shadow=0");
 		return -2;
@@ -7685,8 +7705,8 @@ wp_w4_smmu_setup(struct wp_w4_state *w4)
 	uint32_t i;
 	int status;
 
-	w4->smmu = (uint8_t *)(uintptr_t)ml_io_map(GTA4L_WIFI_SMMU_BASE,
-	    GTA4L_WIFI_SMMU_SIZE);
+	w4->smmu = (uint8_t *)(uintptr_t)ml_io_map_unmappable(
+	    GTA4L_WIFI_SMMU_BASE, GTA4L_WIFI_SMMU_SIZE, 7u);
 	if (w4->smmu == NULL) {
 		GTA4L_WIFI_LOG("w4 smmu map=0");
 		return 0;
@@ -8795,6 +8815,21 @@ wp_w4_cleanup(struct wp_w4_state *w4)
 		    (unsigned long long)far, fsynr);
 	}
 	wp_w4_smmu_disable(w4);
+	if (w4->smmu != NULL) {
+		ml_io_unmap((vm_offset_t)(uintptr_t)w4->smmu,
+		    GTA4L_WIFI_SMMU_SIZE);
+		w4->smmu = NULL;
+	}
+	if (w4->regs != NULL) {
+		ml_io_unmap((vm_offset_t)(uintptr_t)w4->regs,
+		    WP_W4_CE_MAP_BYTES);
+		w4->regs = NULL;
+	}
+	if (w4->shadow != NULL) {
+		ml_io_unmap((vm_offset_t)(uintptr_t)w4->shadow,
+		    WP_W4_SHADOW_MAP_BYTES);
+		w4->shadow = NULL;
+	}
 	if (w4->pool != NULL) {
 		ml_io_unmap((vm_offset_t)(uintptr_t)w4->pool,
 		    GTA4L_WIFI_SMMU_DMA_MAX_BYTES);
@@ -9073,8 +9108,8 @@ wp_run_w2(int with_w3)
 	} else {
 		GTA4L_WIFI_LOG("start mode=2 probe=w2-mpss");
 	}
-	w2->smem = (uintptr_t)ml_io_map(GTA4L_WIFI_SMEM_BASE,
-	    GTA4L_WIFI_SMEM_SIZE);
+	w2->smem = (uintptr_t)ml_io_map_unmappable(
+	    GTA4L_WIFI_SMEM_BASE, GTA4L_WIFI_SMEM_SIZE, 7u);
 	if (w2->smem == 0u) {
 		GTA4L_WIFI_LOG("smem map=0");
 		goto done;
@@ -9193,19 +9228,25 @@ wp_thread(void *arg, wait_result_t wait_result)
 		return;
 	}
 	GTA4L_WIFI_LOG("start mode=%u probe=w1-readonly", mode);
-	smem = (uintptr_t)ml_io_map(GTA4L_WIFI_SMEM_BASE,
-	    GTA4L_WIFI_SMEM_SIZE);
+	smem = (uintptr_t)ml_io_map_unmappable(
+	    GTA4L_WIFI_SMEM_BASE, GTA4L_WIFI_SMEM_SIZE, 7u);
 	if (smem == 0u) {
 		GTA4L_WIFI_LOG("smem map=0");
 	} else {
 		wp_probe_smem(smem);
 	}
-	smmu = (uintptr_t)ml_io_map(GTA4L_WIFI_SMMU_BASE,
-	    GTA4L_WIFI_SMMU_SIZE);
+	smmu = (uintptr_t)ml_io_map_unmappable(
+	    GTA4L_WIFI_SMMU_BASE, GTA4L_WIFI_SMMU_SIZE, 7u);
 	if (smmu == 0u) {
 		GTA4L_WIFI_LOG("smmu map=0");
 	} else {
 		wp_probe_smmu(smmu);
+	}
+	if (smem != 0u) {
+		ml_io_unmap((vm_offset_t)smem, GTA4L_WIFI_SMEM_SIZE);
+	}
+	if (smmu != 0u) {
+		ml_io_unmap((vm_offset_t)smmu, GTA4L_WIFI_SMMU_SIZE);
 	}
 	wp_probe_scm();
 	GTA4L_WIFI_LOG("done smmu-write=0 rpm-write=0 mpss-boot=0");

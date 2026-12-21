@@ -293,7 +293,7 @@ def check_static():
     for banned in ('0x045f0000', '0x06080000', '0x4ab00000',
                    '0x51900000', 'PAS_INIT_IMAGE', 'PAS_MEM_SETUP',
                    'gta4l_wifi_rpm_build', 'gta4l_wifi_wlfw',
-                   'gta4l_wifi_qrtr', 'ml_io_map_unmappable'):
+                   'gta4l_wifi_qrtr', 'ml_io_map('):
         assert banned not in w1_clean, banned
     # No MMIO store in the W1 adapter; only SMC reads and register reads.
     assert not re.search(r'\*\s*\(\s*volatile[^)]*\)\s*=', w1_clean)
@@ -323,6 +323,11 @@ def check_static():
             'gta4l_wifi_smp2p_build_outbound',
             'gta4l_wifi_modem_pin_find',
             'ml_io_map_unmappable',
+            'ml_io_unmap',
+            'w2->modem',
+            'w2->smem',
+            'w2->rpm',
+            'w2->apcs',
             'IOMallocContiguous',
             'IOFreeContiguous',
             'FlushPoC_DcacheRegion',
@@ -441,6 +446,11 @@ def check_static():
             'gta4l_wifi_htt_rx_ring_fill',
             'GTA4L_WIFI_WMI_CHANNELS',
             'wp_w4_start', 'wp_w4_step', 'wp_w4_cleanup',
+            'ml_io_map_unmappable', 'ml_io_unmap',
+            'ml_io_unmap((vm_offset_t)(uintptr_t)w4->smmu',
+            'ml_io_unmap((vm_offset_t)(uintptr_t)w4->regs',
+            'ml_io_unmap((vm_offset_t)(uintptr_t)w4->shadow',
+            'ml_io_unmap((vm_offset_t)(uintptr_t)w4->pool',
             'w4 smmu prog', 'w4 ce up', 'w4 htc ready',
             'w4 wmi service-ready', 'w4 wmi ready',
             'w4 wmi commands sent=', 'w4 scan start',
@@ -463,6 +473,11 @@ def check_static():
     # W4 is gated behind mode 4 and restores the SMMU SMR/S2CR it borrows.
     assert 'orig_smr' in w4_code and 'orig_s2cr' in w4_code
     assert 'orig_cbar' in w4_code and 'orig_cba2r' in w4_code
+    # Every Wi-Fi MMIO mapping must stay out of the fixed 8 MiB io_submap
+    # (ml_io_map) and be released by ml_io_unmap.
+    for code in (mpss, net_cpp):
+        assert 'ml_io_map(' not in code
+    assert 'ml_io_map_unmappable' in mpss and 'ml_io_unmap' in mpss
     assert 'GTA4L_WIFI_GLINK_MAX_PENDING' in header
     assert 'GTA4L_WIFI_GLINK_POLL_MAX' in core
     assert 'GTA4L_WIFI_TRACE' in mpss

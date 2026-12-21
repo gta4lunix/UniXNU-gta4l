@@ -548,7 +548,7 @@ IOService *publish(IOService *service, IOService *provider, const char *name) {
 void publish_registry(const char *ifname) {
   IOService *platform = IOService::getPlatform();
   if (IONetworkStack *stack = OSTypeAlloc(IONetworkStack)) {
-    if (!stack->init() || !publish(stack, platform, "IONetworkStack")) log(3, "wifi-net: the network stack service did not start"); else stack->release(); }
+    if (!stack->init() || !publish(stack, platform, "IONetworkStack")) log(3, "wifi-net: the network stack service did not start"); else { log(6, "wifi-net: network stack published"); stack->release(); } }
   IO80211Controller *controller = OSTypeAlloc(IO80211Controller);
   IO80211Interface *wlan = OSTypeAlloc(IO80211Interface);
   if (!platform || !controller || !wlan || !controller->init() || !wlan->init()) { OSSafeReleaseNULL(controller); OSSafeReleaseNULL(wlan); log(3, "wifi-net: registry objects not made"); return; }
@@ -556,27 +556,35 @@ void publish_registry(const char *ifname) {
   controller->setProperty("IOBuiltin", true);
   controller = static_cast<IO80211Controller *>(publish(controller, platform, "Gta4lWLANController"));
   if (!controller) { wlan->release(); log(3, "wifi-net: the controller did not start"); return; }
+  log(6, "wifi-net: controller published");
   wlan->setProperty("IOInterfaceName", ifname); wlan->setProperty("BSD Name", ifname); wlan->setProperty("IOInterfaceNamePrefix", "en");
   if (OSNumber *n = OSNumber::withNumber(static_cast<unsigned long long>(IFT_ETHER), 32)) { wlan->setProperty("IOInterfaceType", n); n->release(); }
   if (OSNumber *n = OSNumber::withNumber(0ULL, 32)) { wlan->setProperty("IOInterfaceUnit", n); n->release(); }
   wlan->setProperty("IOBuiltin", true); wlan->setProperty("IOPrimaryInterface", true); wlan->setProperty("IO80211InterfaceRole", "Infrastructure");
-  if (!publish(wlan, controller, "Gta4lWLAN")) log(3, "wifi-net: the interface service did not start"); else wlan->release();
+  if (!publish(wlan, controller, "Gta4lWLAN")) log(3, "wifi-net: the interface service did not start"); else { log(6, "wifi-net: interface published en0"); wlan->release(); }
   controller->release();
 }
 
 void publish_mac(const uint8_t mac[6]) {
+  int chosen_seen = 0;
+  int chosen_set = 0;
+  int wlan_seen = 0;
+  int wlan_set = 0;
   if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
+    chosen_seen = 1;
     if (!chosen->getProperty("mac-address-wifi0")) {
-      if (OSData *data = OSData::withBytes(mac, 6)) { chosen->setProperty("mac-address-wifi0", data); data->release(); }
+      if (OSData *data = OSData::withBytes(mac, 6)) { chosen->setProperty("mac-address-wifi0", data); chosen_set = 1; data->release(); }
     }
     chosen->release();
   }
   if (IORegistryEntry *wlan = IORegistryEntry::fromPath("/arm-io/wlan", gIODTPlane)) {
+    wlan_seen = 1;
     if (!wlan->getProperty("local-mac-address")) {
-      if (OSData *data = OSData::withBytes(mac, 6)) { wlan->setProperty("local-mac-address", data); data->release(); }
+      if (OSData *data = OSData::withBytes(mac, 6)) { wlan->setProperty("local-mac-address", data); wlan_set = 1; data->release(); }
     }
     wlan->release();
   }
+  log(6, "wifi-net: address properties chosen=%d/%d wlan=%d/%d", chosen_seen, chosen_set, wlan_seen, wlan_set);
 }
 
 }  // namespace
