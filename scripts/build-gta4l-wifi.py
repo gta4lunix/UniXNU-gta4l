@@ -44,6 +44,7 @@ if DEVICE is None:
 
 SOURCES = [
     ('Gta4lWifiCore.c', 'Gta4lWifiCore.h', 'Gta4lWifiCore.o'),
+    ('Gta4lWifiControl.c', 'Gta4lWifiControl.h', 'Gta4lWifiControl.o'),
     ('Gta4lWifiMpss.c', 'Gta4lWifiCore.h', 'Gta4lWifiMpss.o'),
 ]
 CXX_SOURCES = [

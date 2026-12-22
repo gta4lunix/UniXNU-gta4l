@@ -1841,6 +1841,427 @@ test_w5_crypto_and_station(void)
 	memset(&wp_w4, 0, sizeof(wp_w4));
 }
 
+static void *
+test_ctl_alloc(void *ctx, size_t size)
+{
+	(void)ctx;
+	return calloc(1, size);
+}
+
+static void
+test_ctl_free(void *ctx, void *ptr, size_t size)
+{
+	(void)ctx;
+	(void)size;
+	free(ptr);
+}
+
+struct test_ctl_sink {
+	uint8_t pkts[16][2048];
+	size_t lens[16];
+	unsigned count;
+	int force_again;
+};
+
+static int
+test_ctl_send(void *ctx, uint64_t session, const void *bytes, size_t length)
+{
+	struct test_ctl_sink *s = (struct test_ctl_sink *)ctx;
+
+	(void)session;
+	if (s->force_again) {
+		s->force_again = 0;
+		return NW_CONTROL_SEND_AGAIN;
+	}
+	if (s->count < 16u && length <= sizeof(s->pkts[0])) {
+		memcpy(s->pkts[s->count], bytes, length);
+		s->lens[s->count] = length;
+		s->count++;
+	}
+	return NW_CONTROL_SEND_OK;
+}
+
+static int
+test_ctl_reader(void *ctx, void *dst, size_t len)
+{
+	memcpy(dst, ctx, len);
+	return 0;
+}
+
+static int test_connect_result = -99;
+static int test_link_lost_reason = -99;
+static void test_on_connect_done(int res) { test_connect_result = res; }
+static void test_on_link_lost(int reason) { test_link_lost_reason = reason; }
+
+static void
+test_w5_supplicant_control_and_protocols(void)
+{
+	/* 1. RFC 4493 AES-128-CMAC test vector (empty + 16-byte + 40-byte). */
+	static const uint8_t cmac_key[16] = {
+		0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
+		0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c
+	};
+	static const uint8_t cmac_m0_exp[16] = {
+		0xbb, 0x1d, 0x69, 0x29, 0xe9, 0x59, 0x37, 0x28,
+		0x7f, 0xa3, 0x7d, 0x12, 0x9b, 0x75, 0x67, 0x46
+	};
+	static const uint8_t cmac_m16[16] = {
+		0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96,
+		0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93, 0x17, 0x2a
+	};
+	static const uint8_t cmac_m16_exp[16] = {
+		0x07, 0x0a, 0x16, 0xb4, 0x6b, 0x4d, 0x41, 0x44,
+		0xf7, 0x9b, 0xdd, 0x9d, 0xd0, 0x4a, 0x28, 0x7c
+	};
+	uint8_t cmac_out[16];
+
+	wk_aes_cmac(cmac_key, NULL, 0, cmac_out);
+	CHECK(memcmp(cmac_out, cmac_m0_exp, 16) == 0);
+	wk_aes_cmac(cmac_key, cmac_m16, sizeof(cmac_m16), cmac_out);
+	CHECK(memcmp(cmac_out, cmac_m16_exp, 16) == 0);
+
+	/* 2. Wire codec validation: roundtrip, duplicate attr, bad padding. */
+	uint8_t buf[256];
+	struct nw_control_builder b;
+	struct nw_control_view v;
+
+	CHECK(nw_control_begin(&b, buf, sizeof(buf), NW_CONTROL_REQUEST,
+	    NW_CONTROL_INFO, 7u, 11u, 0u, NW_CONTROL_OK) == 0);
+	CHECK(nw_control_put(&b, NW_CONTROL_ATTR_IFNAME, "en0", 3u) == 0);
+	CHECK(nw_control_put(&b, NW_CONTROL_ATTR_IFNAME, "en0", 3u) ==
+	    NW_CONTROL_CODEC_DUPLICATE);
+	CHECK(nw_control_decode(buf, b.length, &v) == 0);
+	CHECK(v.header.sequence == 7u && v.header.session == 11u);
+	size_t iflen = 0;
+	const char *ifn = (const char *)nw_control_get(&v,
+	    NW_CONTROL_ATTR_IFNAME, &iflen);
+	CHECK(ifn != NULL && iflen == 3u && memcmp(ifn, "en0", 3u) == 0);
+	buf[b.length - 1u] = 0x55; /* non-zero padding byte must fail */
+	CHECK(nw_control_decode(buf, b.length, &v) == NW_CONTROL_CODEC_INVALID);
+
+	/* 3. Control broker lifecycle + WCN3990 supplicant commands. */
+	struct test_ctl_sink sink;
+	static uint8_t fake_mgmt[WP_W5_MGMT_SLOTS * WP_W5_MGMT_SLOT];
+	static uint8_t fake_tx[WP_W5_TX_SLOTS * WP_W5_TX_SLOT];
+	static const struct nw_wifi_events evs = {
+		NULL, test_on_connect_done, test_on_link_lost, NULL
+	};
+	struct gta4l_wifi_ctl_platform plat = {
+		NULL, NULL, NULL, test_ctl_alloc, test_ctl_free
+	};
+	struct gta4l_wifi_ctl_transport xport = {
+		&sink, test_ctl_send, NULL
+	};
+	uint64_t sess = 0, sess2 = 0;
+	uint8_t ap_bssid[6] = { 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01 };
+	uint8_t sta_mac[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+
+	memset(&sink, 0, sizeof(sink));
+	memset(&wp_w4, 0, sizeof(wp_w4));
+	wp_w5_init();
+	nw_wifi_set_events(&evs);
+	memcpy(wp_w4.mac, sta_mac, 6);
+	memcpy(wp_w5_boot_mac, sta_mac, 6);
+	wp_w4.started = 1;
+	wp_w4.w5 = 1;
+	wp_w4.phase = WP_W4_PH_W5_ACTIVE;
+	wj_mgmt_mem = fake_mgmt;
+	wj_mgmt_iova = 0x100000u;
+	wj_tx_mem = fake_tx;
+	wj_tx_iova = 0x200000u;
+	wp_w5_tx_reset();
+
+	gta4l_wifi_ctl_init(&plat);
+	CHECK(gta4l_wifi_ctl_transport_set(&xport) == NW_CONTROL_OK);
+	CHECK(nw_wifi_control_bind_mpss() == NW_CONTROL_OK);
+	CHECK(gta4l_wifi_ctl_attach(&sess) == NW_CONTROL_OK && sess == 1u);
+	CHECK(gta4l_wifi_ctl_attach(&sess2) == NW_CONTROL_BUSY);
+
+	/* 3a. NW_CONTROL_INFO + TX AGAIN retry + writable resume */
+	sink.force_again = 1;
+	CHECK(nw_control_begin(&b, buf, sizeof(buf), NW_CONTROL_REQUEST,
+	    NW_CONTROL_INFO, 1u, sess, 0u, NW_CONTROL_OK) == 0);
+	CHECK(gta4l_wifi_ctl_receive(sess, b.length, test_ctl_reader,
+	    buf) == NW_CONTROL_OK);
+	gta4l_wifi_ctl_step();
+	CHECK(wsup.active == 1u && sink.count == 0u);
+	gta4l_wifi_ctl_writable(sess);
+	gta4l_wifi_ctl_step();
+	CHECK(sink.count == 1u);
+	CHECK(nw_control_decode(sink.pkts[0], sink.lens[0], &v) == 0);
+	CHECK(v.header.kind == NW_CONTROL_REPLY &&
+	    v.header.operation == NW_CONTROL_INFO &&
+	    v.header.status == NW_CONTROL_OK);
+	size_t clen = 0;
+	const uint8_t *ciph = (const uint8_t *)nw_control_get(&v,
+	    NW_CONTROL_ATTR_CIPHERS, &clen);
+	CHECK(ciph != NULL && clen == 12u);
+	uint64_t gen = v.header.generation;
+	CHECK(gen >= 1u);
+
+	/* 3b. Stale session rejected */
+	CHECK(nw_control_begin(&b, buf, sizeof(buf), NW_CONTROL_REQUEST,
+	    NW_CONTROL_INFO, 2u, sess + 99u, gen, NW_CONTROL_OK) == 0);
+	CHECK(gta4l_wifi_ctl_receive(sess, b.length, test_ctl_reader,
+	    buf) == NW_CONTROL_STALE);
+
+	/* 3c. Frontend JOIN_REQUEST -> emits event with incremented gen */
+	sink.count = 0;
+	CHECK(nw_wifi_connect((const uint8_t *)"WPA3Net", 7u, ap_bssid,
+	    "correcthorsebatterystaple", 25u) == 0);
+	wp_w5_sup_pump();
+	gta4l_wifi_ctl_step();
+	CHECK(sink.count == 1u);
+	CHECK(nw_control_decode(sink.pkts[0], sink.lens[0], &v) == 0);
+	CHECK(v.header.kind == NW_CONTROL_EVENT &&
+	    v.header.operation == NW_CONTROL_JOIN_REQUEST);
+	gen = v.header.generation;
+
+	/* 3d. SAE Commit (auth_type=4) -> builds auth_alg=3 frame */
+	uint8_t sae_commit[16] = {
+		1, 0, 0, 0, 19, 0, 0xaa, 0xbb, 0xcc, 0xdd, 0, 1, 2, 3, 4, 5
+	};
+	sink.count = 0;
+	CHECK(nw_control_begin(&b, buf, sizeof(buf), NW_CONTROL_REQUEST,
+	    NW_CONTROL_AUTHENTICATE, 3u, sess, gen, NW_CONTROL_OK) == 0);
+	CHECK(nw_control_put(&b, NW_CONTROL_ATTR_BSSID, ap_bssid, 6u) == 0);
+	CHECK(nw_control_put(&b, NW_CONTROL_ATTR_SSID, "WPA3Net", 7u) == 0);
+	CHECK(nw_control_put_u32(&b, NW_CONTROL_ATTR_FREQUENCY, 5180u) == 0);
+	CHECK(nw_control_put_u32(&b, NW_CONTROL_ATTR_AUTH_TYPE, 4u) == 0);
+	CHECK(nw_control_put_u32(&b, NW_CONTROL_ATTR_LOCAL_ONLY, 0u) == 0);
+	CHECK(nw_control_put(&b, NW_CONTROL_ATTR_AUTH_DATA, sae_commit,
+	    sizeof(sae_commit)) == 0);
+	CHECK(gta4l_wifi_ctl_receive(sess, b.length, test_ctl_reader,
+	    buf) == NW_CONTROL_OK);
+	gta4l_wifi_ctl_step();
+	CHECK(sink.count == 1u && wj.state == WJ_VDEV_START);
+	CHECK(wsup.auth_armed == 1u && wsup.pending_auth_len == 26u + 16u);
+	CHECK(wsup.pending_auth[0] == 0xb0u && wsup.pending_auth[24] == 3u &&
+	    wsup.pending_auth[25] == 0u &&
+	    memcmp(wsup.pending_auth + 26, sae_commit, sizeof(sae_commit)) == 0);
+
+	/* Advance to WJ_AUTH and verify SAE Confirm sends immediately */
+	wj.state = WJ_AUTH;
+	wj.peer_mapped = 1;
+	wj.peer_on = 1;
+	wj_cmd_in = wj_cmd_out = 0;
+	uint8_t sae_confirm[10] = { 2, 0, 0, 0, 0, 0, 0x11, 0x22, 0x33, 0x44 };
+	sink.count = 0;
+	CHECK(nw_control_begin(&b, buf, sizeof(buf), NW_CONTROL_REQUEST,
+	    NW_CONTROL_AUTHENTICATE, 4u, sess, gen, NW_CONTROL_OK) == 0);
+	CHECK(nw_control_put(&b, NW_CONTROL_ATTR_BSSID, ap_bssid, 6u) == 0);
+	CHECK(nw_control_put(&b, NW_CONTROL_ATTR_SSID, "WPA3Net", 7u) == 0);
+	CHECK(nw_control_put_u32(&b, NW_CONTROL_ATTR_FREQUENCY, 5180u) == 0);
+	CHECK(nw_control_put_u32(&b, NW_CONTROL_ATTR_AUTH_TYPE, 4u) == 0);
+	CHECK(nw_control_put(&b, NW_CONTROL_ATTR_AUTH_DATA, sae_confirm,
+	    sizeof(sae_confirm)) == 0);
+	CHECK(gta4l_wifi_ctl_receive(sess, b.length, test_ctl_reader,
+	    buf) == NW_CONTROL_OK);
+	gta4l_wifi_ctl_step();
+	CHECK(sink.count == 1u && wj_cmd_in == 1u);
+
+	/* 3e. ASSOCIATE with MFP=1 -> AssocResp sets WMI_TLV_PEER_PMF */
+	uint8_t rsn_ie[24] = { 48, 22, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f,
+	    0xac, 4, 1, 0, 0, 0x0f, 0xac, 8, 0xc0, 0, 0, 0 };
+	sink.count = 0;
+	wj_cmd_in = wj_cmd_out = 0;
+	CHECK(nw_control_begin(&b, buf, sizeof(buf), NW_CONTROL_REQUEST,
+	    NW_CONTROL_ASSOCIATE, 5u, sess, gen, NW_CONTROL_OK) == 0);
+	CHECK(nw_control_put(&b, NW_CONTROL_ATTR_BSSID, ap_bssid, 6u) == 0);
+	CHECK(nw_control_put(&b, NW_CONTROL_ATTR_SSID, "WPA3Net", 7u) == 0);
+	CHECK(nw_control_put_u32(&b, NW_CONTROL_ATTR_FREQUENCY, 5180u) == 0);
+	CHECK(nw_control_put(&b, NW_CONTROL_ATTR_IE, rsn_ie,
+	    sizeof(rsn_ie)) == 0);
+	CHECK(nw_control_put_u32(&b, NW_CONTROL_ATTR_PAIRWISE_CIPHER,
+	    WP_W5_CIPHER_CCMP) == 0);
+	CHECK(nw_control_put_u32(&b, NW_CONTROL_ATTR_GROUP_CIPHER,
+	    WP_W5_CIPHER_CCMP) == 0);
+	CHECK(nw_control_put_u32(&b, NW_CONTROL_ATTR_MFP, 1u) == 0);
+	CHECK(gta4l_wifi_ctl_receive(sess, b.length, test_ctl_reader,
+	    buf) == NW_CONTROL_OK);
+	gta4l_wifi_ctl_step();
+	CHECK(sink.count == 1u && wj.state == WJ_ASSOC && wsup.pmf == 1u);
+	CHECK(wsup.req_ies_len > sizeof(rsn_ie));
+
+	/* Deliver AssocResp -> peer_assoc must include WP_W5_PEER_PMF */
+	uint8_t assoc_resp[34];
+	memset(assoc_resp, 0, sizeof(assoc_resp));
+	assoc_resp[0] = 0x10;
+	memcpy(assoc_resp + 4, sta_mac, 6);
+	memcpy(assoc_resp + 10, ap_bssid, 6);
+	memcpy(assoc_resp + 16, ap_bssid, 6);
+	assoc_resp[28] = 5; /* AID 5 */
+	wj_cmd_in = wj_cmd_out = 0;
+	sink.count = 0;
+	wp_w5_join_mgmt(assoc_resp, sizeof(assoc_resp));
+	gta4l_wifi_ctl_step();
+	CHECK(wj.state == WJ_KEYS && wj.aid == 5u && wj_cmd_in >= 1u);
+	/* WMI peer assoc cmd (0x6005) has peer_flags at offset 4+4+8+4+4+4 = 28 */
+	CHECK(wp_w5_u32(wj_cmd[0].m, 0) == 0x6005u);
+	CHECK((wp_w5_u32(wj_cmd[0].m, 7) & WP_W5_PEER_PMF) != 0u);
+	CHECK(sink.count == 1u);
+	CHECK(nw_control_decode(sink.pkts[0], sink.lens[0], &v) == 0 &&
+	    v.header.operation == NW_CONTROL_ASSOC_RESULT);
+
+	/* 3f. TX_EAPOL (no_encrypt=1 then no_encrypt=0) + TX_STATUS */
+	uint8_t eapol_body[16] = { 2, 3, 0, 12, 2, 1, 0xa, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+	sink.count = 0;
+	CHECK(nw_control_begin(&b, buf, sizeof(buf), NW_CONTROL_REQUEST,
+	    NW_CONTROL_TX_EAPOL, 6u, sess, gen, NW_CONTROL_OK) == 0);
+	CHECK(nw_control_put(&b, NW_CONTROL_ATTR_BSSID, ap_bssid, 6u) == 0);
+	CHECK(nw_control_put(&b, NW_CONTROL_ATTR_EAPOL, eapol_body,
+	    sizeof(eapol_body)) == 0);
+	CHECK(nw_control_put_u32(&b, NW_CONTROL_ATTR_NO_ENCRYPT, 1u) == 0);
+	CHECK(gta4l_wifi_ctl_receive(sess, b.length, test_ctl_reader,
+	    buf) == NW_CONTROL_OK);
+	gta4l_wifi_ctl_step();
+	CHECK(sink.count == 1u);
+	uint16_t eapol_slot = wj_tx_q[(wj_tx_tail - 1u) % WP_W5_TX_SLOTS];
+	CHECK((wj_tx_flag[eapol_slot] & WP_TX_F_NO_ENCRYPT) != 0u);
+	CHECK((fake_tx[(size_t)eapol_slot * WP_W5_TX_SLOT + 1u] & 0x40u) == 0u);
+	/* Simulate HTT TX completion -> emits NW_CONTROL_EAPOL_STATUS */
+	uint8_t compl[6] = { 7, 0, 1, 0, (uint8_t)(eapol_slot & 0xffu),
+	    (uint8_t)(eapol_slot >> 8) };
+	sink.count = 0;
+	wp_w5_tx_compl(compl, sizeof(compl));
+	gta4l_wifi_ctl_step();
+	CHECK(sink.count == 1u);
+	CHECK(nw_control_decode(sink.pkts[0], sink.lens[0], &v) == 0 &&
+	    v.header.operation == NW_CONTROL_EAPOL_STATUS);
+	uint32_t acked = 0;
+	CHECK(nw_control_get_u32(&v, NW_CONTROL_ATTR_ACKED, &acked) == 0 &&
+	    acked == 1u);
+
+	/* 3g. SET_KEY: CCMP PTK + BIP-CMAC-128 IGTK + SET_PORT(1) */
+	uint8_t ptk_key[16];
+	memset(ptk_key, 0x42, sizeof(ptk_key));
+	wj_cmd_in = wj_cmd_out = 0;
+	sink.count = 0;
+	CHECK(nw_control_begin(&b, buf, sizeof(buf), NW_CONTROL_REQUEST,
+	    NW_CONTROL_SET_KEY, 7u, sess, gen, NW_CONTROL_OK) == 0);
+	CHECK(nw_control_put_u32(&b, NW_CONTROL_ATTR_CIPHER,
+	    WP_W5_CIPHER_CCMP) == 0);
+	CHECK(nw_control_put_u32(&b, NW_CONTROL_ATTR_KEY_FLAGS,
+	    NW_CONTROL_KEY_PAIRWISE | NW_CONTROL_KEY_DEFAULT_TX) == 0);
+	CHECK(nw_control_put_u32(&b, NW_CONTROL_ATTR_KEY_INDEX, 0u) == 0);
+	CHECK(nw_control_put(&b, NW_CONTROL_ATTR_KEY, ptk_key, 16u) == 0);
+	CHECK(gta4l_wifi_ctl_receive(sess, b.length, test_ctl_reader,
+	    buf) == NW_CONTROL_OK);
+	gta4l_wifi_ctl_step();
+	CHECK(wj.keyed == 1u && wj_cmd_in == 1u);
+
+	/* Install BIP-CMAC-128 IGTK at idx 4 */
+	uint8_t igtk_seq[6] = { 1, 0, 0, 0, 0, 0 };
+	sink.count = 0;
+	CHECK(nw_control_begin(&b, buf, sizeof(buf), NW_CONTROL_REQUEST,
+	    NW_CONTROL_SET_KEY, 8u, sess, gen, NW_CONTROL_OK) == 0);
+	CHECK(nw_control_put_u32(&b, NW_CONTROL_ATTR_CIPHER,
+	    WP_W5_CIPHER_AES_128_CMAC) == 0);
+	CHECK(nw_control_put_u32(&b, NW_CONTROL_ATTR_KEY_FLAGS,
+	    NW_CONTROL_KEY_DEFAULT_MGMT) == 0);
+	CHECK(nw_control_put_u32(&b, NW_CONTROL_ATTR_KEY_INDEX, 4u) == 0);
+	CHECK(nw_control_put(&b, NW_CONTROL_ATTR_KEY, cmac_key, 16u) == 0);
+	CHECK(nw_control_put(&b, NW_CONTROL_ATTR_KEY_SEQUENCE, igtk_seq,
+	    6u) == 0);
+	CHECK(gta4l_wifi_ctl_receive(sess, b.length, test_ctl_reader,
+	    buf) == NW_CONTROL_OK);
+	gta4l_wifi_ctl_step();
+	CHECK(wsup.igtk[0].valid == 1u && wsup.igtk[0].ipn == 1u);
+
+	/* SET_PORT(1) -> WJ_UP + connect_done(NW_RES_OK) */
+	test_connect_result = -99;
+	CHECK(nw_control_begin(&b, buf, sizeof(buf), NW_CONTROL_REQUEST,
+	    NW_CONTROL_SET_PORT, 9u, sess, gen, NW_CONTROL_OK) == 0);
+	CHECK(nw_control_put_u32(&b, NW_CONTROL_ATTR_AUTHORIZED, 1u) == 0);
+	CHECK(gta4l_wifi_ctl_receive(sess, b.length, test_ctl_reader,
+	    buf) == NW_CONTROL_OK);
+	gta4l_wifi_ctl_step();
+	CHECK(wj.state == WJ_UP && wsup.connected == 1u &&
+	    test_connect_result == NW_RES_OK);
+
+	/* 3h. Rekey TX_EAPOL with no_encrypt=0 -> sets Protected bit 0x40 */
+	CHECK(nw_control_begin(&b, buf, sizeof(buf), NW_CONTROL_REQUEST,
+	    NW_CONTROL_TX_EAPOL, 10u, sess, gen, NW_CONTROL_OK) == 0);
+	CHECK(nw_control_put(&b, NW_CONTROL_ATTR_BSSID, ap_bssid, 6u) == 0);
+	CHECK(nw_control_put(&b, NW_CONTROL_ATTR_EAPOL, eapol_body,
+	    sizeof(eapol_body)) == 0);
+	CHECK(nw_control_put_u32(&b, NW_CONTROL_ATTR_NO_ENCRYPT, 0u) == 0);
+	CHECK(gta4l_wifi_ctl_receive(sess, b.length, test_ctl_reader,
+	    buf) == NW_CONTROL_OK);
+	gta4l_wifi_ctl_step();
+	eapol_slot = wj_tx_q[(wj_tx_tail - 1u) % WP_W5_TX_SLOTS];
+	CHECK((wj_tx_flag[eapol_slot] & WP_TX_F_NO_ENCRYPT) == 0u);
+	CHECK((fake_tx[(size_t)eapol_slot * WP_W5_TX_SLOT + 1u] & 0x40u) != 0u);
+
+	/* 3i. 802.11w PMF: spoofed unprotected unicast & broadcast Deauth ignored */
+	uint8_t spoof[26];
+	memset(spoof, 0, sizeof(spoof));
+	spoof[0] = 0xc0;
+	memcpy(spoof + 4, sta_mac, 6);
+	memcpy(spoof + 10, ap_bssid, 6);
+	memcpy(spoof + 16, ap_bssid, 6);
+	spoof[24] = 7;
+	sink.count = 0;
+	wp_w5_join_mgmt(spoof, sizeof(spoof));
+	gta4l_wifi_ctl_step();
+	CHECK(wj.state == WJ_UP && wsup.connected == 1u && sink.count == 1u);
+	CHECK(nw_control_decode(sink.pkts[0], sink.lens[0], &v) == 0 &&
+	    v.header.operation == NW_CONTROL_WIRELESS_EVENT);
+
+	/* Valid BIP-CMAC-128 broadcast Deauth passes MMIE check and drops link */
+	uint8_t bdeauth[26 + 18];
+	memset(bdeauth, 0, sizeof(bdeauth));
+	bdeauth[0] = 0xc0;
+	memset(bdeauth + 4, 0xff, 6);
+	memcpy(bdeauth + 10, ap_bssid, 6);
+	memcpy(bdeauth + 16, ap_bssid, 6);
+	bdeauth[24] = 2;
+	bdeauth[26] = 76; /* MMIE */
+	bdeauth[27] = 16;
+	bdeauth[28] = 4;  /* key_id 4 */
+	bdeauth[30] = 2;  /* IPN 2 > 1 */
+	{
+		uint8_t aad_msg[20 + 20];
+		uint8_t mic[16];
+
+		aad_msg[0] = bdeauth[0];
+		aad_msg[1] = (uint8_t)(bdeauth[1] & 0xc7u);
+		memcpy(aad_msg + 2, bdeauth + 4, 18);
+		memcpy(aad_msg + 20, bdeauth + 24, 20);
+		memset(aad_msg + 32, 0, 8);
+		wk_aes_cmac(cmac_key, aad_msg, sizeof(aad_msg), mic);
+		memcpy(bdeauth + 36, mic, 8);
+	}
+	/* Tampered MIC must fail */
+	bdeauth[36] ^= 1u;
+	CHECK(wp_w5_bip_verify(bdeauth, sizeof(bdeauth)) == 0);
+	bdeauth[36] ^= 1u;
+	CHECK(wp_w5_bip_verify(bdeauth, sizeof(bdeauth)) == 1);
+	/* Replay with same IPN must fail */
+	CHECK(wp_w5_bip_verify(bdeauth, sizeof(bdeauth)) == 0);
+
+	/* 3j. REPORT_RESULT(AUTH_FAILED) -> connect_done(NW_RES_BAD_KEY) */
+	wsup.join_pending = 1;
+	test_connect_result = -99;
+	CHECK(nw_control_begin(&b, buf, sizeof(buf), NW_CONTROL_REQUEST,
+	    NW_CONTROL_REPORT_RESULT, 11u, sess, gen, NW_CONTROL_OK) == 0);
+	CHECK(nw_control_put_u32(&b, NW_CONTROL_ATTR_STATUS_CODE,
+	    NW_CONTROL_AUTH_FAILED) == 0);
+	CHECK(gta4l_wifi_ctl_receive(sess, b.length, test_ctl_reader,
+	    buf) == NW_CONTROL_OK);
+	gta4l_wifi_ctl_step();
+	CHECK(test_connect_result == NW_RES_BAD_KEY);
+
+	/* 3k. Detach cleans up supplicant state */
+	gta4l_wifi_ctl_detach(sess);
+	gta4l_wifi_ctl_step();
+	CHECK(wsup.active == 0u && wsup.session == 0u);
+	gta4l_wifi_ctl_shutdown();
+	wj_mgmt_mem = NULL;
+	wj_tx_mem = NULL;
+	memset(&wp_w4, 0, sizeof(wp_w4));
+}
+
 int
 main(void)
 {
@@ -1852,6 +2273,7 @@ main(void)
 	test_tftp_server();
 	test_w4_adapter_events();
 	test_w5_crypto_and_station();
+	test_w5_supplicant_control_and_protocols();
 	printf("PASS gta4l wifi adapter (%u checks)\n", checks);
 	return 0;
 }

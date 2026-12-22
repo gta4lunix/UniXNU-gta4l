@@ -26,6 +26,7 @@
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSSerialize.h>
 #include <sys/kern_event.h>
+#include <sys/kern_control.h>
 #include <sys/socket.h>
 #include <sys/sockio.h>
 #include <net/ethernet.h>
@@ -46,6 +47,7 @@ extern "C" {
 #include <stdarg.h>
 #include <mach/kmod.h>
 #include "Gta4lWifiNet.h"
+#include "Gta4lWifiControl.h"
 #include "OriginalIONetworkingABI.h"
 
 extern "C" kmod_info_t g_kernel_kmod_info;
@@ -357,7 +359,7 @@ int apple80211(bool set, apple80211req &rq) {
   uint32_t *w = reinterpret_cast<uint32_t *>(out.raw);
   if (set) {
     switch (type) {
-    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; gPower = in[2] != 0; log(6, "wifi-net: power set %u", in[2]); if (!gPower) disconnect_user(); post_event(kEvPowerChanged, nullptr, 0); return 0; }
+    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; gPower = in[2] != 0; log(6, "wifi-net: power set %u", in[2]); nw_wifi_power(gPower ? 1 : 0); if (!gPower) disconnect_user(); post_event(kEvPowerChanged, nullptr, 0); return 0; }
     case kScanReq: case kScanReqMultiple: {
       if (!gPower) return ENETDOWN;
       if (gLinkSuppressed) {
@@ -381,7 +383,7 @@ int apple80211(bool set, apple80211req &rq) {
       // The station accepts open networks, WPA passphrases and a 32-byte PMK.
       // Do not silently interpret an unknown cipher as a password or an open network.
       if (a.key_length && !((a.key_cipher == 6 && a.key_length == 32) ||
-                            (a.key_cipher == 10 && a.key_length >= 8 && a.key_length <= 63))) return EINVAL;
+                            (a.key_cipher == 10 && a.key_length >= 8 && a.key_length <= 64))) return EINVAL;
       const bool hasBssid = (a.bssid[0] | a.bssid[1] | a.bssid[2] | a.bssid[3] | a.bssid[4] | a.bssid[5]) != 0;
       const bool hasKey = a.key_length != 0 && a.key_length <= 64;
       if (!gPower) return ENETDOWN;
@@ -423,8 +425,8 @@ int apple80211(bool set, apple80211req &rq) {
   case kOpMode: return answer_value(rq, 1);   // station
   case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x10 : 0; w[3] = 0; return copy_out(rq, w, 16);   // {version, lower: open system, upper: WPA2 personal, extension}
   case kPowerSave: return answer_value(rq, 0);
-  case kCardCaps: {   // bitmap, bit n in byte n / 8; 22H390 requests 19 bytes: AES, AES-CCM, power management, short slot and preamble, WPA2, WME, short guard interval, named scan (22) and scan-done event (46)
-    static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19, 22, 46 };
+  case kCardCaps: {   // bitmap, bit n in byte n / 8; 22H390 requests 19 bytes: TKIP (1), AES (2), AES-CCM (3), power mgmt (6), short slot/preamble (9,10), WPA1 (13), WPA2 (14), WME (17), short GI (19), named scan (22), scan-done event (46), 802.11w MFP (48,49), WPA3-SAE (75,76); WEP bit 0 stays off
+    static const uint8_t has[] = { 1, 2, 3, 6, 9, 10, 13, 14, 17, 19, 22, 46, 48, 49, 75, 76 };
     for (uint8_t b : has) out.raw[b / 8] |= static_cast<uint8_t>(1u << (b % 8));
     return answer_bytes(rq, out.raw, 19); }
   case kPhyMode: w[0] = 1; w[1] = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40; w[2] = st.state == NW_STA_UP ? 0x8 : 0; return copy_out(rq, w, 12);
@@ -668,6 +670,130 @@ void publish_mac(const uint8_t mac[6]) {
   log(6, "wifi-net: address properties chosen=%d/%d wlan=%d/%d", chosen_seen, chosen_set, wlan_seen, wlan_set);
 }
 
+// ---- org.unixnu.wifi.control kernel control socket ----
+struct Gta4lControlClient {
+  uint64_t session;
+  uint32_t unit;
+};
+kern_ctl_ref gControlRef;
+IOLock *gControlLock;
+IOLock *gControlBrokerLock;
+Gta4lControlClient *gControlClient;
+
+void ctlPlatLock(void *) { if (gControlBrokerLock) IOLockLock(gControlBrokerLock); }
+void ctlPlatUnlock(void *) { if (gControlBrokerLock) IOLockUnlock(gControlBrokerLock); }
+void *ctlPlatAlloc(void *, size_t size) { return IOMallocData(size); }
+void ctlPlatFree(void *, void *ptr, size_t size) { if (ptr) IOFreeData(ptr, size); }
+
+errno_t ctlError(int status) {
+  switch (status) {
+  case NW_CONTROL_OK: return 0;
+  case NW_CONTROL_INVALID: return EINVAL;
+  case NW_CONTROL_BUSY: return EWOULDBLOCK;
+  case NW_CONTROL_NOT_READY: return ENXIO;
+  case NW_CONTROL_AUTH_FAILED: return EACCES;
+  case NW_CONTROL_TIMED_OUT: return ETIMEDOUT;
+  case NW_CONTROL_UNSUPPORTED: return EOPNOTSUPP;
+  case NW_CONTROL_NO_MEMORY: return ENOBUFS;
+  case NW_CONTROL_NOT_FOUND: return ENOENT;
+  case NW_CONTROL_STALE: return ESTALE;
+  default: return EIO;
+  }
+}
+
+errno_t ctlConnect(kern_ctl_ref, sockaddr_ctl *address, void **information) {
+  auto *owner = static_cast<Gta4lControlClient *>(IOMallocData(sizeof(Gta4lControlClient)));
+  if (!owner) return ENOMEM;
+  const int status = gta4l_wifi_ctl_attach(&owner->session);
+  if (status) { IOFreeData(owner, sizeof(*owner)); return ctlError(status); }
+  owner->unit = address->sc_unit;
+  IOLockLock(gControlLock); gControlClient = owner; IOLockUnlock(gControlLock);
+  *information = owner;
+  log(6, "wifi-ctl: client attached session %llu unit %u", static_cast<unsigned long long>(owner->session), owner->unit);
+  return 0;
+}
+
+errno_t ctlDisconnect(kern_ctl_ref, uint32_t, void *information) {
+  if (!information) return 0;
+  auto *owner = static_cast<Gta4lControlClient *>(information);
+  const uint64_t session = owner->session;
+  gta4l_wifi_ctl_detach(session);
+  IOLockLock(gControlLock); if (gControlClient == owner) gControlClient = nullptr; IOLockUnlock(gControlLock);
+  IOFreeData(owner, sizeof(*owner));
+  log(6, "wifi-ctl: client detached session %llu", static_cast<unsigned long long>(session));
+  return 0;
+}
+
+int ctlReadMbuf(void *source, void *destination, size_t length) {
+  return mbuf_copydata(static_cast<mbuf_t>(source), 0, length, destination);
+}
+
+errno_t ctlReceive(kern_ctl_ref, uint32_t, void *information, mbuf_t packet, int) {
+  auto *owner = static_cast<Gta4lControlClient *>(information);
+  const int status = gta4l_wifi_ctl_receive(owner->session, mbuf_pkthdr_len(packet), ctlReadMbuf, packet);
+  mbuf_freem(packet);
+  return ctlError(status);
+}
+
+void ctlReceived(kern_ctl_ref, uint32_t, void *information, int) {
+  gta4l_wifi_ctl_writable(static_cast<Gta4lControlClient *>(information)->session);
+}
+
+errno_t ctlGetOption(kern_ctl_ref, uint32_t, void *information, int option, void *bytes, size_t *length) {
+  if (option != NW_CONTROL_GET_SESSION) return ENOPROTOOPT;
+  if (!length) return EINVAL;
+  if (!bytes || *length < sizeof(uint64_t)) { *length = sizeof(uint64_t); return EMSGSIZE; }
+  const uint64_t session = static_cast<Gta4lControlClient *>(information)->session;
+  memcpy(bytes, &session, sizeof(session));
+  *length = sizeof(session);
+  return 0;
+}
+
+int ctlSend(void *, uint64_t session, const void *bytes, size_t length) {
+  IOLockLock(gControlLock);
+  const bool active = gControlClient && gControlClient->session == session;
+  const uint32_t unit = active ? gControlClient->unit : 0;
+  IOLockUnlock(gControlLock);
+  if (!active) return NW_CONTROL_SEND_CLOSED;
+  const errno_t result = ctl_enqueuedata(gControlRef, unit, const_cast<void *>(bytes), length, CTL_DATA_EOR);
+  if (!result) return NW_CONTROL_SEND_OK;
+  if (result == ENOBUFS || result == EWOULDBLOCK) return NW_CONTROL_SEND_AGAIN;
+  return NW_CONTROL_SEND_CLOSED;
+}
+
+void ctlWake(void *) {}
+
+int controlStart() {
+  if (gControlRef) return 0;
+  if (!gControlLock) gControlLock = IOLockAlloc();
+  if (!gControlBrokerLock) gControlBrokerLock = IOLockAlloc();
+  if (!gControlLock || !gControlBrokerLock) return ENOMEM;
+  const gta4l_wifi_ctl_platform plat{nullptr, ctlPlatLock, ctlPlatUnlock, ctlPlatAlloc, ctlPlatFree};
+  gta4l_wifi_ctl_init(&plat);
+  const gta4l_wifi_ctl_transport transport{nullptr, ctlSend, ctlWake};
+  int status = gta4l_wifi_ctl_transport_set(&transport);
+  if (status) return ctlError(status);
+  status = nw_wifi_control_bind_mpss();
+  if (status) return ctlError(status);
+  kern_ctl_reg registration{};
+  snprintf(registration.ctl_name, sizeof(registration.ctl_name), "%s", NW_CONTROL_NAME);
+  registration.ctl_flags = CTL_FLAG_PRIVILEGED | CTL_FLAG_REG_EXTENDED;
+  registration.ctl_sendsize = 256 * 1024;
+  registration.ctl_recvsize = 512 * 1024;
+  registration.ctl_connect = ctlConnect;
+  registration.ctl_disconnect = ctlDisconnect;
+  registration.ctl_send = ctlReceive;
+  registration.ctl_getopt = ctlGetOption;
+  registration.ctl_rcvd = ctlReceived;
+  const errno_t result = ctl_register(&registration, &gControlRef);
+  if (result) {
+    gta4l_wifi_ctl_shutdown();
+    return result;
+  }
+  log(6, "wifi-ctl: registered " NW_CONTROL_NAME);
+  return 0;
+}
+
 }  // namespace
 
 // Locally administered, unicast, stable per device: FNV-1a of /chosen/unique-chip-id.
@@ -719,6 +845,8 @@ extern "C" void gta4l_wifi_net_start(const uint8_t mac[6]) {
   e = bpf_attach(ifp, DLT_EN10MB, 14, nullptr, nullptr); if (e) log(3, "wifi-net: packet filter attach failed: %d", e);
   gIf = ifp; ifnet_set_flags(ifp, IFF_UP, IFF_UP);
   nw_wifi_set_events(&gEvents);
+  const int ctlErr = controlStart();
+  if (ctlErr) log(3, "wifi-ctl: registration failed: %d", ctlErr);
   publish_registry("en0");
   log(6, "wifi-net: en0 is up, capabilities 0x%x", ifnet_capabilities_enabled(ifp));
 }

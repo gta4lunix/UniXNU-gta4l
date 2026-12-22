@@ -380,7 +380,7 @@ text_fixups = [
 # panic screen draws through the kernel vinfo and uses the larger zero cave
 # after the entry padding.
 panic_screen = true
-entry_probe_panic_cave = "0xfffffff0074c604c"
+entry_probe_panic_cave = "0xfffffff0074ca04c"
 entry_probe_no_bars = true
 
 [os_overrides."ipados-18.7.12-22H390".userdata]

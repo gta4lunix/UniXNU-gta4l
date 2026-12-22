@@ -19,6 +19,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 HEADER = ROOT / 'package' / 'Gta4lWifiCore.h'
 CORE = ROOT / 'package' / 'Gta4lWifiCore.c'
+CTL_H = ROOT / 'package' / 'Gta4lWifiControl.h'
+CTL_C = ROOT / 'package' / 'Gta4lWifiControl.c'
 MPSS = ROOT / 'package' / 'Gta4lWifiMpss.c'
 NET_CPP = ROOT / 'package' / 'Gta4lWifiNet.cpp'
 NET_H = ROOT / 'package' / 'Gta4lWifiNet.h'
@@ -785,7 +787,7 @@ def check_adapter(scratch):
     command = ['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
                '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
                '-I', str(include), '-I', str(ROOT / 'package'),
-               str(CORE), str(ADAPTER_TEST), '-o', str(binary)]
+               str(CORE), str(CTL_C), str(ADAPTER_TEST), '-o', str(binary)]
     result = run(command)
     if result.returncode != 0:
         raise SystemExit('adapter compile failed:\n' + result.stdout +
@@ -823,9 +825,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--require', action='store_true')
     args = parser.parse_args()
-    inputs = [HEADER, CORE, MPSS, NET_CPP, NET_H, DTS, TEST_C, ADAPTER_TEST,
-              BUILD, PATCH, INVENTORY, AUDIT, PLAN, BOARD, DEFCONFIG, DEFAULTS,
-              *SERIES18, *SERIES17]
+    inputs = [HEADER, CORE, CTL_H, CTL_C, MPSS, NET_CPP, NET_H, DTS, TEST_C,
+              ADAPTER_TEST, BUILD, PATCH, INVENTORY, AUDIT, PLAN, BOARD,
+              DEFCONFIG, DEFAULTS, *SERIES18, *SERIES17]
     for path in inputs:
         if not path.is_file():
             if args.require:
