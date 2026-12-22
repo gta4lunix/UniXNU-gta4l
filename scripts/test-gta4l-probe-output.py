@@ -19,6 +19,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +35,7 @@ KNOWN = {
         '13fd3502436d9626771887d11fd6304454fbc09429f5cafa99f3d910d8f13e14',
 }
 ARGS = ['--panic-screen', '--no-reset']
+BOARD = ROOT / 'board.toml'
 
 
 def sha(path):
@@ -43,7 +45,13 @@ def sha(path):
 def patch(target):
     env = dict(os.environ, PYTHONPATH=str(SHARED / 'scripts'),
                UNIXNU_UEFI=str(UEFI))
-    return subprocess.run([sys.executable, '-B', str(SCRIPT), str(target), *ARGS],
+    args = list(ARGS)
+    if BOARD.is_file():
+        cave = tomllib.loads(BOARD.read_text()).get(
+            'payload', {}).get('entry_probe_panic_cave')
+        if cave:
+            args += ['--panic-cave', str(cave)]
+    return subprocess.run([sys.executable, '-B', str(SCRIPT), str(target), *args],
                           cwd=SHARED, env=env, text=True, capture_output=True)
 
 

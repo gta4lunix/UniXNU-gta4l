@@ -48,6 +48,9 @@ archives = [
   "build-gta4l-reset.py",
   "build-gta4l-usb.py",
   "build-gta4l-usb-device.py",
+  # W5 Wi-Fi probe/station archive (17.7.11 21H461 IONetworkingFamily ABI);
+  # inert until the default-off diagnostic gta4l-wifi boot argument.
+  "build-gta4l-wifi.py",
   # T2: the vendored ShengHidInput consumer and its board probe, force-loaded
   # by gta4l_defconfig. Inert unless gta4l-touch-hid=1.
   "build-gta4l-hid-input.py",
@@ -102,6 +105,7 @@ roots = [
   "com.apple.iokit.IOHIDEventDriver",
   "com.apple.iokit.IOUSBDeviceFamily",
   "com.apple.driver.AppleUSBDeviceMux",
+  "com.apple.iokit.IONetworkingFamily",
 ]
 
 [device_tree]
@@ -227,8 +231,10 @@ text_fixups = [
 skip_setup_tool = "scripts/seed-data-skip-setup.py"
 panic_screen = true
 # First free 4-byte slot after the stage-2 probe cave in the 17.7.11 (21H461)
-# kernel; the expanded panic screen extends past the default entry window.
-entry_probe_panic_cave = "0xfffffff0074365a8"
+# kernel; the expanded panic screen extends past the default entry window. The
+# 21H461 IONetworkingFamily prelink and W5 Wi-Fi archive moved the zero run
+# here from 0xfffffff0074365a8 (0xa47-byte screen, 0x56a bytes spare).
+entry_probe_panic_cave = "0xfffffff00743c050"
 # Board-owned probe/panic-screen patcher: it keeps the stage-2 cave small enough
 # for the panic screen and stays independent of upstream probe changes.
 entry_probe_script = "scripts/patch-gta4l-entry-probe.py"

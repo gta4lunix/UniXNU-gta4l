@@ -10029,9 +10029,12 @@ wp_w4_step(void)
 			w4->htc_ready = 1u;
 			GTA4L_WIFI_LOG("w4 htc ready credits=%u/%u size=%u "
 			    "eps=%u ext=%u ver=%u bundle=%u alt=%u",
-			    w4->credit_count, w4->total_credits,
-			    w4->credit_size, w4->max_eps, ready.extended,
-			    ready.version, w4->bundle, w4->alt_credit_size);
+			    (unsigned)w4->credit_count,
+			    (unsigned)w4->total_credits,
+			    (unsigned)w4->credit_size,
+			    (unsigned)w4->max_eps, ready.extended,
+			    ready.version, (unsigned)w4->bundle,
+			    (unsigned)w4->alt_credit_size);
 			sent = wp_w4_send_connect(w4,
 			    GTA4L_WIFI_HTC_SERVICE_HTT);
 			if (sent != 0) {

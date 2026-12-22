@@ -10,6 +10,7 @@ MPSS boot, W3 link and W4 SMMU/CE/HTC/WMI/HTT scan wiring. No kernel, image or d
 """
 import argparse
 import json
+import plistlib
 import re
 import subprocess
 import sys
@@ -224,7 +225,7 @@ def check_static():
     assert 'GTA4L_WIFI_UNSUPPORTED' in core
 
     # W1/W2 adapter: opt-in via gta4l-wifi=1 (read-only) or =2 (MPSS boot),
-    # 18-only. The W1 section stays read-only; W2 writes are confined to the
+    # default-off diagnostic on 17/18. The W1 section stays read-only; W2 writes are confined to the
     # RPM/SMP2P/module loader path below.
     mpss = MPSS.read_text()
     net_cpp = NET_CPP.read_text()
@@ -533,40 +534,97 @@ def check_static():
     assert '--remove-section=__DATA,__mod_init_func' in build
     assert '--globalize-symbol=__GLOBAL__sub_I_Gta4lWifiNet.cpp' in build
     assert 'com.apple.iokit.IONetworkingFamily' in net_cpp
-    assert board.count('"com.apple.iokit.IONetworkingFamily"') == 1
+    assert board.count('"com.apple.iokit.IONetworkingFamily"') == 2
     assert 'network-original-bindings.S' in build
+    assert 'network-original-21H461-bindings.S' in build
     assert 'OriginalIONetworkingABI.h' in build
     assert 'network-original.json' in build
+    assert 'network-original-21H461.json' in build
+    assert "BUILD_ID = '21H461'" in build
     abi = (ROOT / 'package' / 'OriginalIONetworkingABI.h').read_text()
-    bindings = (ROOT / 'package' / 'network-original-bindings.S').read_text()
-    abi_json = json.loads((ROOT / 'package' / 'network-original.json').read_text())
-    assert abi_json['kernelcache_sha256'] == (
-        '6cbf58bc00841c3e76af9c6731a6435a788088b9497c0cd8d675b37fceb0e028')
     assert 'class IONetworkInterface' in abi and 'class IONetworkStack' in abi
     assert 'kIONetworkStackUserClientSlots = 186' in abi
     assert '{44, 86, 170, 172, 173}' in abi
-    assert '.set __ZN14IONetworkStackC2EPK11OSMetaClass,' in bindings
-    assert '.set __ZTV18IONetworkInterface,' in bindings
-    family_patch = (ROOT / 'patches' / 'xnu-11417' /
-                    'gta4l-wifi-network-family.patch').read_text()
-    for needle in ('iocatalogue_original_network_stack', 'gIOClassKey.get()',
-                   'strcmp(cls->getCStringNoCopy(), "IONetworkStack")',
-                   'uniquePersonalityProperties(personality);',
-                   'uniquePersonalityProperties(thisNewPersonality);'):
-        assert needle in family_patch, needle
-    assert 'gta4l-wifi-network-family.patch' in SERIES18[1].read_text()
-    assert 'gta4l-wifi-network-family.patch' not in SERIES17[0].read_text()
-    ifnamer_patch = (ROOT / 'patches' / 'xnu-11417' /
-                     'gta4l-interface-namer.patch').read_text()
-    for needle in ('WaitStackTimeout', 'WaitQuietTimeout',
-                   'native_interface_namer_prepare', '_CodeSignature',
-                   'GTA4L-IFNAMER: stage=%d status=%d plist=%lld'):
-        assert needle in ifnamer_patch, needle
+    abi_classes = None
+    for build_name, bindings_name, json_name, sha, text_sha in (
+            ('22H390', 'network-original-bindings.S',
+             'network-original.json',
+             '6cbf58bc00841c3e76af9c6731a6435a788088b9497c0cd8d675b37fceb0e028',
+             '7e90383f3e106a974cc46cd81cb3f236b915a5f208d787471fb44f5ddca26025'),
+            ('21H461', 'network-original-21H461-bindings.S',
+             'network-original-21H461.json',
+             'f18b4df865405f2a287b84977d7aca745e056d656d9fc9df1662970ce2969de7',
+             '84482be879cb943c843b7525520a85ce9e58527033fb3b869cbe96a7186fa76d')):
+        bindings = (ROOT / 'package' / bindings_name).read_text()
+        abi_json = json.loads((ROOT / 'package' / json_name).read_text())
+        assert abi_json['kernelcache_sha256'] == sha, build_name
+        assert abi_json['family_text_sha256'] == text_sha, build_name
+        if abi_classes is None:
+            abi_classes = abi_json['classes']
+        assert abi_json['classes'] == abi_classes, build_name
+        assert '.set __ZN14IONetworkStackC2EPK11OSMetaClass,' in bindings, build_name
+        assert '.set __ZTV18IONetworkInterface,' in bindings, build_name
+    for label, patch_path, series_text, entry in (
+            ('22H390', ROOT / 'patches/xnu-11417/gta4l-wifi-network-family.patch',
+             SERIES18[1].read_text(),
+             'device:patches/xnu-11417/gta4l-wifi-network-family.patch'),
+            ('21H461', ROOT / 'patches/xnu-10063/gta4l-wifi-network-family.patch',
+             SERIES17[0].read_text(),
+             'device:patches/xnu-10063/gta4l-wifi-network-family.patch')):
+        family_patch = patch_path.read_text()
+        for needle in ('iocatalogue_original_network_stack', 'gIOClassKey.get()',
+                       'strcmp(cls->getCStringNoCopy(), "IONetworkStack")',
+                       'uniquePersonalityProperties(personality);',
+                       'uniquePersonalityProperties(thisNewPersonality);'):
+            assert needle in family_patch, (label, needle)
+        assert entry in series_text, label
+    for label, patch_path, series_text, entry, version, sdk, xcode, xcode_build, os_build in (
+            ('22H390', ROOT / 'patches/xnu-11417/gta4l-interface-namer.patch',
+             SERIES18[1].read_text(),
+             'device:patches/xnu-11417/gta4l-interface-namer.patch',
+             '18.7', '22H368', '1630', '16E6052g', '23A344014'),
+            ('21H461', ROOT / 'patches/xnu-10063/gta4l-interface-namer.patch',
+             SERIES17[0].read_text(),
+             'device:patches/xnu-10063/gta4l-interface-namer.patch',
+             '17.7', '21H442', '1500', '15E6079e', '22A380019')):
+        ifnamer_patch = patch_path.read_text()
+        for needle in ('WaitStackTimeout', 'WaitQuietTimeout',
+                       'native_interface_namer_prepare', '_CodeSignature',
+                       'GTA4L-IFNAMER: stage=%d status=%d plist=%lld'):
+            assert needle in ifnamer_patch, (label, needle)
+        match = re.search(r'native_interface_namer_plist\[\] = \{(.*?)\};',
+                          ifnamer_patch, re.S)
+        assert match, label
+        blob = bytes(int(x, 16) for x in
+                     re.findall(r'0x([0-9a-fA-F]{2})', match.group(1)))
+        plist = plistlib.loads(blob)
+        assert plist['WaitQuietTimeout'] == 10.0 and plist['WaitStackTimeout'] == 5.0
+        assert plist['DTPlatformVersion'] == version, (label, plist)
+        assert plist['DTSDKBuild'] == sdk and plist['DTPlatformBuild'] == sdk
+        assert plist['DTXcode'] == xcode and plist['DTXcodeBuild'] == xcode_build
+        assert plist['BuildMachineOSBuild'] == os_build
+        assert plist['MinimumOSVersion'] == version
+        assert entry in series_text, label
     assert 'gta4l-interface-namer.patch' in SERIES18[1].read_text()
-    assert 'gta4l-interface-namer.patch' not in SERIES17[0].read_text()
+    assert 'device:patches/xnu-10063/gta4l-interface-namer.patch' in (
+        SERIES17[0].read_text())
+    assert 'device:patches/xnu-10063/gta4l-wifi-supplicant-mount.patch' in (
+        SERIES17[0].read_text())
+    for series in SERIES17:
+        assert 'device:patches/xnu/gta4l-wifi-probe.patch' in series.read_text()
+    supplicant17 = (ROOT / 'patches/xnu-10063' /
+                    'gta4l-wifi-supplicant-mount.patch').read_text()
+    for needle in ('gta4l_wifi_supplicant_prepare', 'native_ram_block_gpu_addon',
+                   '/System/Library/xpc', '/usr/libexec/unixnu-wpa_supplicant',
+                   'GTA4L-WIFI-SUPP:', 'native_gpu_addon_prepare(p, scratch);'):
+        assert needle in supplicant17, needle
     union_patch = (ROOT / 'patches' / 'xnu-11417' /
                    'gta4l-union-one-volume.patch').read_text()
     assert '(mp->mnt_flag & MNT_VISFLAGMASK) & ~MNT_UNION' in union_patch
+    union17 = (ROOT / 'patches' / 'xnu' /
+               'gta4l-union-statfs-fsid.patch').read_text()
+    assert '(mp->mnt_flag & MNT_VISFLAGMASK) & ~MNT_UNION' in union17
+    assert 'sfs->f_fsid = mp->mnt_vnodecovered->v_mount->mnt_vfsstat.f_fsid;' in union17
     assert 'compatible = "qcom,wcn3990-wifi"' in dts
     assert 'unixnu,adt-name = "wlan"' in dts
     assert 'status = "okay"' in dts
@@ -643,17 +701,17 @@ def check_static():
                    'gta4l_wifi_probe_start', 'network-original-bindings.S',
                    'Gta4lWifiNet.o'):
         assert needle in build, needle
-    # 18-only wiring; absent from 17 and from the default boot line.
-    assert 'build-gta4l-wifi.py' in board
+    # 17/18 wiring; the default boot line keeps gta4l-wifi off.
+    assert board.count('"build-gta4l-wifi.py"') == 2
     assert '"gta4l-wifi' not in board
     assert 'gta4l-wifi/libGta4lWifi.a' in defconfig
-    assert 'gta4l-wifi/libGta4lWifi.a' not in (
+    assert 'gta4l-wifi/libGta4lWifi.a' in (
         ROOT / 'configs' / 'gta4l_defconfig').read_text()
     assert 'gta4l-wifi' not in DEFAULTS.read_text()
     for series in SERIES18:
         assert 'gta4l-wifi-probe.patch' in series.read_text(), series.name
     for series in SERIES17:
-        assert 'gta4l-wifi-probe.patch' not in series.read_text(), series.name
+        assert 'gta4l-wifi-probe.patch' in series.read_text(), series.name
     assert 'gta4l_wifi_probe_start();' in patch
     assert 'gta4l_wifi_probe_start' in mpss
     # Build-arg buffer invariant must remain untouched.
@@ -827,7 +885,16 @@ def main():
     args = parser.parse_args()
     inputs = [HEADER, CORE, CTL_H, CTL_C, MPSS, NET_CPP, NET_H, DTS, TEST_C,
               ADAPTER_TEST, BUILD, PATCH, INVENTORY, AUDIT, PLAN, BOARD,
-              DEFCONFIG, DEFAULTS, *SERIES18, *SERIES17]
+              DEFCONFIG, DEFAULTS, *SERIES18, *SERIES17,
+              ROOT / 'configs' / 'gta4l_defconfig',
+              ROOT / 'package' / 'OriginalIONetworkingABI.h',
+              ROOT / 'package' / 'network-original-bindings.S',
+              ROOT / 'package' / 'network-original.json',
+              ROOT / 'package' / 'network-original-21H461-bindings.S',
+              ROOT / 'package' / 'network-original-21H461.json',
+              ROOT / 'patches' / 'xnu-10063' / 'gta4l-interface-namer.patch',
+              ROOT / 'patches' / 'xnu-10063' / 'gta4l-wifi-network-family.patch',
+              ROOT / 'patches' / 'xnu-10063' / 'gta4l-wifi-supplicant-mount.patch']
     for path in inputs:
         if not path.is_file():
             if args.require:

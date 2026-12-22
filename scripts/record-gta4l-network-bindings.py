@@ -2,12 +2,12 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Record the original IONetworkingFamily classes that the Wi-Fi registry subclasses.
 
-Adapted from Trogdor-ipadOS tools/record_network_bindings.py (BSD-2-Clause) for the pinned 22H390 kernelcache.
-The original IONetworkingFamily is prelinked so the Wi-Fi registry can derive from its IONetworkInterface and
-IONetworkStack classes and open a user client of its original IONetworkStackUserClient. This finds, in the
-pinned original kernelcache, each class's metaclass registration, its one dispatch table, protected
-constructor and base destructor by instruction shape, checks the slot count and the IOService slots the
-original overrides, and writes the declarations and the addresses at the OS profile slide. The written
+Adapted from Trogdor-ipadOS tools/record_network_bindings.py (BSD-2-Clause) for the pinned 21H461 and 22H390
+kernelcaches. The original IONetworkingFamily is prelinked so the Wi-Fi registry can derive from its
+IONetworkInterface and IONetworkStack classes and open a user client of its original IONetworkStackUserClient.
+This finds, in the pinned original kernelcache, each class's metaclass registration, its one dispatch table,
+protected constructor and base destructor by instruction shape, checks the slot count and the IOService slots
+the original overrides, and writes the declarations and the addresses at the OS profile slide. The written
 files hold addresses, sizes and slot numbers only.
 
 Usage: record-gta4l-network-bindings.py <original kernelcache.decompressed> [--slide -0x1000000] [--output DIR]
@@ -26,9 +26,19 @@ if not (PRELINK / 'native_prelink.py').is_file():
 sys.path.insert(0, str(PRELINK))
 import native_prelink as np  # noqa: E402
 
-ORIGINAL_SHA256 = '6cbf58bc00841c3e76af9c6731a6435a788088b9497c0cd8d675b37fceb0e028'
+BUILDS = {
+    '21H461': {
+        'kernelcache_sha256': 'f18b4df865405f2a287b84977d7aca745e056d656d9fc9df1662970ce2969de7',
+        'family_text_sha256': '84482be879cb943c843b7525520a85ce9e58527033fb3b869cbe96a7186fa76d',
+        'suffix': '-21H461',
+    },
+    '22H390': {
+        'kernelcache_sha256': '6cbf58bc00841c3e76af9c6731a6435a788088b9497c0cd8d675b37fceb0e028',
+        'family_text_sha256': '7e90383f3e106a974cc46cd81cb3f236b915a5f208d787471fb44f5ddca26025',
+        'suffix': '',
+    },
+}
 FAMILY = 'com.apple.iokit.IONetworkingFamily'
-FAMILY_TEXT_SHA256 = '7e90383f3e106a974cc46cd81cb3f236b915a5f208d787471fb44f5ddca26025'
 IOSERVICE_SLOTS = 168
 BASES = {'IOService': 168, 'IOUserClient': 186}
 # name: (base, instance size, slots, pure slots, base slots the original overrides, bound). A bound class is subclassed in C++ and its
@@ -81,7 +91,11 @@ def mangled(cls, method):
 
 def record(kernelcache, slide):
     data = kernelcache.read_bytes()
-    require(hashlib.sha256(data).hexdigest() == ORIGINAL_SHA256, 'unexpected original kernelcache')
+    digest = hashlib.sha256(data).hexdigest()
+    build_name, build = next(((name, spec) for name, spec in BUILDS.items()
+                             if spec['kernelcache_sha256'] == digest), (None, None))
+    require(build is not None, 'unexpected original kernelcache')
+    family_text_sha = build['family_text_sha256']
     top = np.macho(data)
     segments = top['segments']
 
@@ -101,7 +115,7 @@ def record(kernelcache, slide):
     kext = np.macho(data, np.backed_offset(segments, entry['_PrelinkExecutableLoadAddr'], 32, len(data)))
     seg = {s['name']: s for s in kext['segments']}
     text, const = seg['__TEXT_EXEC'], seg['__DATA_CONST']
-    require(hashlib.sha256(read(text['va'], text['size'])).hexdigest() == FAMILY_TEXT_SHA256, 'IONetworkingFamily instructions differ')
+    require(hashlib.sha256(read(text['va'], text['size'])).hexdigest() == family_text_sha, 'IONetworkingFamily instructions differ')
     names = {}
     for address, symbols in np.exports(data, top).items():
         for name in symbols:
@@ -120,7 +134,7 @@ def record(kernelcache, slide):
     code = read(text['va'], text['size'])
     words = struct.unpack(f'<{len(code) // 4}I', code)
     base_tables = {b: struct.unpack(f'<{n}Q', read(names[f'__ZTV{len(b)}{b}'] + 16, n * 8)) for b, n in BASES.items()}
-    report, bindings = {'kernelcache_sha256': ORIGINAL_SHA256, 'family': FAMILY, 'family_text_sha256': FAMILY_TEXT_SHA256,
+    report, bindings = {'kernelcache_sha256': digest, 'family': FAMILY, 'family_text_sha256': family_text_sha,
                         'slide': slide, 'classes': {}}, {}
     for cls, (base_name, size, slots, pure, overrides, bound) in CLASSES.items():
         base, base_slots = base_tables[base_name], BASES[base_name]
@@ -188,7 +202,7 @@ def record(kernelcache, slide):
             require(calls(branch(pc + 8, words[i + 2]), '__ZN9IOServiceC2EPK11OSMetaClass'), cls + ' constructor calls IOService')
             constructors.append(pc)
         # A class whose complete-object constructor the compiler did not alias emits C1 and C2 as two identical copies.
-        shapes = {(branch(c + 8, word(c + 8)), read(c + 12, 24)) for c in constructors}
+        shapes = {(branch(c + 8, word(c + 8)), read(c + 12, 20)) for c in constructors}
         require(len(constructors) in (1, 2) and len(shapes) == 1, cls + ' protected constructor')
         destructor = methods[0] - 4
         d = word(destructor)
@@ -200,15 +214,22 @@ def record(kernelcache, slide):
         for i in range(IOSERVICE_SLOTS, slots):
             if i not in pure:
                 bindings[mangled(cls, f'original{i}')] = methods[i] + slide
-    return report, bindings
+    return build_name, report, bindings
+
+
+def file_names(build_name):
+    suffix = BUILDS[build_name]['suffix']
+    return ('OriginalIONetworkingABI.h',
+            f'network-original{suffix}-bindings.S',
+            f'network-original{suffix}.json')
 
 
 def header(report):
     lines = ['// SPDX-License-Identifier: BSD-2-Clause-Patent',
-             '// Generated by scripts/record-gta4l-network-bindings.py from the pinned 22H390 kernelcache: the original IONetworkingFamily',
+             '// Generated by scripts/record-gta4l-network-bindings.py from the pinned kernelcache: the original IONetworkingFamily',
              '// classes the Wi-Fi registry derives from, as opaque storage and slots. Their constructor, destructor, metaclass and own',
-             '// slots are bound to the original code (network-original-bindings.S); a subclass must replace every IOService slot the',
-             '// original overrides, so no original method runs on an object the original family did not initialize.',
+             '// slots are bound to the original code of the selected profile; a subclass must replace every',
+             '// IOService slot the original overrides, so no original method runs on an object the original family did not initialize.',
              '#pragma once', '#include <IOKit/IOService.h>', '']
     for cls, c in report['classes'].items():
         if not c['bound']:
@@ -235,14 +256,15 @@ def main():
     parser.add_argument('--slide', type=lambda v: int(v, 0), default=-0x1000000)
     parser.add_argument('--output', type=Path, default=OUTPUT)
     args = parser.parse_args()
-    report, bindings = record(args.kernelcache, args.slide)
+    build_name, report, bindings = record(args.kernelcache, args.slide)
+    header_name, binding_name, json_name = file_names(build_name)
     args.output.mkdir(parents=True, exist_ok=True)
-    (args.output / 'OriginalIONetworkingABI.h').write_text(header(report))
-    (args.output / 'network-original-bindings.S').write_text(
-        '// IONetworkingFamily in the original 22H390 kernelcache at the OS profile slide: scripts/record-gta4l-network-bindings.py\n' +
+    (args.output / header_name).write_text(header(report))
+    (args.output / binding_name).write_text(
+        f'// IONetworkingFamily in the original {build_name} kernelcache at the OS profile slide: scripts/record-gta4l-network-bindings.py\n' +
         ''.join(f'.globl {n}\n.set {n}, {a & 0xffffffffffffffff:#x}\n' for n, a in sorted(bindings.items())))
-    (args.output / 'network-original.json').write_text(json.dumps(report, indent=2) + '\n')
-    print('recorded', len(bindings), 'original IONetworkingFamily bindings for', ', '.join(report['classes']))
+    (args.output / json_name).write_text(json.dumps(report, indent=2) + '\n')
+    print('recorded', len(bindings), 'original IONetworkingFamily bindings for', build_name, ', '.join(report['classes']))
 
 
 if __name__ == '__main__':

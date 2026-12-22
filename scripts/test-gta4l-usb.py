@@ -279,7 +279,13 @@ def main():
         assert 'gta4l-options-nvram.patch' in lines, series.name
         assert 'device:patches/xnu-10063/gta4l-reset.patch' in lines, series.name
         assert 'device:patches/xnu-10063/gta4l-usb.patch' in lines, series.name
-        assert lines[-1].endswith('device:patches/xnu-10063/gta4l-usb.patch'), series.name
+        assert lines[-5:] == [
+            'device:patches/xnu-10063/gta4l-usb.patch',
+            'device:patches/xnu/gta4l-wifi-probe.patch',
+            'device:patches/xnu-10063/gta4l-wifi-supplicant-mount.patch',
+            'device:patches/xnu-10063/gta4l-interface-namer.patch',
+            'device:patches/xnu-10063/gta4l-wifi-network-family.patch',
+        ], series.name
     patch = PATCH.read_text()
     assert 'gta4l_usb_start();' in patch and 'bsd_init.c' in patch
     patch17 = (ROOT / 'patches' / 'xnu-10063' / 'gta4l-usb.patch').read_text()

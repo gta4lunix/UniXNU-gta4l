@@ -50,9 +50,21 @@ SOURCES = [
 CXX_SOURCES = [
     ('Gta4lWifiNet.cpp', 'Gta4lWifiNet.h', 'Gta4lWifiNet.o'),
 ]
-BINDINGS = DEVICE / 'network-original-bindings.S'
-ABI_HEADER = DEVICE / 'OriginalIONetworkingABI.h'
-ABI_JSON = DEVICE / 'network-original.json'
+PROFILE = os.environ.get('UNIXNU_OS_PROFILE', '')
+BUILD_ID = '21H461' if (
+    os.environ.get('UNIXNU_IPSW_BUILD') == '21H461' or
+    'ipados-17.7.11-21H461' in PROFILE) else '22H390'
+FIXTURES = {
+    '21H461': ('network-original-21H461-bindings.S',
+               'OriginalIONetworkingABI.h',
+               'network-original-21H461.json'),
+    '22H390': ('network-original-bindings.S',
+               'OriginalIONetworkingABI.h',
+               'network-original.json'),
+}
+BINDINGS = DEVICE / FIXTURES[BUILD_ID][0]
+ABI_HEADER = DEVICE / FIXTURES[BUILD_ID][1]
+ABI_JSON = DEVICE / FIXTURES[BUILD_ID][2]
 RECORD = (ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
           / 'bsd/DEVELOPMENT/bsd_init.o.json')
 CXX_RECORD = (ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
@@ -74,8 +86,9 @@ if not RECORD.is_file():
         '/* Bootstrap only: the next build links the real Wi-Fi probe. */\n'
         'void gta4l_wifi_probe_start(void);\n'
         'void gta4l_wifi_probe_start(void) { }\n')
+    minimum = '17.0' if BUILD_ID == '21H461' else '18.0'
     subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-arch', 'arm64',
-                    '-mkernel', '-miphoneos-version-min=18.0', '-Os', '-c',
+                    '-mkernel', f'-miphoneos-version-min={minimum}', '-Os', '-c',
                     str(stub), '-o', str(OUT / 'FirstPassStub.o')], check=True)
     ARCHIVE.unlink(missing_ok=True)
     subprocess.run(['ar', 'rcs', str(ARCHIVE),
@@ -217,9 +230,9 @@ subprocess.run([xcrun, '--sdk', 'iphoneos', 'clang',
                 '-isysroot', sdk, '-c', str(BINDINGS), '-o', str(bindings_obj)], check=True)
 objects.append(bindings_obj)
 source_records.append({
-    'source': 'network-original-bindings.S',
+    'source': BINDINGS.name,
     'source_sha256': hashlib.sha256(BINDINGS.read_bytes()).hexdigest(),
-    'header': 'OriginalIONetworkingABI.h',
+    'header': ABI_HEADER.name,
     'header_sha256': hashlib.sha256(ABI_HEADER.read_bytes()).hexdigest(),
     'object_sha256': hashlib.sha256(bindings_obj.read_bytes()).hexdigest(),
 })
@@ -229,6 +242,10 @@ subprocess.run(['ar', 'rcs', str(ARCHIVE), *[str(o) for o in objects]],
                check=True)
 report = {
     'sources': source_records,
+    'build': BUILD_ID,
+    'abi_header': ABI_HEADER.name,
+    'bindings': BINDINGS.name,
+    'abi_json': ABI_JSON.name,
     'abi_json_sha256': hashlib.sha256(ABI_JSON.read_bytes()).hexdigest(),
     'archive_sha256': hashlib.sha256(ARCHIVE.read_bytes()).hexdigest(),
     'mode': 'W1 read-only probe plus W2 MPSS boot, W3 GLINK/QRTR/rmtfs/WLFW link, W4 SMMU/CE/HTC/WMI/HTT passive scan and W5 en0/Apple80211/station join',

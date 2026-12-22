@@ -1,6 +1,7 @@
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
-@@ -3673,6 +3673,18 @@
+@@ -3572,9 +3572,23 @@
  	sfs->f_files = vsfs->f_files;
  	sfs->f_ffree = vsfs->f_ffree;
  	sfs->f_fsid = vsfs->f_fsid;
@@ -18,4 +19,10 @@
 +#endif
  	sfs->f_owner = vsfs->f_owner;
  	sfs->f_type = mp->mnt_vtable->vfc_typenum;
- 	sfs->f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
+-	sfs->f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
++	/* Report the union without MNT_UNION: libc opendir on a MNT_UNION mount reopens "." via openat_nocancel, which
++	 * Protobox denies (configd never sees its bundles). The kernel keeps MNT_UNION on the mount for union lookup. */
++	sfs->f_flags = (mp->mnt_flag & MNT_VISFLAGMASK) & ~MNT_UNION;
+ 	sfs->f_fssubtype = vsfs->f_fssubtype;
+ 	sfs->f_flags_ext = 0;
+ 	if (mp->mnt_kern_flag & MNTK_SYSTEMDATA) {

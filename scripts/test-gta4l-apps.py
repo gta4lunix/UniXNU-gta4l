@@ -96,7 +96,7 @@ def main():
     assert 'staged-apps=1' in defaults
     assert 'gta4l-staged-apps.patch' in PREFLASH.read_text() or 'test-gta4l-apps.py' in PREFLASH.read_text()
     print('PASS gta4l 18.7.12 apps: 7 Apple staged apps, no third-party addon; '
-          '17 profile unchanged')
+          '17 profile has no staged-apps patch')
 
 
 if __name__ == '__main__':

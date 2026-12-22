@@ -70,7 +70,8 @@ def main():
         expected = prof['kernel']['prelink']['roots']
         assert roots17[:len(expected)] == expected, '17 prelink roots must keep the profile roots'
         assert roots17[len(expected):] == ['com.apple.iokit.IOUSBDeviceFamily',
-                                           'com.apple.driver.AppleUSBDeviceMux']
+                                           'com.apple.driver.AppleUSBDeviceMux',
+                                           'com.apple.iokit.IONetworkingFamily']
     patch = PATCH.read_text()
     assert 'sfs->f_fsid = mp->mnt_vnodecovered->v_mount->mnt_vfsstat.f_fsid;' in patch
     assert 'MNT_UNION' in patch and 'MNT_ROOTFS' in patch
@@ -96,7 +97,13 @@ def main():
                  if l.strip() and not l.startswith('#')]
         assert 'gta4l-union-statfs-fsid.patch' in lines, series.name
         assert 'gta4l-options-nvram.patch' in lines, series.name
-        assert lines[-1].endswith('device:patches/xnu-10063/gta4l-usb.patch'), series.name
+        assert lines[-5:] == [
+            'device:patches/xnu-10063/gta4l-usb.patch',
+            'device:patches/xnu/gta4l-wifi-probe.patch',
+            'device:patches/xnu-10063/gta4l-wifi-supplicant-mount.patch',
+            'device:patches/xnu-10063/gta4l-interface-namer.patch',
+            'device:patches/xnu-10063/gta4l-wifi-network-family.patch',
+        ], series.name
         assert lines.index('gta4l-union-statfs-fsid.patch') < lines.index(
             'device:patches/xnu-10063/gta4l-reset.patch'), series.name
     print('PASS gta4l U4 pairing: chip-id 0x8010/0x8011, board-id/security-domain, '

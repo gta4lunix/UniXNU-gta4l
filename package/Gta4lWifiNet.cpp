@@ -9,10 +9,10 @@
 // logged here.
 //
 // The registry classes derive from the original IONetworkingFamily (prelinked
-// in 22H390; its own IONetworkStack personality is removed before IOBSD):
-// OriginalIONetworkingABI.h and network-original-bindings.S, written by
-// scripts/record-gta4l-network-bindings.py. The interface is not made by the
-// family and its ifnet is this file's own.
+// in 21H461 and 22H390; its own IONetworkStack personality is removed before
+// IOBSD): OriginalIONetworkingABI.h and the profile's network-original*.S
+// bindings, written by scripts/record-gta4l-network-bindings.py. The interface
+// is not made by the family and its ifnet is this file's own.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
@@ -542,7 +542,7 @@ OSDefineMetaClassAndStructors(IO80211Interface, IONetworkInterface);
 // The network configuration's interface namer waits for an IONetworkStack, opens it and only then publishes that IOKit is quiet;
 // everything that lists interfaces (the wireless daemon among them) waits for that. Interfaces here are named when they are made, so
 // the commands it sends (as properties of its connection) are only logged. The stack class is the original family's; its own
-// personality is removed before IOBSD (patches/xnu-11417/gta4l-wifi-network-family.patch), and every IOService slot the original
+// personality is removed before IOBSD (gta4l-wifi-network-family.patch), and every IOService slot the original
 // overrides is replaced here. This class supplies the user client's methods; the client itself is an original
 // IONetworkStackUserClient (gta4l_stack_client below).
 class Gta4lNetworkStackUserClient : public IOUserClient {
