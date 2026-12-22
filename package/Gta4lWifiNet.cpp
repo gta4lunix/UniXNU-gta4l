@@ -623,7 +623,13 @@ IOService *publish(IOService *service, IOService *provider, const char *name) {
 void publish_registry(const char *ifname) {
   IOService *platform = IOService::getPlatform();
   if (Gta4lNetworkStack *stack = OSTypeAlloc(Gta4lNetworkStack)) {
-    if (!stack->init() || !publish(stack, platform, "IONetworkStack")) log(3, "wifi-net: the network stack service did not start"); else { log(6, "wifi-net: network stack published"); stack->release(); } }
+    if (!stack->init()) { stack->release(); }
+    else {
+      /* configd's sandbox opens the stack by its original class name; this service's metaclass is Gta4lNetworkStack. */
+      stack->setProperty("NativeSandboxGrantProcess", "configd");
+      if (!publish(stack, platform, "IONetworkStack")) log(3, "wifi-net: the network stack service did not start"); else { log(6, "wifi-net: network stack published"); stack->release(); }
+    }
+  }
   IO80211Controller *controller = OSTypeAlloc(IO80211Controller);
   IO80211Interface *wlan = OSTypeAlloc(IO80211Interface);
   if (!platform || !controller || !wlan || !controller->init() || !wlan->init()) { OSSafeReleaseNULL(controller); OSSafeReleaseNULL(wlan); log(3, "wifi-net: registry objects not made"); return; }

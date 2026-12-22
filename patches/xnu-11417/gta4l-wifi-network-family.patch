@@ -1,34 +1,79 @@
-diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
---- a/iokit/bsddev/IOKitBSDInit.cpp
-+++ b/iokit/bsddev/IOKitBSDInit.cpp
-@@ -114,6 +114,28 @@
- #endif
+diff --git a/iokit/Kernel/IOCatalogue.cpp b/iokit/Kernel/IOCatalogue.cpp
+--- a/iokit/Kernel/IOCatalogue.cpp
++++ b/iokit/Kernel/IOCatalogue.cpp
+@@ -59,6 +59,7 @@
+ #include <IOKit/IOCatalogue.h>
  
- kern_return_t
- IOKitBSDInit( void )
- {
-+	/*
-+	 * GTA4L: the Wi-Fi registry (Gta4lWifiNet.cpp) subclasses the original IONetworkingFamily's IONetworkStack and IONetworkInterface
-+	 * for an interface whose ifnet the family did not make. The family's own IONetworkStack personality matches IOResources once IOBSD
-+	 * is published and would drive every published IONetworkInterface, that one included, so it is removed before; the family itself
-+	 * stays loadable by identifier and for its dependents.
-+	 */
-+	if (gIOCatalogue) {
-+		OSDictionary * match = OSDictionary::withCapacity(1);
-+		OSString * name = OSString::withCString("IONetworkStack");
-+		if (match && name) {
-+			match->setObject(gIOClassKey, name);
-+			SInt32 generation = 0;
-+			OSOrderedSet * found = gIOCatalogue->findDrivers(match, &generation);
-+			const unsigned int count = found ? found->getCount() : 0;
-+			OSSafeReleaseNULL(found);
-+			const bool removed = count && gIOCatalogue->removeDrivers(match, false);
-+			IOLog("GTA4L net: original IONetworkStack personalities %u, removed %d\n", count, removed);
-+		}
-+		OSSafeReleaseNULL(match);
-+		OSSafeReleaseNULL(name);
+ #include <IOKit/IOLib.h>
++#include <string.h>
+ #include <IOKit/assert.h>
+ #include <IOKit/IOKitKeysPrivate.h>
+ 
+@@ -142,12 +143,37 @@
+ 	return (OSArray *) personalities->getObject(sym);
+ }
+ 
++/*
++ * GTA4L: the Wi-Fi registry (Gta4lWifiNet.cpp) supplies the IONetworkStack for an interface whose ifnet the original
++ * IONetworkingFamily did not make. Its own IONetworkStack personality would match IOResources once IOBSD is published
++ * and drive every published IONetworkInterface, that one included, so it is kept out of the catalogue.
++ */
++static bool
++iocatalogue_original_network_stack(OSDictionary * dict)
++{
++	if (!gIOClassKey) {
++		return false;
 +	}
++	OSString * cls = OSDynamicCast(OSString, dict->getObject(gIOClassKey.get()));
++	if (!cls || 0 != strcmp(cls->getCStringNoCopy(), "IONetworkStack")) {
++		return false;
++	}
++	static unsigned said;
++	if (!said++) {
++		IOLog("GTA4L net: original IONetworkStack personality skipped\n");
++	}
++	return true;
++}
 +
- 	IOService::publishResource("IOBSD");
+ void
+ IOCatalogue::addPersonality(OSDictionary * dict)
+ {
+ 	const OSSymbol * sym;
+ 	OSArray * arr;
  
- #if IOPOLLED_COREFILE
++	if (iocatalogue_original_network_stack(dict)) {
++		return;
++	}
+ 	sym = OSDynamicCast(OSSymbol, dict->getObject(gIOProviderClassKey));
+ 	if (!sym) {
+ 		return;
+@@ -354,6 +380,9 @@
+ 	while ((object = iter_new->getNextObject())) {
+ 		OSDictionary * personality = OSDynamicCast(OSDictionary, object);
+ 		if (personality) {
++			if (iocatalogue_original_network_stack(personality)) {
++				continue;
++			}
+ 			OSKext::uniquePersonalityProperties(personality);
+ 			OSArray * array = arrayForPersonality(personality);
+ 			if (!array) {
+@@ -451,6 +480,9 @@
+ 			result = false;
+ 			break;
+ 		}
++		if (iocatalogue_original_network_stack(personality)) {
++			continue;
++		}
+ 
+ 		OSKext::uniquePersonalityProperties(personality);
+ 
+@@ -1309,6 +1341,9 @@
+ 				/* skip thisNewPersonality if it is not an OSDictionary */
+ 				continue;
+ 			}
++			if (iocatalogue_original_network_stack(thisNewPersonality)) {
++				continue;
++			}
+ 
+ 			OSKext::uniquePersonalityProperties(thisNewPersonality);
+ 			addPersonality(thisNewPersonality);

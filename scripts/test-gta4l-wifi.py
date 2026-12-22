@@ -522,7 +522,7 @@ def check_static():
             'Gta4lNetworkStackUserClient', 'gta4l_stack_client',
             'IOService::serializeProperties', 'original178',
             'rq.req_len != 900', 'answer_bytes(rq, out.raw, 19)',
-            'case kChannelsInfo'):
+            'case kChannelsInfo', 'NativeSandboxGrantProcess'):
         assert needle in net_cpp, needle
     assert 'Gta4lWifiNet.cpp' in build
     assert 'Gta4lWifiNet.h' in build
@@ -547,10 +547,24 @@ def check_static():
     assert '.set __ZTV18IONetworkInterface,' in bindings
     family_patch = (ROOT / 'patches' / 'xnu-11417' /
                     'gta4l-wifi-network-family.patch').read_text()
-    assert 'GTA4L net: original IONetworkStack personalities' in family_patch
-    assert 'gIOCatalogue->removeDrivers(match, false)' in family_patch
+    for needle in ('iocatalogue_original_network_stack', 'gIOClassKey.get()',
+                   'strcmp(cls->getCStringNoCopy(), "IONetworkStack")',
+                   'uniquePersonalityProperties(personality);',
+                   'uniquePersonalityProperties(thisNewPersonality);'):
+        assert needle in family_patch, needle
     assert 'gta4l-wifi-network-family.patch' in SERIES18[1].read_text()
     assert 'gta4l-wifi-network-family.patch' not in SERIES17[0].read_text()
+    ifnamer_patch = (ROOT / 'patches' / 'xnu-11417' /
+                     'gta4l-interface-namer.patch').read_text()
+    for needle in ('WaitStackTimeout', 'WaitQuietTimeout',
+                   'native_interface_namer_prepare', '_CodeSignature',
+                   'GTA4L-IFNAMER: stage=%d status=%d plist=%lld'):
+        assert needle in ifnamer_patch, needle
+    assert 'gta4l-interface-namer.patch' in SERIES18[1].read_text()
+    assert 'gta4l-interface-namer.patch' not in SERIES17[0].read_text()
+    union_patch = (ROOT / 'patches' / 'xnu-11417' /
+                   'gta4l-union-one-volume.patch').read_text()
+    assert '(mp->mnt_flag & MNT_VISFLAGMASK) & ~MNT_UNION' in union_patch
     assert 'compatible = "qcom,wcn3990-wifi"' in dts
     assert 'unixnu,adt-name = "wlan"' in dts
     assert 'status = "okay"' in dts
