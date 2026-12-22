@@ -201,11 +201,12 @@ and the backing directory name would make it resolve to
 real app records.
 
 Both 18 kernel series apply `patches/xnu-11417/gta4l-union-one-volume.patch`
-instead of the one-sided `gta4l-union-statfs-fsid.patch` (kept by the 17
-series): the SystemOS union at `/` reports one device/fsid across `getfsstat`,
-`statfs`, `stat`, `getattrlist` and `getattrlistbulk`, with the covered root
-mount omitted from the fsid list, so CoreServices can resolve the volumes of
-both upper and lower files. If a diagnostic run left
+instead of `gta4l-union-statfs-fsid.patch` (used by the 17 series): the
+SystemOS union at `/` reports one device/fsid across `getfsstat`, `statfs`,
+`stat`, `getattrlist` and `getattrlistbulk`, with the covered root mount
+omitted from the fsid list, so CoreServices can resolve the volumes of both
+upper and lower files. The 17 statfs patch now also hides `MNT_UNION` in the
+reported flags, matching the configd opendir fix on 18. If a diagnostic run left
 `/private/var/staged_system_apps.off`, the kernel restores that directory on
 each boot before the overlay.
 

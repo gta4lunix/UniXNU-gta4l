@@ -63,13 +63,15 @@ def main():
         expected = prof['kernel']['prelink']['roots']
         assert roots[:len(expected)] == expected, '18 prelink roots must keep the profile roots'
         assert roots[len(expected):] == ['com.apple.iokit.IOUSBDeviceFamily',
-                                         'com.apple.driver.AppleUSBDeviceMux']
+                                         'com.apple.driver.AppleUSBDeviceMux',
+                                         'com.apple.iokit.IONetworkingFamily']
     if PROFILE17.is_file():
         prof = tomllib.loads(PROFILE17.read_text())
         expected = prof['kernel']['prelink']['roots']
         assert roots17[:len(expected)] == expected, '17 prelink roots must keep the profile roots'
         assert roots17[len(expected):] == ['com.apple.iokit.IOUSBDeviceFamily',
-                                           'com.apple.driver.AppleUSBDeviceMux']
+                                           'com.apple.driver.AppleUSBDeviceMux',
+                                           'com.apple.iokit.IONetworkingFamily']
     patch = PATCH.read_text()
     assert 'sfs->f_fsid = mp->mnt_vnodecovered->v_mount->mnt_vfsstat.f_fsid;' in patch
     assert 'MNT_UNION' in patch and 'MNT_ROOTFS' in patch
@@ -81,7 +83,13 @@ def main():
         lines = series.read_text().splitlines()
         assert 'device:patches/xnu-11417/gta4l-union-one-volume.patch' in lines, series.name
         assert 'device:patches/xnu/gta4l-union-statfs-fsid.patch' not in lines, series.name
-        assert lines[-1].endswith('gta4l-usb.patch'), f'{series.name}: USB patch must be last'
+        assert (lines[-1].endswith('gta4l-usb.patch') or
+                (lines[-1].endswith('gta4l-wifi-probe.patch') and
+                 lines[-2].endswith('gta4l-usb.patch')) or
+                (lines[-1].endswith('gta4l-wifi-network-family.patch') and
+                 lines[-2].endswith('gta4l-wifi-probe.patch') and
+                 lines[-3].endswith('gta4l-usb.patch'))
+        ), f'{series.name}: USB patch must precede the Wi-Fi probe patch'
         assert lines.index('device:patches/xnu-11417/gta4l-union-one-volume.patch') < lines.index(
             'device:patches/xnu/gta4l-reset.patch'), series.name
     for series in SERIES17:
@@ -89,7 +97,13 @@ def main():
                  if l.strip() and not l.startswith('#')]
         assert 'gta4l-union-statfs-fsid.patch' in lines, series.name
         assert 'gta4l-options-nvram.patch' in lines, series.name
-        assert lines[-1].endswith('device:patches/xnu-10063/gta4l-usb.patch'), series.name
+        assert lines[-5:] == [
+            'device:patches/xnu-10063/gta4l-usb.patch',
+            'device:patches/xnu/gta4l-wifi-probe.patch',
+            'device:patches/xnu-10063/gta4l-wifi-supplicant-mount.patch',
+            'device:patches/xnu-10063/gta4l-interface-namer.patch',
+            'device:patches/xnu-10063/gta4l-wifi-network-family.patch',
+        ], series.name
         assert lines.index('gta4l-union-statfs-fsid.patch') < lines.index(
             'device:patches/xnu-10063/gta4l-reset.patch'), series.name
     print('PASS gta4l U4 pairing: chip-id 0x8010/0x8011, board-id/security-domain, '

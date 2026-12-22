@@ -14188,6 +14188,32 @@ gta4l_emmc_touch_firmware_panel(char *out, size_t size)
 	    owner->touchFirmwarePanel(out, size) : 0;
 }
 
+/* Read-only raw firmware access for the W2 Wi-Fi loader. Requests are
+ * aligned to the controller's 4 KiB firmwareRead blocks. */
+extern "C" int
+gta4l_emmc_wifi_ready(void)
+{
+	return (__atomic_load_n(&gta4l_touchfw_owner, __ATOMIC_ACQUIRE) !=
+	    nullptr) ? 1 : 0;
+}
+
+extern "C" int
+gta4l_emmc_wifi_read(uint64_t firstSector, uint32_t sectors,
+    void *destination)
+{
+	Gta4lEmmcBlock *owner =
+	    __atomic_load_n(&gta4l_touchfw_owner, __ATOMIC_ACQUIRE);
+
+	if ((owner == nullptr) || (destination == nullptr) ||
+	    (sectors == 0u) ||
+	    ((firstSector % GTA4L_TOUCH_FW_SECTORS_PER_BLOCK) != 0u) ||
+	    ((sectors % GTA4L_TOUCH_FW_SECTORS_PER_BLOCK) != 0u)) {
+		return 0;
+	}
+	return owner->firmwareRead(firstSector,
+	    sectors / GTA4L_TOUCH_FW_SECTORS_PER_BLOCK, destination) ? 1 : 0;
+}
+
 unsigned
 Gta4lEmmcBlock::storeGptCheck(void)
 {

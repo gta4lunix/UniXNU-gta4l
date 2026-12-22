@@ -181,7 +181,7 @@ new file mode 100644
 index 0000000..d0cd08c
 --- /dev/null
 +++ b/pexpert/pexpert/arm64/BCM2837.h
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,26 @@
 +/*
 + * Copyright (c) 2016 Apple Inc. All rights reserved.
 + */
@@ -194,6 +194,7 @@ index 0000000..d0cd08c
 +
 +#define BCM2837
 +#define ARM_ARCH_TIMER
++#define HAS_UCNORMAL_MEM          1
 +
 +#define __ARM_ARCH__              8
 +#define __ARM_VMSA__              8

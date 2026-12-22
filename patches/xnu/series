@@ -224,3 +224,11 @@ gta4l-options-nvram.patch
 device:patches/xnu-10063/gta4l-battery.patch
 device:patches/xnu-10063/gta4l-reset.patch
 device:patches/xnu-10063/gta4l-usb.patch
+
+# 17.7.11 Wi-Fi W5 backport: same 21H461 IONetworkingFamily/InterfaceNamer
+# and supplicant mount behavior as the 18.7.12 series, gated by the
+# default-off gta4l-wifi boot argument. The probe hook is shared with 18.
+device:patches/xnu/gta4l-wifi-probe.patch
+device:patches/xnu-10063/gta4l-wifi-supplicant-mount.patch
+device:patches/xnu-10063/gta4l-interface-namer.patch
+device:patches/xnu-10063/gta4l-wifi-network-family.patch

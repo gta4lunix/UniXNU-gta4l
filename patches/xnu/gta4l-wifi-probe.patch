@@ -1,0 +1,13 @@
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -835,6 +835,10 @@
+ 	extern void gta4l_usb_start(void);
+ 	gta4l_usb_start();
+ 
++	/* Read-only W1 SMEM/SMMU/TZ-PAS probe via gta4l-wifi=1. */
++	extern void gta4l_wifi_probe_start(void);
++	gta4l_wifi_probe_start();
++
+ 	/*
+ 	 * Initialize the calendar.
+ 	 */

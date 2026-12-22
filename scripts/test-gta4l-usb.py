@@ -265,7 +265,13 @@ def main():
         text = series.read_text()
         assert 'gta4l-usb.patch' in text, series.name
         lines = [l for l in text.splitlines() if l.strip() and not l.startswith('#')]
-        assert lines[-1].endswith('gta4l-usb.patch'), f'{series.name}: usb patch must be last'
+        assert (lines[-1].endswith('gta4l-usb.patch') or
+                (lines[-1].endswith('gta4l-wifi-probe.patch') and
+                 lines[-2].endswith('gta4l-usb.patch')) or
+                (lines[-1].endswith('gta4l-wifi-network-family.patch') and
+                 lines[-2].endswith('gta4l-wifi-probe.patch') and
+                 lines[-3].endswith('gta4l-usb.patch'))
+        ), f'{series.name}: usb patch must precede the Wi-Fi probe patch'
     for series in SERIES17:
         lines = [l for l in series.read_text().splitlines()
                  if l.strip() and not l.startswith('#')]
@@ -273,7 +279,13 @@ def main():
         assert 'gta4l-options-nvram.patch' in lines, series.name
         assert 'device:patches/xnu-10063/gta4l-reset.patch' in lines, series.name
         assert 'device:patches/xnu-10063/gta4l-usb.patch' in lines, series.name
-        assert lines[-1].endswith('device:patches/xnu-10063/gta4l-usb.patch'), series.name
+        assert lines[-5:] == [
+            'device:patches/xnu-10063/gta4l-usb.patch',
+            'device:patches/xnu/gta4l-wifi-probe.patch',
+            'device:patches/xnu-10063/gta4l-wifi-supplicant-mount.patch',
+            'device:patches/xnu-10063/gta4l-interface-namer.patch',
+            'device:patches/xnu-10063/gta4l-wifi-network-family.patch',
+        ], series.name
     patch = PATCH.read_text()
     assert 'gta4l_usb_start();' in patch and 'bsd_init.c' in patch
     patch17 = (ROOT / 'patches' / 'xnu-10063' / 'gta4l-usb.patch').read_text()

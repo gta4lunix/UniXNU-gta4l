@@ -1036,6 +1036,8 @@ def main():
     parser.add_argument('--trust-cache', type=Path)
     parser.add_argument('--owner-trust-cache', action='store_true',
                         help='use --owner-trust-cache instead of --trust-cache')
+    parser.add_argument('--gpu-addon', type=Path,
+                        help='optional NGPUADD2 addon file for diagnostic payloads')
     parser.add_argument('--kernel', type=Path,
                         help='prelinked kernel Mach-O to package (default: the '
                              'UniXNU build-tree kernel)')
@@ -1136,6 +1138,8 @@ def main():
         raise SystemExit(f'{args.data_ramdisk}: data ramdisk not found')
     if not args.trust_cache.is_file():
         raise SystemExit(f'{args.trust_cache}: trust cache not found')
+    if args.gpu_addon is not None and not args.gpu_addon.is_file():
+        raise SystemExit(f'{args.gpu_addon}: gpu addon not found')
     if args.kernel is not None and not args.kernel.is_file():
         raise SystemExit(f'{args.kernel}: kernel not found')
     if output.exists() and not args.force:
@@ -1331,6 +1335,8 @@ def main():
               if args.data_ramdisk else []),
             '--owner-trust-cache' if args.owner_trust_cache else '--trust-cache',
             str(args.trust_cache.resolve()),
+            *(['--gpu-addon', str(args.gpu_addon.resolve())]
+              if args.gpu_addon else []),
         ]
         for value in args.kernel_arg:
             command.append('--kernel-arg=' + value)

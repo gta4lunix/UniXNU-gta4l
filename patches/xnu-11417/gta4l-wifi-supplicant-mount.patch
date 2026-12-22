@@ -1,0 +1,63 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8375,6 +8375,51 @@
+ 	    (int)native_staged_apps_view_status, (int)native_staged_apps_placeholders_status);
+ }
+ 
++/* Boot-time Wi-Fi supplicant addon unpack and union mounts for gta4l-wifi >= 5.
++ * Unpacks the NGPUADD2 GpuAddon (when present in ADT) into /private/var/ngpu and
++ * union-mounts /private/var/ngpu/xpc over /System/Library/xpc (merged 22H390
++ * launchd.plist + .sig) and /private/var/ngpu/wifi-bin over /usr/libexec
++ * (unixnu-wpa_supplicant). Inert when gta4l-wifi < 5 or no GpuAddon is present. */
++static void
++gta4l_wifi_supplicant_prepare(proc_t p, user_addr_t scratch)
++{
++	uint32_t wifi_mode = 0;
++	const uint8_t *addon = NULL;
++	uint64_t bytes = 0;
++
++	if (!PE_parse_boot_argn("gta4l-wifi", &wifi_mode, sizeof(wifi_mode)) ||
++	    wifi_mode < 5u) {
++		return;
++	}
++	if (!native_ram_block_gpu_addon ||
++	    !native_ram_block_gpu_addon(&addon, &bytes) || bytes == 0) {
++		return;
++	}
++	native_gpu_addon_install(p, scratch);
++	static const char wifi_xpc_source[] = "/private/var/ngpu/xpc";
++	static const char wifi_xpc_point[] = "/System/Library/xpc";
++	static volatile int wifi_xpc_stage = 0, wifi_xpc_status = -1;
++	native_gpu_addon_mount(p, scratch, 0x400, wifi_xpc_source,
++	    sizeof(wifi_xpc_source), wifi_xpc_point, sizeof(wifi_xpc_point),
++	    "/System/Library/xpc/launchd.plist.sig",
++	    "/System/Library/xpc/launchd.plist",
++	    &wifi_xpc_stage, &wifi_xpc_status);
++	static const char wifi_bin_source[] = "/private/var/ngpu/wifi-bin";
++	static const char wifi_bin_point[] = "/usr/libexec";
++	static volatile int wifi_bin_stage = 0, wifi_bin_status = -1;
++	native_gpu_addon_mount(p, scratch, 0x600, wifi_bin_source,
++	    sizeof(wifi_bin_source), wifi_bin_point, sizeof(wifi_bin_point),
++	    "/usr/libexec/launchd_cache_loader",
++	    "/usr/libexec/unixnu-wpa_supplicant",
++	    &wifi_bin_stage, &wifi_bin_status);
++	kprintf("GTA4L-WIFI-SUPP: files=%d written=%d same=%d failed=%d err=%d "
++	    "xpc=%d/%d bin=%d/%d\n",
++	    native_gpu_addon_files, native_gpu_addon_written,
++	    native_gpu_addon_same, native_gpu_addon_failed,
++	    native_gpu_addon_error, wifi_xpc_stage, wifi_xpc_status,
++	    wifi_bin_stage, wifi_bin_status);
++}
++
+ static int
+ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -8434,6 +8482,7 @@
+ 	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
+ 	if (!error) native_owner_data_stage = 4;
+ 	if (!error) native_gpu_addon_prepare(p, scratch);
++	if (!error) gta4l_wifi_supplicant_prepare(p, scratch);
+ 	if (!error) native_staged_apps_prepare(p, scratch, data_mount);
+ done:
+ 	if (data_root) vnode_put(data_root);

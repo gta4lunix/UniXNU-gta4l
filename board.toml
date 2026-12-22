@@ -48,6 +48,9 @@ archives = [
   "build-gta4l-reset.py",
   "build-gta4l-usb.py",
   "build-gta4l-usb-device.py",
+  # W5 Wi-Fi probe/station archive (17.7.11 21H461 IONetworkingFamily ABI);
+  # inert until the default-off diagnostic gta4l-wifi boot argument.
+  "build-gta4l-wifi.py",
   # T2: the vendored ShengHidInput consumer and its board probe, force-loaded
   # by gta4l_defconfig. Inert unless gta4l-touch-hid=1.
   "build-gta4l-hid-input.py",
@@ -102,6 +105,7 @@ roots = [
   "com.apple.iokit.IOHIDEventDriver",
   "com.apple.iokit.IOUSBDeviceFamily",
   "com.apple.driver.AppleUSBDeviceMux",
+  "com.apple.iokit.IONetworkingFamily",
 ]
 
 [device_tree]
@@ -227,8 +231,10 @@ text_fixups = [
 skip_setup_tool = "scripts/seed-data-skip-setup.py"
 panic_screen = true
 # First free 4-byte slot after the stage-2 probe cave in the 17.7.11 (21H461)
-# kernel; the expanded panic screen extends past the default entry window.
-entry_probe_panic_cave = "0xfffffff0074365a8"
+# kernel; the expanded panic screen extends past the default entry window. The
+# 21H461 IONetworkingFamily prelink and W5 Wi-Fi archive moved the zero run
+# here from 0xfffffff0074365a8 (0xa47-byte screen, 0x56a bytes spare).
+entry_probe_panic_cave = "0xfffffff00743c050"
 # Board-owned probe/panic-screen patcher: it keeps the stage-2 cave small enough
 # for the panic screen and stays independent of upstream probe changes.
 entry_probe_script = "scripts/patch-gta4l-entry-probe.py"
@@ -365,13 +371,22 @@ kernel_args = [
   "keepsym=1",
   "-no_corpses",
 ]
-# The 17 dyld fixups are 21H461 bytes; the 18 cache is not patched.
-text_fixups = []
+# 22H390 UIKitCore keyboard geometry fixup (dyld_shared_cache_arm64.01+0x532a9ac,
+# VA 0x1853ae9ac): on iPad7,11 with the native 1200x2000@1.0 panel, longEdge
+# (2000) > 1210 and enableProKeyboard == NO hits an otherwise unreachable branch
+# that loads d9 = CGSizeZero.height (0.0) into derivedKeyboard.keyboardSize,
+# collapsing UIKeyboardAutomatic to 1200x22 (0 + 5 topMargin + 17 hitBuffer)
+# and stretchFactorHeight to 0. Replace `ldr d9, [x8, #8]` (090540fd) with
+# `fmov d9, d10` (4941601e) so d9 takes the already-computed d10 height
+# (323.0 portrait / 416.0 landscape, matching keyboardSizeBasis).
+text_fixups = [
+  "dyld_shared_cache_arm64.01,532a9ac,090540fd,4941601e",
+]
 # The probe rebases by entry PC and finds the 22H390 SCTLR sequence; the
 # panic screen draws through the kernel vinfo and uses the larger zero cave
 # after the entry padding.
 panic_screen = true
-entry_probe_panic_cave = "0xfffffff0074be04c"
+entry_probe_panic_cave = "0xfffffff0074ca04c"
 entry_probe_no_bars = true
 
 [os_overrides."ipados-18.7.12-22H390".userdata]
@@ -414,6 +429,7 @@ archives = [
   "build-gta4l-boot-args.py",
   "build-gta4l-battery.py",
   "build-gta4l-reboot-probe.py",
+  "build-gta4l-wifi.py",
   "build-gta4l-reset.py",
   "build-gta4l-usb.py",
   "build-gta4l-usb-device.py",
@@ -459,7 +475,9 @@ security-domain = 1
 
 # 22H390 kernel prelink roots: the profile's list plus Apple's native USB device
 # stack (IOUSBDeviceFamily, its AppleUSBCommon dependency and AppleUSBDeviceMux)
-# so a 22H390 IOUSBDeviceController subclass can attach to the system usbmux.
+# so a 22H390 IOUSBDeviceController subclass can attach to the system usbmux,
+# and the original IONetworkingFamily whose classes the Wi-Fi registry derives
+# from (its IONetworkStack personality is removed before IOBSD).
 [os_overrides."ipados-18.7.12-22H390".kernel.prelink]
 roots = [
   "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib",
@@ -495,4 +513,5 @@ roots = [
   "com.apple.iokit.IOHIDEventDriver",
   "com.apple.iokit.IOUSBDeviceFamily",
   "com.apple.driver.AppleUSBDeviceMux",
+  "com.apple.iokit.IONetworkingFamily",
 ]
