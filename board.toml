@@ -365,8 +365,17 @@ kernel_args = [
   "keepsym=1",
   "-no_corpses",
 ]
-# The 17 dyld fixups are 21H461 bytes; the 18 cache is not patched.
-text_fixups = []
+# 22H390 UIKitCore keyboard geometry fixup (dyld_shared_cache_arm64.01+0x532a9ac,
+# VA 0x1853ae9ac): on iPad7,11 with the native 1200x2000@1.0 panel, longEdge
+# (2000) > 1210 and enableProKeyboard == NO hits an otherwise unreachable branch
+# that loads d9 = CGSizeZero.height (0.0) into derivedKeyboard.keyboardSize,
+# collapsing UIKeyboardAutomatic to 1200x22 (0 + 5 topMargin + 17 hitBuffer)
+# and stretchFactorHeight to 0. Replace `ldr d9, [x8, #8]` (090540fd) with
+# `fmov d9, d10` (4941601e) so d9 takes the already-computed d10 height
+# (323.0 portrait / 416.0 landscape, matching keyboardSizeBasis).
+text_fixups = [
+  "dyld_shared_cache_arm64.01,532a9ac,090540fd,4941601e",
+]
 # The probe rebases by entry PC and finds the 22H390 SCTLR sequence; the
 # panic screen draws through the kernel vinfo and uses the larger zero cave
 # after the entry padding.
