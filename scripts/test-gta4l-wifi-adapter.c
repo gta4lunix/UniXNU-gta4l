@@ -1701,7 +1701,23 @@ test_w5_crypto_and_station(void)
 		0x2e, 0x83, 0xfe, 0x1b, 0x13, 0x5a, 0x70, 0xe2,
 		0x3a, 0xed, 0x76, 0x2e, 0x97, 0x10, 0xa1, 0x2e
 	};
-	uint8_t digest[20], pmk[32], frame[64];
+	static const uint8_t rsn_psk_ccmp[22] = {
+		48, 20, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 4, 1, 0,
+		0, 15, 172, 2, 0, 0
+	};
+	static const uint8_t replay_a[8] = { 0xff, 0, 0, 0, 0, 0, 0, 0 };
+	static const uint8_t replay_b[8] = { 0x00, 0x01, 0, 0, 0, 0, 0, 0 };
+	static const uint8_t ap_bssid[6] = { 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 };
+	static const uint8_t sta_mac[6] = { 0x02, 0, 0, 0, 0, 1 };
+	static const uint8_t ptk_expected[48] = {
+		0xf3, 0xb2, 0xa2, 0x67, 0x2b, 0xa0, 0x24, 0x6c,
+		0xf8, 0xa0, 0xe3, 0x85, 0xac, 0x5f, 0xcc, 0x77,
+		0x2c, 0x52, 0x05, 0x60, 0x21, 0xf0, 0x85, 0x51,
+		0xfd, 0x42, 0x12, 0x76, 0x29, 0x4b, 0x6a, 0x36,
+		0x35, 0x99, 0x02, 0xa5, 0xc0, 0x75, 0xb2, 0x41,
+		0x03, 0xbf, 0x7c, 0x5a, 0x37, 0xea, 0xc5, 0xd1
+	};
+	uint8_t digest[20], pmk[32], frame[64], rsn[22], eapol_m1[99];
 	struct nw_bss_info info;
 
 	wk_sha1((const uint8_t *)"abc", 3u, NULL, 0u, digest);
@@ -1709,12 +1725,51 @@ test_w5_crypto_and_station(void)
 	memset(pmk, 0, sizeof(pmk));
 	wk_pmk("password", 8u, (const uint8_t *)"IEEE", 4u, pmk);
 	CHECK(memcmp(pmk, pmk_ieee, sizeof pmk_ieee) == 0);
+	CHECK(wk_replay_value(replay_a) == 0xffu);
+	CHECK(wk_replay_value(replay_b) == 0x100u);
+	CHECK(wk_replay_value(replay_b) > wk_replay_value(replay_a));
 
 	memset(&wp_w4, 0, sizeof(wp_w4));
 	for (unsigned int i = 0u; i < 6u; i++) {
 		wp_w4.mac[i] = (uint8_t)(0x02u + 3u * i);
 	}
 	wp_w5_init();
+	memcpy(rsn, rsn_psk_ccmp, sizeof(rsn));
+	CHECK(wp_w5_rsn_prepare(rsn) == 0);
+	rsn[20] = 0x40u;   /* PMF capable, not required: a non-PMF join is allowed */
+	CHECK(wp_w5_rsn_prepare(rsn) == 0);
+	rsn[20] = 0x80u;   /* PMF required: unsupported */
+	CHECK(wp_w5_rsn_prepare(rsn) != 0);
+	rsn[20] = 0;
+	rsn[19] = 4;       /* FT AKM is not WPA2-PSK */
+	CHECK(wp_w5_rsn_prepare(rsn) != 0);
+	/* M1 with the IEEE PMK derives the WPA2 PTK from both nonces and MACs. */
+	memcpy(wp_w4.mac, sta_mac, sizeof(sta_mac));
+	memcpy(wj.ap.bssid, ap_bssid, sizeof(ap_bssid));
+	memcpy(wj.pmk, pmk_ieee, sizeof(wj.pmk));
+	memset(eapol_m1, 0, sizeof(eapol_m1));
+	eapol_m1[0] = 2u;
+	eapol_m1[1] = 3u;
+	eapol_m1[3] = 95u;
+	eapol_m1[4] = 2u;
+	eapol_m1[6] = 0x8au;   /* pairwise, ack, key descriptor version 2 */
+	eapol_m1[9] = 1u;
+	for (unsigned int i = 0u; i < 32u; i++) {
+		eapol_m1[17u + i] = (uint8_t)i;
+	}
+	wj.secure = 1u;
+	wj.state = WJ_KEYS;
+	wj.stage = 0u;
+	wj.have_replay = 0u;
+	wp_w5_eapol(eapol_m1, sizeof(eapol_m1));
+	CHECK(wj.stage == 1u);
+	CHECK(memcmp(wj.ptk, ptk_expected, sizeof(ptk_expected)) == 0);
+	wj.secure = 0u;
+	wj.state = WJ_IDLE;
+	memset(&wp_w4, 0, sizeof(wp_w4));
+	for (unsigned int i = 0u; i < 6u; i++) {
+		wp_w4.mac[i] = (uint8_t)(0x02u + 3u * i);
+	}
 	memset(frame, 0, sizeof(frame));
 	for (unsigned int i = 0u; i < 6u; i++) {
 		frame[16u + i] = (uint8_t)(0x20u + 3u * i);

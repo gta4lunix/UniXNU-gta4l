@@ -5978,7 +5978,8 @@ wp_w5_rsn_prepare(const uint8_t *e)
 	if (!found) {
 		return -1;
 	}
-	if (end - p >= 2 && (p[0] & 0x40)) {
+	/* PMF capable-only (bit 6) accepts a non-PMF RSN; PMF required (bit 7) is not handled. */
+	if (end - p >= 2 && (p[0] & 0x80)) {
 		return -1;
 	}
 	static const uint8_t rsn[22] = {
@@ -6864,6 +6865,17 @@ wk_derive(void)
 	    wj.ptk, sizeof(wj.ptk));
 }
 
+static uint64_t
+wk_replay_value(const uint8_t *p)
+{
+	uint64_t value = 0;
+
+	for (int i = 7; i >= 0; i--) {
+		value = (value << 8) | p[i];
+	}
+	return value;
+}
+
 static void wp_w5_join_fail(int result);
 static void wp_w5_join_leave(void);
 static void wp_w5_publish(unsigned int state, int result);
@@ -6921,7 +6933,8 @@ wp_w5_eapol(const uint8_t *e, uint32_t n)
 		}
 		return;
 	}
-	if (wj.have_replay && memcmp(e + 9, wj.replay, 8) < 0) {
+	if (wj.have_replay &&
+	    wk_replay_value(e + 9) < wk_replay_value(wj.replay)) {
 		return;
 	}
 	memcpy(wj.replay, e + 9, 8);
