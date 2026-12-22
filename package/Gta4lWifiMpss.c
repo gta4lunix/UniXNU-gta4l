@@ -5069,8 +5069,8 @@ struct wp_w5_join {
 	struct nw_bss_info ap;
 	uint8_t ssid[32], ssid_len, secure, wmm, ht, vht, width, keyed,
 	    m4_acked;
-	uint8_t pmk[32], rsn[22], anonce[32], snonce[32], ptk[48], gtk[16],
-	    gtk_idx, gtk_len, replay[8], have_replay, eapol_ver;
+	uint8_t pmk[32], rsn[22], anonce[32], snonce[32], ptk[48], gtk[32],
+	    gtk_idx, gtk_len, replay[8], have_replay, eapol_ver, group_cipher;
 	uint32_t center_mhz, mode;
 	uint16_t aid, peer_id, m4_slot;
 	uint32_t rx_frames, rx_bytes, rx_eapol, rx_bad, rx_undone;
@@ -5940,54 +5940,66 @@ wp_w5_rsn_prepare(const uint8_t *e)
 {
 	static const uint8_t oui[3] = { 0x00, 0x0f, 0xac };
 
+	wj.group_cipher = 0;
 	if (e == NULL || e[1] < 18) {
+		WP_W5_TRACE("join: no RSN element");
 		return -1;
 	}
 	const uint8_t *p = e + 2, *end = e + 2 + e[1];
 
 	p += 2;
-	if (memcmp(p, oui, 3) != 0 || p[3] != 4) {
+	if (memcmp(p, oui, 3) != 0 || (p[3] != 4 && p[3] != 2)) {
+		WP_W5_TRACE("join: rsn unsupported group %02x%02x%02x:%u",
+		    p[0], p[1], p[2], p[3]);
 		return -1;
 	}
+	const uint8_t group = p[3];
+
 	p += 4;
-	unsigned int n = (unsigned int)(p[0] | p[1] << 8), found = 0;
+	unsigned int n = (unsigned int)(p[0] | p[1] << 8), pair = 0;
 
 	p += 2;
 	if (end - p < (long)(4u * n + 2u)) {
 		return -1;
 	}
 	for (unsigned int i = 0; i < n; i++, p += 4) {
-		if (memcmp(p, oui, 3) == 0 && p[3] == 4) {
-			found = 1;
+		if (memcmp(p, oui, 3) == 0) {
+			pair |= 1u << (p[3] & 31u);
 		}
 	}
-	if (!found) {
-		return -1;
-	}
 	n = (unsigned int)(p[0] | p[1] << 8);
-	found = 0;
+	unsigned int akm = 0;
+
 	p += 2;
 	if (end - p < (long)(4u * n)) {
 		return -1;
 	}
 	for (unsigned int i = 0; i < n; i++, p += 4) {
-		if (memcmp(p, oui, 3) == 0 && p[3] == 2) {
-			found = 1;
+		if (memcmp(p, oui, 3) == 0) {
+			akm |= 1u << (p[3] & 31u);
 		}
 	}
-	if (!found) {
+	const unsigned int caps = end - p >= 2 ? (unsigned int)(p[0] | p[1] << 8) : 0u;
+
+	WP_W5_TRACE("join: rsn group %u pairwise %x akm %x caps %x",
+	    group, pair, akm, caps);
+	if (!(pair & (1u << 4))) {
 		return -1;
 	}
-	/* PMF capable-only (bit 6) accepts a non-PMF RSN; PMF required (bit 7) is not handled. */
-	if (end - p >= 2 && (p[0] & 0x80)) {
+	if (!(akm & (1u << 2))) {
+		return -1;
+	}
+	/* MFPR (bit 6) requires 802.11w, which is not handled; MFPC (bit 7) alone accepts non-PMF. */
+	if (caps & 0x40) {
 		return -1;
 	}
 	static const uint8_t rsn[22] = {
-		48, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f,
+		48, 20, 1, 0, 0x00, 0x0f, 0xac, 0, 1, 0, 0x00, 0x0f,
 		0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 2, 0, 0
 	};
-
 	memcpy(wj.rsn, rsn, sizeof(rsn));
+	wj.rsn[7] = group;
+	wj.group_cipher = group;
 	return 0;
 }
 
@@ -6305,23 +6317,25 @@ wp_w5_send_vdev_up(void)
 }
 
 static void
-wp_w5_send_key(int pairwise, unsigned int index, const uint8_t key[16])
+wp_w5_send_key(int pairwise, unsigned int index, const uint8_t *key,
+    uint32_t key_len, uint32_t cipher)
 {
 	uint8_t *m = wp_w5_cmd_new(0x5009);
 	uint32_t at = wp_w5_tlv(m, 4, 0x60, 92);
+	const uint32_t mic_len = cipher == 2u && key_len >= 32u ? 8u : 0u;
 
 	at = wp_w5_u32_put(m, at, WP_W5_VDEV);
 	at = wp_w5_mac_put(m, at, wj.ap.bssid);
 	at = wp_w5_u32_put(m, at, index);
 	at = wp_w5_u32_put(m, at, pairwise ? 0u : 1u);
-	at = wp_w5_u32_put(m, at, 4);
+	at = wp_w5_u32_put(m, at, cipher);
 	at += 8 + 8 + 8 + 16 + 16;
-	at = wp_w5_u32_put(m, at, 16);
-	at = wp_w5_u32_put(m, at, 0);
-	at = wp_w5_u32_put(m, at, 0);
-	at = wp_w5_tlv(m, at, 0x11, 16);
-	memcpy(m + at, key, 16);
-	wp_w5_cmd_push(at + 16);
+	at = wp_w5_u32_put(m, at, key_len);
+	at = wp_w5_u32_put(m, at, mic_len);
+	at = wp_w5_u32_put(m, at, mic_len);
+	at = wp_w5_tlv(m, at, 0x11, (uint16_t)key_len);
+	memcpy(m + at, key, key_len);
+	wp_w5_cmd_push(at + key_len);
 }
 
 /* ---- data: native Wi-Fi format through HTT ---- */
@@ -6974,10 +6988,12 @@ wp_w5_eapol(const uint8_t *e, uint32_t n)
 		}
 		wk_reply(0x030a, e + 9, NULL, NULL, 0);
 		if (wj.state == WJ_KEYS) {
-			wj.gtk_len = gtk && gtk_bytes >= 16 ? 16 : 0;
+			const uint32_t need = wj.group_cipher == 2u ? 32u : 16u;
+
+			wj.gtk_len = gtk && gtk_bytes >= need ? (uint8_t)need : 0;
 			wj.gtk_idx = (uint8_t)gtk_id;
 			if (wj.gtk_len) {
-				memcpy(wj.gtk, gtk, 16);
+				memcpy(wj.gtk, gtk, wj.gtk_len);
 			}
 			wj.m4_acked = 0;
 			wj.waited_ms = 0;
@@ -6987,8 +7003,10 @@ wp_w5_eapol(const uint8_t *e, uint32_t n)
 		return;
 	}
 	if (!pairwise && ack) {
-		if (gtk && gtk_bytes >= 16) {
-			wp_w5_send_key(0, gtk_id, gtk);
+		const uint32_t need = wj.group_cipher == 2u ? 32u : 16u;
+
+		if (gtk && gtk_bytes >= need) {
+			wp_w5_send_key(0, gtk_id, gtk, need, wj.group_cipher == 2u ? 2u : 4u);
 		}
 		wk_reply(0x0302, e + 9, NULL, NULL, 0);
 		WP_W5_TRACE("join: group key updated");
@@ -7159,8 +7177,7 @@ wp_w5_join_begin(void)
 		const uint8_t *rsn = wp_w5_ie(48);
 
 		if (has_pass && wp_w5_rsn_prepare(rsn) != 0) {
-			WP_W5_TRACE("join: only WPA2-Personal with CCMP "
-			    "is handled");
+			WP_W5_TRACE("join: RSN needs CCMP pairwise and PSK");
 			result = NW_RES_UNSUPPORTED;
 		} else if (!has_pass && rsn) {
 			result = NW_RES_BAD_KEY;
@@ -7310,9 +7327,10 @@ wp_w5_join_step(void)
 		break;
 	case WJ_M4:
 		if (wj.m4_acked || wj.waited_ms >= 300) {
-			wp_w5_send_key(1, 0, wj.ptk + 32);
+			wp_w5_send_key(1, 0, wj.ptk + 32, 16u, 4u);
 			if (wj.gtk_len) {
-				wp_w5_send_key(0, wj.gtk_idx, wj.gtk);
+				wp_w5_send_key(0, wj.gtk_idx, wj.gtk, wj.gtk_len,
+				    wj.group_cipher == 2u ? 2u : 4u);
 			}
 			wp_w5_peer_param(3, 1);
 			wj.keyed = 1;

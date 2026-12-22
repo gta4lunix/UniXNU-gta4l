@@ -1736,12 +1736,20 @@ test_w5_crypto_and_station(void)
 	wp_w5_init();
 	memcpy(rsn, rsn_psk_ccmp, sizeof(rsn));
 	CHECK(wp_w5_rsn_prepare(rsn) == 0);
-	rsn[20] = 0x40u;   /* PMF capable, not required: a non-PMF join is allowed */
+	rsn[20] = 0x80u;   /* MFPC: PMF capable, not required; non-PMF join is allowed */
 	CHECK(wp_w5_rsn_prepare(rsn) == 0);
-	rsn[20] = 0x80u;   /* PMF required: unsupported */
+	rsn[20] = 0x40u;   /* MFPR: PMF required, unsupported */
 	CHECK(wp_w5_rsn_prepare(rsn) != 0);
 	rsn[20] = 0;
 	rsn[19] = 4;       /* FT AKM is not WPA2-PSK */
+	CHECK(wp_w5_rsn_prepare(rsn) != 0);
+	/* Mixed WPA/WPA2: TKIP group key with CCMP pairwise is accepted and echoed. */
+	rsn[19] = 2;
+	rsn[7] = 2;
+	CHECK(wp_w5_rsn_prepare(rsn) == 0);
+	CHECK(wj.rsn[7] == 2u && wj.rsn[13] == 4u && wj.group_cipher == 2u);
+	rsn[7] = 2;
+	rsn[13] = 2;      /* TKIP-only pairwise is not supported */
 	CHECK(wp_w5_rsn_prepare(rsn) != 0);
 	/* M1 with the IEEE PMK derives the WPA2 PTK from both nonces and MACs. */
 	memcpy(wp_w4.mac, sta_mac, sizeof(sta_mac));
@@ -1764,6 +1772,26 @@ test_w5_crypto_and_station(void)
 	wp_w5_eapol(eapol_m1, sizeof(eapol_m1));
 	CHECK(wj.stage == 1u);
 	CHECK(memcmp(wj.ptk, ptk_expected, sizeof(ptk_expected)) == 0);
+	/* TKIP group key install uses cipher 2, 32 key bytes and 8+8 MIC bytes. */
+	{
+		uint8_t tkip_key[32];
+
+		for (unsigned int i = 0u; i < sizeof(tkip_key); i++) {
+			tkip_key[i] = (uint8_t)(0xa0u + i);
+		}
+		wp_w5_init();
+		memset(wj.ap.bssid, 0x33, 6);
+		wp_w5_send_key(0, 2u, tkip_key, 32u, 2u);
+		CHECK(wj_cmd_in == 1u);
+		const uint8_t *cmd = wj_cmd[0].m;
+		CHECK(cmd[0] == 0x09u && cmd[1] == 0x50u);
+		CHECK(*(const uint32_t *)(cmd + 28) == 2u);
+		CHECK(*(const uint32_t *)(cmd + 88) == 32u);
+		CHECK(*(const uint32_t *)(cmd + 92) == 8u);
+		CHECK(*(const uint32_t *)(cmd + 96) == 8u);
+		CHECK(cmd[100] == 32u && cmd[102] == 0x11u);
+		CHECK(memcmp(cmd + 104, tkip_key, 32u) == 0);
+	}
 	wj.secure = 0u;
 	wj.state = WJ_IDLE;
 	memset(&wp_w4, 0, sizeof(wp_w4));
