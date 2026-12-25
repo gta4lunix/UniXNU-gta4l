@@ -234,6 +234,7 @@ extern int snprintf(char *string, size_t size, const char *format, ...);
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern thread_t current_thread(void);
 extern void thread_terminate(thread_t thread);
+extern void thread_soft_bind_cluster_type(thread_t thread, char cluster_type) __attribute__((weak));
 
 static uint64_t
 gta4l_himax_counter(void)
@@ -1004,6 +1005,9 @@ gta4l_himax_poll_thread(void *parameter, wait_result_t result)
 
 	(void)parameter;
 	(void)result;
+	if (&thread_soft_bind_cluster_type) {
+		thread_soft_bind_cluster_type(current_thread(), 'E');
+	}
 	while (gta4l_poll_run != 0u) {
 		if (gta4l_himax_events_service() != 0) {
 			idle = 0u;

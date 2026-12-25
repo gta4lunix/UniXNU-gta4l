@@ -1,0 +1,209 @@
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index cbb494a..cc9f95e 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -739,6 +739,18 @@ STARTUP(TIMEOUTS, STARTUP_RANK_MIDDLE, ml_init_lock_timeout);
+ void
+ ml_cpu_init_completed(void)
+ {
++#if defined(BCM2837) && __AMP__
++	/*
++	 * gta4l: the thread that ml_processor_register() starts after the last
++	 * CPU calls this. sched_cpu_init_completed() panics on a second call, so a
++	 * driver that also calls it (a later ArmCpu) is ignored here.
++	 */
++	static bool gta4l_cpu_init_completed_called = false;
++	if (!os_atomic_cmpxchg(&gta4l_cpu_init_completed_called, false, true, relaxed)) {
++		kprintf("gta4l amp: ml_cpu_init_completed already called\n");
++		return;
++	}
++#endif /* defined(BCM2837) && __AMP__ */
+ 	sched_cpu_init_completed();
+ }
+ 
+@@ -1137,6 +1149,20 @@ ml_parse_cpu_topology(void)
+ 		cpu_config_correct = false;
+ 	}
+ 
++#if defined(BCM2837) && __AMP__
++	/*
++	 * gta4l: gta4l-amp=0 puts every CPU in one E cluster, the single 8-CPU
++	 * cluster of the earlier kernels. The same happens when ArmCpu starts no
++	 * secondary CPU (sheng-smp absent or 0, read as ArmCpu reads it): a P
++	 * cluster that never comes online would block every hw.perflevel query in
++	 * cache_info_type().
++	 */
++	uint32_t gta4l_amp = 1, gta4l_smp = 0;
++	PE_parse_boot_argn("gta4l-amp", &gta4l_amp, sizeof(gta4l_amp));
++	PE_parse_boot_argn("sheng-smp", &gta4l_smp, sizeof(gta4l_smp));
++	const bool gta4l_two_clusters = (gta4l_amp != 0) && (gta4l_smp != 0);
++#endif /* defined(BCM2837) && __AMP__ */
++
+ 	err = SecureDTLookupEntry(NULL, "/cpus", &entry);
+ 	assert(err == kSuccess);
+ 
+@@ -1205,6 +1231,17 @@ ml_parse_cpu_topology(void)
+ 		} else if (cluster_type == 'P') {
+ 			cpu->cluster_type = CLUSTER_TYPE_P;
+ 		}
++#if defined(BCM2837) && __AMP__
++		/*
++		 * gta4l: an AMP kernel needs every CPU in an E or a P cluster
++		 * (processor_bootstrap() panics on an SMP boot cluster). A CPU node
++		 * without cluster-type (an ADT from before the tags) joins the E
++		 * cluster, and so does every CPU in the single-cluster mode above.
++		 */
++		if (!gta4l_two_clusters || (cpu->cluster_type == CLUSTER_TYPE_SMP)) {
++			cpu->cluster_type = CLUSTER_TYPE_E;
++		}
++#endif /* defined(BCM2837) && __AMP__ */
+ 
+ 		if (ml_readprop(child, "cluster-power-down", 0)) {
+ 			topology_info.cluster_power_down = 1;
+@@ -1571,6 +1608,46 @@ ml_dcs_error_inject_register(void)
+ 
+ extern lck_mtx_t pset_create_lock;
+ 
++#if defined(BCM2837) && __AMP__
++/* gta4l: see the caller at the end of ml_processor_register(). */
++static void
++gta4l_cpu_init_completed_thread(__unused void *param, __unused wait_result_t wr)
++{
++	/*
++	 * Wait up to 10 s for every CPU of the topology to reach processor_up().
++	 * sched_cpu_init_completed() gives a CPU that is still starting one second
++	 * (cpu_boot_timeout_secs) and then panics; a CPU that does not arrive here
++	 * leaves the cluster edges closed and the boot going instead.
++	 */
++	uint64_t want = 0, up = 0;
++	for (unsigned int i = 0; i < topology_info.num_cpus; i++) {
++		want |= 1ULL << topology_info.cpus[i].cpu_id;
++	}
++	for (unsigned int waited_ms = 0; waited_ms < 10000; waited_ms += 10) {
++		up = os_atomic_load(&ml_cpu_up_processors, relaxed);
++		if ((up & want) == want) {
++			break;
++		}
++		delay(10000);
++	}
++	if ((up & want) != want) {
++		kprintf("gta4l amp: cpus up 0x%llx of 0x%llx after 10 s; ml_cpu_init_completed skipped\n", up, want);
++		return;
++	}
++
++	ml_cpu_init_completed();
++
++	for (unsigned int i = 0; i < topology_info.num_clusters; i++) {
++		const ml_topology_cluster_t *cluster = &topology_info.clusters[i];
++		kprintf("gta4l amp: cluster %u type %c cpus 0x%llx\n", cluster->cluster_id,
++		    (cluster->cluster_type == CLUSTER_TYPE_P) ? 'P' :
++		    ((cluster->cluster_type == CLUSTER_TYPE_E) ? 'E' : 'S'), cluster->cpu_mask);
++	}
++	kprintf("gta4l amp: cpu init completed, %u cpus in %u clusters\n",
++	    topology_info.num_cpus, topology_info.num_clusters);
++}
++#endif /* defined(BCM2837) && __AMP__ */
++
+ kern_return_t
+ ml_processor_register(ml_processor_info_t *in_processor_info,
+     processor_t *processor_out, ipi_handler_t *ipi_handler_out,
+@@ -1626,6 +1703,26 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
+ 	this_cpu_datap->cpu_regmap_paddr = in_processor_info->regmap_paddr;
+ 	this_cpu_datap->cpu_phys_id = in_processor_info->phys_id;
+ 
++#if defined(BCM2837) && __AMP__
++	/*
++	 * gta4l: the shared ArmCpu driver registers every CPU with the boot
++	 * cluster's type (ml_get_boot_cluster_type()), which would put cpu4-7 in a
++	 * second E pset. The topology parsed from the ADT is authoritative, as in
++	 * AppleARMSMP, which passes ml_topology_cpu_t's cluster type and ID.
++	 */
++	{
++		const ml_topology_cpu_t *topology_cpu = &topology_info.cpus[in_processor_info->log_id];
++		if ((in_processor_info->cluster_type != topology_cpu->cluster_type) ||
++		    (in_processor_info->cluster_id != topology_cpu->cluster_id)) {
++			kprintf("gta4l amp: cpu %u driver cluster %u type %d -> topology cluster %u type %d\n",
++			    in_processor_info->log_id, in_processor_info->cluster_id, in_processor_info->cluster_type,
++			    topology_cpu->cluster_id, topology_cpu->cluster_type);
++			in_processor_info->cluster_type = topology_cpu->cluster_type;
++			in_processor_info->cluster_id = topology_cpu->cluster_id;
++		}
++	}
++#endif /* defined(BCM2837) && __AMP__ */
++
+ 	this_cpu_datap->cpu_cluster_type = in_processor_info->cluster_type;
+ 	this_cpu_datap->cpu_cluster_id = in_processor_info->cluster_id;
+ 	this_cpu_datap->cpu_l2_id = in_processor_info->l2_cache_id;
+@@ -1715,6 +1812,34 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
+ 	processor_boot(processor);
+ #endif /* !USE_APPLEARMSMP */
+ 
++#if defined(BCM2837) && __AMP__
++	/*
++	 * gta4l: ArmCpu registers the CPUs one at a time and never calls
++	 * ml_cpu_init_completed(). Once every CPU of the topology is registered
++	 * and booted, call it from a kernel thread, as AppleARMSMP's
++	 * cpu_boot_thread does after its registration loop. The thread waits for
++	 * the CPUs to come up, then builds the Edge matrix and starts the powered
++	 * cores thread. gta4l-edge-init=0 leaves it uncalled; the edges between
++	 * the clusters then stay closed, as on a boot where a CPU fails to register.
++	 */
++	static uint32_t gta4l_cpus_booted = 0;
++	if (os_atomic_inc(&gta4l_cpus_booted, relaxed) == topology_info.num_cpus) {
++		uint32_t edge_init = 1;
++		thread_t thread;
++
++		PE_parse_boot_argn("gta4l-edge-init", &edge_init, sizeof(edge_init));
++		if (edge_init == 0) {
++			kprintf("gta4l amp: %u cpus booted, ml_cpu_init_completed skipped (gta4l-edge-init=0)\n",
++			    topology_info.num_cpus);
++		} else if (kernel_thread_start_priority(gta4l_cpu_init_completed_thread, NULL,
++		    MAXPRI_KERNEL, &thread) == KERN_SUCCESS) {
++			thread_deallocate(thread);
++		} else {
++			kprintf("gta4l amp: cpu init completion thread not started\n");
++		}
++	}
++#endif /* defined(BCM2837) && __AMP__ */
++
+ 	return KERN_SUCCESS;
+ }
+ 
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+index 86bacec..3808f02 100644
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -6,7 +6,6 @@
+ #define _PEXPERT_ARM_BCM2837_H
+ 
+ #define NO_MONITOR 1
+-#define NO_ECORE 1
+ 
+ #define BCM2837
+ #define ARM_ARCH_TIMER
+@@ -18,6 +17,12 @@
+ #define __ARM_COHERENT_CACHE__    1
+ #define __ARM_DEBUG__             7
+ #define __ARM64_PMAP_SUBPAGE_L1__ 1
++/*
++ * gta4l: SM6115 has two core types. The ADT tags cpu0-3 (Cortex-A53) as an E
++ * cluster and cpu4-7 (Cortex-A73) as a P cluster, and the Edge scheduler runs
++ * across them (board_config.h sets two clusters).
++ */
++#define __ARM_AMP__               1
+ 
+ #ifndef ASSEMBLER
+ #define PLATFORM_PANIC_LOG_DISABLED
+diff --git a/pexpert/pexpert/arm64/board_config.h b/pexpert/pexpert/arm64/board_config.h
+index 7457bf9..0ed734a 100644
+--- a/pexpert/pexpert/arm64/board_config.h
++++ b/pexpert/pexpert/arm64/board_config.h
+@@ -278,7 +278,7 @@
+ 
+ #define MAX_L2_CLINE                   6
+ #define MAX_CPUS                       8
+-#define MAX_CPU_CLUSTERS               1
++#define MAX_CPU_CLUSTERS               2 /* gta4l: E (cpu0-3) and P (cpu4-7) */
+ 
+ #define CORE_NCTRS                     8 /* Placeholder; KPC is not enabled for this target */
+ #endif  /* ARM64_BOARD_CONFIG_BCM2837 */

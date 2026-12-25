@@ -31,6 +31,7 @@
 
 extern void IOSleep(unsigned int milliseconds);
 extern void thread_terminate(thread_t thread);
+extern void thread_soft_bind_cluster_type(thread_t thread, char cluster_type) __attribute__((weak));
 extern void gta4l_log_flush_now(void);
 extern void *IOMallocAligned(vm_size_t size, vm_size_t alignment);
 extern void IOFreeAligned(void *address, vm_size_t size);
@@ -892,6 +893,10 @@ wp_w2_rpm_init(struct wp_w2_state *w2)
 	return 1;
 }
 
+/* The CX level the RPM acknowledged for this processor's active set (0 until
+ * then), for the GPU clock (Gta4lGpuNative.cpp gta4l-gpu-fast). */
+volatile uint32_t gta4l_wifi_cx_level_voted;
+
 static int
 wp_w2_rpm_votes(struct wp_w2_state *w2)
 {
@@ -924,6 +929,8 @@ wp_w2_rpm_votes(struct wp_w2_state *w2)
 	    GTA4L_WIFI_RPM_LEVEL_CX);
 	if (result != 1) {
 		critical = 0;
+	} else {
+		gta4l_wifi_cx_level_voted = GTA4L_WIFI_RPM_LEVEL_CX;
 	}
 	(void)wp_w2_rpm_vote(w2, "cx-level-sleep",
 	    GTA4L_WIFI_RPM_STATE_SLEEP, GTA4L_WIFI_RPM_RES_RWCX,
@@ -10004,7 +10011,8 @@ wp_w4_step(void)
 	now = wp_w4_now_ms();
 	if (!(w4->w5 != 0u && w4->phase == WP_W4_PH_W5_ACTIVE) &&
 	    w4->phase != WP_W4_PH_WAIT_READY &&
-	    now - w4->summary_ms >= WP_W4_SUMMARY_MS) {
+	    now - w4->summary_ms >= ((w4->phase == WP_W4_PH_SCAN_DELAY ||
+	    w4->phase == WP_W4_PH_SCAN_RUN) ? 30000u : WP_W4_SUMMARY_MS)) {
 		w4->summary_ms = now;
 		wp_w4_report(w4, 0, w4->phase, NULL);
 	}
@@ -10448,6 +10456,8 @@ wp_w3_run(struct wp_w2_state *w2, struct wp_w3_state *w3)
 	struct gta4l_wifi_smem_item rx;
 	uint64_t wait_started;
 	uint64_t loop_started;
+	uint64_t last_act_cnt = 0u;
+	uint32_t last_act_ms = 0u;
 	uint32_t elapsed = 0u;
 	uint32_t remote_valid = 0u;
 	uint32_t remote_busy = 0u;
@@ -10596,7 +10606,9 @@ wp_w3_run(struct wp_w2_state *w2, struct wp_w3_state *w3)
 			    GTA4L_WIFI_QRTR_NODE_BCAST);
 			w3->announce_ms = (uint32_t)wp_w3_now_ms();
 		}
-		if (w3->loop_ms - w3->summary_ms >= WP_W3_SUMMARY_MS) {
+		if (w3->loop_ms - w3->summary_ms >=
+		    ((w3->wlfw_phase == WP_W3_PH_DONE && w3->loop_ms > 30000u) ?
+		    30000u : WP_W3_SUMMARY_MS)) {
 			w3->summary_ms = w3->loop_ms;
 			remote_valid = 0u;
 			remote_busy = 0u;
@@ -10646,7 +10658,27 @@ wp_w3_run(struct wp_w2_state *w2, struct wp_w3_state *w3)
 			wp_w3_wlfw_fail(w3, w3->wlfw_phase,
 			    "loop-limit");
 		}
-		IOSleep(WP_W3_POLL_MS);
+		{
+			uint64_t act_cnt = (uint64_t)w3->qrtr_rx + w3->qrtr_tx;
+			if (wp_w4_enable != 0) {
+				for (i = 0u; i < WP_W4_CE_COUNT; i++) {
+					act_cnt += wp_w4.ce_rx[i] +
+					    wp_w4.ce_tx[i];
+				}
+			}
+			if (act_cnt != last_act_cnt ||
+			    w3->wlfw_phase != WP_W3_PH_DONE ||
+			    (wp_w4_enable != 0 &&
+			    wp_w4.phase != WP_W4_PH_W5_ACTIVE)) {
+				last_act_cnt = act_cnt;
+				last_act_ms = w3->loop_ms;
+			}
+			IOSleep((w3->wlfw_phase == WP_W3_PH_DONE &&
+			    (wp_w4_enable == 0 ||
+			    wp_w4.phase == WP_W4_PH_W5_ACTIVE) &&
+			    (w3->loop_ms - last_act_ms) >= 200u) ?
+			    5u : WP_W3_POLL_MS);
+		}
 	}
 	if (wp_w4_enable != 0) {
 		wp_w4_cleanup(&wp_w4);
@@ -10795,6 +10827,9 @@ wp_thread(void *arg, wait_result_t wait_result)
 	uintptr_t smmu;
 
 	(void)wait_result;
+	if (&thread_soft_bind_cluster_type) {
+		thread_soft_bind_cluster_type(current_thread(), 'E');
+	}
 	IOSleep(8000);
 	wp_w4_enable = (mode == 4u || mode == 5u) ? 1 : 0;
 	wp_w5_enable = (mode == 5u) ? 1 : 0;

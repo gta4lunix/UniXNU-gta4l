@@ -1,0 +1,275 @@
+diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
+index 3ea3171..85fb83b 100644
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -1356,6 +1356,79 @@ sched_clutch_bucket_init(
+ 	queue_init(&clutch_bucket->scb_thread_timeshare_queue);
+ }
+ 
++#if CONFIG_SCHED_EDGE
++/*
++ * gta4l Edge policy.
++ *
++ * No performance controller (CLPC) recommends clusters on this board, so the stock
++ * Edge scheduler keeps every thread group on the boot cluster, the Cortex-A53 E
++ * cluster. Instead each scheduling bucket starts with a default preferred cluster:
++ * fixed priority, FG, IN and DF prefer the first P cluster (Cortex-A73), UT and BG
++ * the first E cluster. Boot arguments, read once by sched_edge_init():
++ *   gta4l-edge-policy=0  stock defaults: the boot cluster for every bucket and the
++ *                        stock edges.
++ *   gta4l-edge-pe=N      lowest bucket that may migrate or be stolen from a P to an
++ *                        E cluster (0 FIXPRI ... 5 BG, 6 none). Default 3 (DF): fixed
++ *                        priority, UI (FG) and user-initiated threads stay on P.
++ *   gta4l-edge-ep=N      E -> P edge: 0 closed (stock), 1 an idle P core may steal
++ *                        from an E cluster with more runnable threads than cores
++ *                        (default), 2 also weighted migration at placement.
++ */
++static uint32_t gta4l_edge_policy = 1;
++static uint32_t gta4l_edge_pe_min_bucket = TH_BUCKET_SHARE_DF;
++static uint32_t gta4l_edge_ep = 1;
++static uint32_t gta4l_edge_bucket_cluster[TH_BUCKET_SCHED_MAX];
++
++static void
++gta4l_edge_policy_init(void)
++{
++	PE_parse_boot_argn("gta4l-edge-policy", &gta4l_edge_policy, sizeof(gta4l_edge_policy));
++	PE_parse_boot_argn("gta4l-edge-pe", &gta4l_edge_pe_min_bucket, sizeof(gta4l_edge_pe_min_bucket));
++	PE_parse_boot_argn("gta4l-edge-ep", &gta4l_edge_ep, sizeof(gta4l_edge_ep));
++	if (gta4l_edge_pe_min_bucket > TH_BUCKET_SCHED_MAX) {
++		gta4l_edge_pe_min_bucket = TH_BUCKET_SCHED_MAX;
++	}
++
++	/* The first cluster of each type; the boot cluster when a type is missing (gta4l-amp=0). */
++	const uint32_t boot_cluster = pset0.pset_cluster_id;
++	uint32_t e_cluster = boot_cluster, p_cluster = boot_cluster;
++	bool e_found = false, p_found = false;
++	const ml_topology_info_t *topology = ml_get_topology_info();
++	for (unsigned int i = 0; i < topology->num_clusters; i++) {
++		const ml_topology_cluster_t *cluster = &topology->clusters[i];
++		if (!e_found && (cluster->cluster_type == CLUSTER_TYPE_E)) {
++			e_cluster = cluster->cluster_id;
++			e_found = true;
++		} else if (!p_found && (cluster->cluster_type == CLUSTER_TYPE_P)) {
++			p_cluster = cluster->cluster_id;
++			p_found = true;
++		}
++	}
++	for (sched_bucket_t bucket = TH_BUCKET_FIXPRI; bucket < TH_BUCKET_SCHED_MAX; bucket++) {
++		if (gta4l_edge_policy == 0) {
++			gta4l_edge_bucket_cluster[bucket] = boot_cluster;
++		} else {
++			gta4l_edge_bucket_cluster[bucket] = (bucket < TH_BUCKET_SHARE_UT) ? p_cluster : e_cluster;
++		}
++	}
++	kprintf("gta4l edge: policy=%u preferred FIXPRI-DF=%u UT-BG=%u (E=%u P=%u) pe=%u ep=%u\n",
++	    gta4l_edge_policy, gta4l_edge_bucket_cluster[TH_BUCKET_FIXPRI],
++	    gta4l_edge_bucket_cluster[TH_BUCKET_SHARE_BG], e_cluster, p_cluster,
++	    gta4l_edge_pe_min_bucket, gta4l_edge_ep);
++}
++
++/*
++ * Threads of the buckets above gta4l-edge-pe neither migrate nor get stolen from a
++ * P to an E cluster; they wait for (or preempt lower work on) a P core.
++ */
++static bool
++gta4l_edge_bucket_stays_on_p(processor_set_t src_pset, processor_set_t dst_pset, sched_bucket_t bucket)
++{
++	return (gta4l_edge_policy != 0) && (src_pset->pset_type == CLUSTER_TYPE_P) &&
++	       (dst_pset->pset_type == CLUSTER_TYPE_E) && ((uint32_t)bucket < gta4l_edge_pe_min_bucket);
++}
++#endif /* CONFIG_SCHED_EDGE */
++
+ /*
+  * sched_clutch_bucket_group_init()
+  *
+@@ -1379,7 +1452,12 @@ sched_clutch_bucket_group_init(
+ 
+ 	os_atomic_store(&clutch_bucket_group->scbg_timeshare_tick, 0, relaxed);
+ 	os_atomic_store(&clutch_bucket_group->scbg_pri_shift, INT8_MAX, relaxed);
++#if CONFIG_SCHED_EDGE
++	/* gta4l: the default preferred cluster of the bucket, see gta4l_edge_policy_init() */
++	os_atomic_store(&clutch_bucket_group->scbg_preferred_cluster, gta4l_edge_bucket_cluster[bucket], relaxed);
++#else /* CONFIG_SCHED_EDGE */
+ 	os_atomic_store(&clutch_bucket_group->scbg_preferred_cluster, pset0.pset_cluster_id, relaxed);
++#endif /* CONFIG_SCHED_EDGE */
+ 	/*
+ 	 * All thread groups should be initialized to be interactive; this allows the newly launched
+ 	 * thread groups to fairly compete with already running thread groups.
+@@ -1451,7 +1529,15 @@ sched_clutch_destroy(
+ static uint32_t
+ sched_edge_clutch_bucket_group_preferred_cluster(sched_clutch_bucket_group_t clutch_bucket_group)
+ {
+-	return os_atomic_load(&clutch_bucket_group->scbg_preferred_cluster, relaxed);
++	uint32_t preferred_cluster = os_atomic_load(&clutch_bucket_group->scbg_preferred_cluster, relaxed);
++	/*
++	 * gta4l: the P pset exists once its first CPU registers (ArmCpu registers the
++	 * CPUs one at a time); until then a thread that prefers it runs on the boot pset.
++	 */
++	if (__improbable(os_atomic_load(&pset_array[preferred_cluster], acquire) == PROCESSOR_SET_NULL)) {
++		return pset0.pset_cluster_id;
++	}
++	return preferred_cluster;
+ }
+ 
+ static uint32_t
+@@ -3886,6 +3972,7 @@ sched_edge_init(void)
+ 	sched_timeshare_init();
+ 	sched_clutch_tunables_init();
+ 	sched_edge_max_clusters = ml_get_cluster_count();
++	gta4l_edge_policy_init();
+ }
+ 
+ static void
+@@ -4247,6 +4334,10 @@ sched_edge_steal_possible(processor_set_t idle_pset, processor_set_t candidate_p
+ 	}
+ 
+ 	for (int unbound_qos = highest_runnable_bucket; unbound_qos >= 0; unbound_qos = bitmap_lsb_next(candidate_clutch_root->scr_unbound_runnable_bitmap, TH_BUCKET_SCHED_MAX, unbound_qos)) {
++		if (gta4l_edge_bucket_stays_on_p(candidate_pset, idle_pset, (sched_bucket_t)unbound_qos)) {
++			/* gta4l: an E core does not take this bucket from a P cluster */
++			continue;
++		}
+ 		uint32_t candidate_runq_depth = os_atomic_load(&candidate_pset->pset_runnable_depth[unbound_qos], relaxed);
+ 		if (candidate_runq_depth > pset_available_cpu_count(candidate_pset)) {
+ 			/* Candidate cluster has excess load at this QoS (and at least one unbound thread we can steal!) */
+@@ -4525,6 +4616,10 @@ sched_edge_migration_check(uint32_t cluster_id, processor_set_t preferred_pset,
+ 	if (edge[cluster_id].sce_migration_allowed == false) {
+ 		return false;
+ 	}
++	if (gta4l_edge_bucket_stays_on_p(preferred_pset, dst_pset, thread->th_sched_bucket)) {
++		/* gta4l: this bucket waits for a P core instead of migrating to an E cluster */
++		return false;
++	}
+ 	uint32_t dst_load = shared_rsrc_thread ? (uint32_t)sched_pset_cluster_shared_rsrc_load(dst_pset, shared_rsrc_type) : sched_edge_cluster_load_metric(dst_pset, thread->th_sched_bucket);
+ 	if (dst_load == 0) {
+ 		/* The candidate cluster is idle; select it immediately for execution */
+@@ -5207,6 +5302,20 @@ sched_edge_pset_made_schedulable(__unused processor_t processor, processor_set_t
+ static void
+ sched_edge_cpu_init_completed(void)
+ {
++	/* gta4l: P -> E stays open for the buckets from gta4l-edge-pe down; E -> P per gta4l-edge-ep */
++	sched_clutch_edge pe_edge = {.sce_migration_weight = 64, .sce_migration_allowed = 1, .sce_steal_allowed = 1};
++	sched_clutch_edge ep_edge = {.sce_migration_weight = 0, .sce_migration_allowed = 0, .sce_steal_allowed = 0};
++	if (gta4l_edge_policy != 0) {
++		if (gta4l_edge_pe_min_bucket >= TH_BUCKET_SCHED_MAX) {
++			pe_edge = (sched_clutch_edge){.sce_migration_weight = 0, .sce_migration_allowed = 0, .sce_steal_allowed = 0};
++		}
++		if (gta4l_edge_ep == 1) {
++			ep_edge = (sched_clutch_edge){.sce_migration_weight = 0, .sce_migration_allowed = 0, .sce_steal_allowed = 1};
++		} else if (gta4l_edge_ep >= 2) {
++			ep_edge = (sched_clutch_edge){.sce_migration_weight = 64, .sce_migration_allowed = 1, .sce_steal_allowed = 1};
++		}
++	}
++
+ 	spl_t s = splsched();
+ 	for (int src_cluster_id = 0; src_cluster_id < sched_edge_max_clusters; src_cluster_id++) {
+ 		processor_set_t src_pset = pset_array[src_cluster_id];
+@@ -5227,12 +5336,12 @@ sched_edge_cpu_init_completed(void)
+ 				/* P->E edge config */
+ 				bitmap_set(src_pset->foreign_psets, dst_cluster_id);
+ 				bitmap_clear(src_pset->native_psets, dst_cluster_id);
+-				sched_edge_config_set(src_cluster_id, dst_cluster_id, (sched_clutch_edge){.sce_migration_weight = 64, .sce_migration_allowed = 1, .sce_steal_allowed = 1});
++				sched_edge_config_set(src_cluster_id, dst_cluster_id, pe_edge);
+ 			} else {
+ 				/* E->P edge config */
+ 				bitmap_set(src_pset->foreign_psets, dst_cluster_id);
+ 				bitmap_clear(src_pset->native_psets, dst_cluster_id);
+-				sched_edge_config_set(src_cluster_id, dst_cluster_id, (sched_clutch_edge){.sce_migration_weight = 0, .sce_migration_allowed = 0, .sce_steal_allowed = 0});
++				sched_edge_config_set(src_cluster_id, dst_cluster_id, ep_edge);
+ 			}
+ 			bool clusters_local = (ml_get_die_id(src_cluster_id) == ml_get_die_id(dst_cluster_id));
+ 			if (clusters_local) {
+@@ -5247,6 +5356,10 @@ sched_edge_cpu_init_completed(void)
+ 		pset_unlock(src_pset);
+ 	}
+ 	splx(s);
++	kprintf("gta4l edge: %d clusters, P->E migrate=%u steal=%u from bucket %u, E->P migrate=%u steal=%u\n",
++	    sched_edge_max_clusters, (unsigned int)pe_edge.sce_migration_allowed,
++	    (unsigned int)pe_edge.sce_steal_allowed, (gta4l_edge_policy != 0) ? gta4l_edge_pe_min_bucket : 0,
++	    (unsigned int)ep_edge.sce_migration_allowed, (unsigned int)ep_edge.sce_steal_allowed);
+ }
+ 
+ static bool
+@@ -5330,6 +5443,14 @@ sched_edge_qos_max_parallelism(int qos, uint64_t options)
+ 	uint32_t pcpu_count = ml_get_cpu_number_type(CLUSTER_TYPE_P, false, false);
+ 	uint32_t ecluster_count = ml_get_cluster_number_type(CLUSTER_TYPE_E);
+ 	uint32_t pcluster_count = ml_get_cluster_number_type(CLUSTER_TYPE_P);
++	if (pcpu_count == 0) {
++		/*
++		 * gta4l: with one cluster (gta4l-amp=0) every CPU is an E core; the realtime
++		 * width counts them rather than reporting no CPU at all.
++		 */
++		pcpu_count = ecpu_count;
++		pcluster_count = ecluster_count;
++	}
+ 
+ 
+ 	if (options & QOS_PARALLELISM_REALTIME) {
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index e48077a..4cdef85 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -561,6 +561,8 @@ int enable_task_set_cluster_type = 0;
+ bool system_ecore_only = false;
+ #endif /* DEVELOPMENT || DEBUG */
+ 
++extern int sched_avoid_cpu0;
++
+ void
+ sched_init(void)
+ {
+@@ -598,6 +600,8 @@ sched_init(void)
+ 	if (PE_parse_boot_argn("direct_handoff", &direct_handoff, sizeof(direct_handoff))) {
+ 		allow_direct_handoff = direct_handoff;
+ 	}
++	/* gta4l: sched_rt_avoid_cpu0=0 lets realtime threads take cpu0 like any other core */
++	(void)PE_parse_boot_argn("sched_rt_avoid_cpu0", &sched_avoid_cpu0, sizeof(sched_avoid_cpu0));
+ 
+ #if DEVELOPMENT || DEBUG
+ 	if (PE_parse_boot_argn("enable_skstsct", &enable_task_set_cluster_type, sizeof(enable_task_set_cluster_type))) {
+@@ -2230,7 +2234,11 @@ sched_vm_group_maintenance(void)
+ 	simple_unlock(&sched_vm_group_list_lock);
+ }
+ 
+-#if defined(__x86_64__)
++/*
++ * gta4l (BCM2837 target): ArmCpu routes every SPI to cpu0, so a realtime thread
++ * takes another core of its pset when one is free.
++ */
++#if defined(__x86_64__) || defined(BCM2837)
+ #define SCHED_AVOID_CPU0 1
+ #else
+ #define SCHED_AVOID_CPU0 0
+@@ -10086,7 +10094,7 @@ static bool
+ processor_is_fast_track_candidate_for_realtime_thread(processor_set_t pset, processor_t processor)
+ {
+ 	int cpuid = processor->cpu_id;
+-#if defined(__x86_64__)
++#if defined(__x86_64__) || defined(BCM2837)
+ 	if (sched_avoid_cpu0 && (cpuid == 0)) {
+ 		return false;
+ 	}
+@@ -10238,6 +10246,12 @@ choose_processor_for_realtime_thread(processor_set_t pset, processor_t skip_proc
+ 	if (skip_spills) {
+ 		cpu_map &= ~pset->rt_pending_spill_cpu_mask;
+ 	}
++#if defined(BCM2837)
++	/* gta4l: cpu0 only when no other core of the pset qualifies */
++	if (sched_avoid_cpu0 && bit_test(cpu_map, 0) && ((cpu_map & ~1ULL) != 0)) {
++		bit_clear(cpu_map, 0);
++	}
++#endif /* defined(BCM2837) */
+ 
+ 	int rotid = lsb_first(cpu_map);
+ 	if (rotid >= 0) {
+@@ -10253,6 +10267,11 @@ choose_processor_for_realtime_thread(processor_set_t pset, processor_t skip_proc
+ 	cpumap_t non_realtime_map = pset_available_cpumap(pset) & ~pset->realtime_map;
+ 	if (bit_count(non_realtime_map) > rt_runq_count(pset)) {
+ 		cpu_map = non_realtime_map;
++#if defined(BCM2837)
++		if (sched_avoid_cpu0 && bit_test(cpu_map, 0) && ((cpu_map & ~1ULL) != 0)) {
++			bit_clear(cpu_map, 0);
++		}
++#endif /* defined(BCM2837) */
+ 		assert(cpu_map != 0);
+ 		int cpuid = bit_first(cpu_map);
+ 		assert(cpuid >= 0);

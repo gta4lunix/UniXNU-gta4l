@@ -1,7 +1,7 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8664,6 +8664,51 @@
+@@ -8664,6 +8664,69 @@
  	}
  }
  
@@ -23,6 +23,24 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	}
 +	if (!native_ram_block_gpu_addon ||
 +	    !native_ram_block_gpu_addon(&addon, &bytes) || bytes == 0) {
++		return;
++	}
++	/* Only an addon that carries the supplicant's launchd job list mounts it.
++	 * Files an earlier addon unpacked into /private/var/ngpu stay on the
++	 * persistent Data volume, and must never replace launchd.plist for an
++	 * addon without them (gpu55: the GPU addon with gta4l-wifi=5 mounted the
++	 * w5sup2 job list, whose signature was outside that image's trust cache,
++	 * and launchd_cache_loader was refused). */
++	static const char wifi_xpc_marker[] = "xpc/launchd.plist";
++	const uint64_t marker_bytes = sizeof(wifi_xpc_marker) - 1;
++	int carries_xpc = 0;
++	for (uint64_t i = 0; !carries_xpc && i + marker_bytes <= bytes; ++i) {
++		carries_xpc = addon[i] == 'x' &&
++		    !memcmp(addon + i, wifi_xpc_marker, marker_bytes);
++	}
++	if (!carries_xpc) {
++		kprintf("GTA4L-WIFI-SUPP: addon has no xpc/launchd.plist; "
++		    "no mounts\n");
 +		return;
 +	}
 +	native_gpu_addon_install(p, scratch);
@@ -53,7 +71,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  static int
  native_owner_data_prepare(proc_t p, user_addr_t scratch)
  {
-@@ -8724,6 +8769,7 @@
+@@ -8724,6 +8787,7 @@
  	if (!error) native_owner_data_stage = 4;
  	if (!error) gta4l_owner_data_mount = data_mount;
  	if (!error) native_gpu_addon_prepare(p, scratch);

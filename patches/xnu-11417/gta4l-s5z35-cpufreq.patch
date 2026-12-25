@@ -1,8 +1,8 @@
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 72656da..5aa895f 100644
+index a47d938..c2ecc70 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -948,6 +948,11 @@ bsd_init(void)
+@@ -959,6 +959,11 @@ bsd_init(void)
  	bsd_init_kprintf("calling bsd_autoconf\n");
  	bsd_autoconf();
  
@@ -15,10 +15,10 @@ index 72656da..5aa895f 100644
  	dtrace_postinit();
  #endif
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 4dcc0bf..5f55a50 100644
+index a5dfc22..2d90976 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8977,6 +8977,142 @@ gta4l_deadline_fire(thread_call_param_t p0 __unused,
+@@ -7957,6 +7957,230 @@ done:
  }
  #endif
  
@@ -32,7 +32,16 @@ index 4dcc0bf..5f55a50 100644
 + * (LUT 0x110, 32-byte rows, perf state 0x920, current vote 0x704, per-core
 + * DCVS flag 0xBC bit 0). Opt-in with gta4l-cpufreq=1; a failed map, a
 + * disabled block or an empty table is reported as a negative index and no
-+ * write happens. */
++ * write happens.
++ *
++ * The report gives, per domain, the row index and the frequency that row
++ * requests (L-value, bits 7:0, times the 19.2 MHz XO), the perf-state
++ * readback, the highest XO L-value of the table (turbo rows included) and the
++ * raw current-vote word; then the clock each running CPU measures after the
++ * write. The current vote (0x704) is the LMh throttle vote Linux reads in
++ * qcom_lmh_get_throttle_freq() (bits 9:0 times XO): without a thermal limit it
++ * holds a cap above every row (156, 2995 MHz, on both domains), not the clock
++ * the cluster runs at. */
 +#define GTA4L_EPSS_DOMAINS 2
 +#define GTA4L_EPSS_LUT 0x110U
 +#define GTA4L_EPSS_LUT_ROWS 12U
@@ -40,17 +49,31 @@ index 4dcc0bf..5f55a50 100644
 +#define GTA4L_EPSS_PERF_STATE 0x920U
 +#define GTA4L_EPSS_CURRENT_VOTE 0x704U
 +#define GTA4L_EPSS_DCVS_CTRL 0xBCU
++#define GTA4L_EPSS_XO_KHZ 19200U
++#define GTA4L_CPUFREQ_CPUS 8
 +
-+/* BSD does not include the arm64-internal prototype; declare the two entries
++/* BSD does not include the arm64-internal prototypes; declare the entries
 + * this file uses. ml_io_map maps with VM_WIMG_IO (device memory). */
 +extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern processor_t thread_bind(processor_t processor);
++extern processor_t cpu_to_processor(int cpu);
++extern _Atomic uint64_t ml_cpu_up_processors;
++/* ArmCpu (armcpu-clock-probe=1): the first timer interrupt each core takes
++ * after this is set records its clock in armcpu_core_mhz2. */
++extern volatile uint32_t armcpu_clock_rearm;
 +
 +static const uint64_t gta4l_epss_phys[GTA4L_EPSS_DOMAINS] = {
 +	0x0F521000ULL, 0x0F523000ULL,
 +};
 +int gta4l_cpufreq_index[GTA4L_EPSS_DOMAINS] = { -1, -1 };
-+uint32_t gta4l_cpufreq_vote_mhz[GTA4L_EPSS_DOMAINS];
++uint32_t gta4l_cpufreq_vote_mhz[GTA4L_EPSS_DOMAINS];    /* LMh cap of the current vote */
 +uint32_t gta4l_cpufreq_now_mhz;
++uint32_t gta4l_cpufreq_req_mhz[GTA4L_EPSS_DOMAINS];     /* frequency of the written row */
++uint32_t gta4l_cpufreq_row[GTA4L_EPSS_DOMAINS];         /* raw LUT word of the written row */
++uint32_t gta4l_cpufreq_top_lval[GTA4L_EPSS_DOMAINS];    /* highest XO L-value, turbo rows included */
++uint32_t gta4l_cpufreq_state[GTA4L_EPSS_DOMAINS];       /* perf-state readback */
++uint32_t gta4l_cpufreq_vote_raw[GTA4L_EPSS_DOMAINS];    /* raw current-vote word */
++uint32_t gta4l_cpufreq_core_mhz[GTA4L_CPUFREQ_CPUS];    /* per-CPU clock after the write */
 +
 +static uint32_t
 +gta4l_epss_read(vm_offset_t base, uint32_t offset)
@@ -66,16 +89,21 @@ index 4dcc0bf..5f55a50 100644
 +}
 +
 +/* Highest usable row: XO-sourced (bits 31:30 == 1), a nonzero multiplier and
-+ * not a single-core turbo entry. */
++ * not a single-core turbo entry. *top receives the highest XO L-value of the
++ * table, turbo rows included, so the report shows whether a row was skipped. */
 +static int
-+gta4l_epss_max_index(vm_offset_t base)
++gta4l_epss_max_index(vm_offset_t base, uint32_t *top)
 +{
 +	int best = -1;
 +	uint32_t best_lval = 0;
++	*top = 0;
 +	for (uint32_t i = 0; i < GTA4L_EPSS_LUT_ROWS; i++) {
 +		uint32_t row = gta4l_epss_read(base,
 +		    GTA4L_EPSS_LUT + i * GTA4L_EPSS_LUT_ROW);
 +		uint32_t lval = row & 0xffU;
++		if (((row >> 30) == 1U) && (lval > *top)) {
++			*top = lval;
++		}
 +		if (((row >> 30) == 1U) && (((row >> 16) & 7U) != 1U) &&
 +		    (lval != 0U) && (lval > best_lval)) {
 +			best = (int)i;
@@ -108,6 +136,46 @@ index 4dcc0bf..5f55a50 100644
 +	return (uint32_t)(((end - start) * 192ULL) / ((t1 - t0) * 10ULL));
 +}
 +
++/* The clock of each running CPU after the write: bind this thread to the
++ * CPU, then count cycles for 1 ms with interrupts off, so neither another
++ * thread nor WFI shares the window. A CPU that is not up reads 0.
++ * gta4l-cpufreq-sample=0 skips the sample; the write does not depend on it. */
++static void
++gta4l_cpufreq_sample_cpus(void)
++{
++	uint64_t up = os_atomic_load(&ml_cpu_up_processors, relaxed);
++	processor_t prev = PROCESSOR_NULL;
++	bool bound = false;
++
++	for (int cpu = 0; cpu < GTA4L_CPUFREQ_CPUS; cpu++) {
++		processor_t processor;
++		processor_t old;
++		boolean_t istate;
++
++		gta4l_cpufreq_core_mhz[cpu] = 0;
++		if ((up & (1ULL << cpu)) == 0) {
++			continue;
++		}
++		processor = cpu_to_processor(cpu);
++		if (processor == PROCESSOR_NULL) {
++			continue;
++		}
++		old = thread_bind(processor);
++		if (!bound) {
++			prev = old;
++			bound = true;
++		}
++		thread_block(THREAD_CONTINUE_NULL);
++		istate = ml_set_interrupts_enabled(FALSE);
++		gta4l_cpufreq_core_mhz[cpu] = gta4l_clock_mhz();
++		(void)ml_set_interrupts_enabled(istate);
++	}
++	if (bound) {
++		thread_bind(prev);
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
 +void
 +gta4l_cpufreq_init(void)
 +{
@@ -132,7 +200,7 @@ index 4dcc0bf..5f55a50 100644
 +			gta4l_cpufreq_index[d] = -3;
 +			continue;
 +		}
-+		index = gta4l_epss_max_index(base);
++		index = gta4l_epss_max_index(base, &gta4l_cpufreq_top_lval[d]);
 +		if (index < 0) {
 +			gta4l_cpufreq_index[d] = -4;
 +			continue;
@@ -145,17 +213,37 @@ index 4dcc0bf..5f55a50 100644
 +				    (uint32_t)index);
 +			}
 +		}
-+		gta4l_cpufreq_vote_mhz[d] = (uint32_t)
-+		    (((uint64_t)(gta4l_epss_read(base,
-+		    GTA4L_EPSS_CURRENT_VOTE) & 0x3ffU) * 19200000ULL) /
-+		    1000000ULL);
++		gta4l_cpufreq_row[d] = gta4l_epss_read(base,
++		    GTA4L_EPSS_LUT + (uint32_t)index * GTA4L_EPSS_LUT_ROW);
++		gta4l_cpufreq_req_mhz[d] = ((gta4l_cpufreq_row[d] & 0xffU) *
++		    GTA4L_EPSS_XO_KHZ) / 1000U;
++		gta4l_cpufreq_state[d] = gta4l_epss_read(base,
++		    GTA4L_EPSS_PERF_STATE);
++		gta4l_cpufreq_vote_raw[d] = gta4l_epss_read(base,
++		    GTA4L_EPSS_CURRENT_VOTE);
++		gta4l_cpufreq_vote_mhz[d] = ((gta4l_cpufreq_vote_raw[d] & 0x3ffU) *
++		    GTA4L_EPSS_XO_KHZ) / 1000U;
 +		gta4l_cpufreq_index[d] = index;
 +	}
 +	gta4l_cpufreq_now_mhz = gta4l_clock_mhz();
-+	printf("gta4l cpufreq: %d/%u %d/%u now=%u\n",
-+	    gta4l_cpufreq_index[0], gta4l_cpufreq_vote_mhz[0],
-+	    gta4l_cpufreq_index[1], gta4l_cpufreq_vote_mhz[1],
-+	    gta4l_cpufreq_now_mhz);
++	armcpu_clock_rearm = 1;
++	if (!PE_parse_boot_argn("gta4l-cpufreq-sample", &mode, sizeof(mode)) ||
++	    (mode != 0U)) {
++		gta4l_cpufreq_sample_cpus();
++	}
++	printf("gta4l cpufreq: %d/%u %d/%u now=%u state=%u/%u top=%u/%u "
++	    "vote=0x%x/0x%x cap=%u/%u mhz=%u/%u/%u/%u/%u/%u/%u/%u\n",
++	    gta4l_cpufreq_index[0], gta4l_cpufreq_req_mhz[0],
++	    gta4l_cpufreq_index[1], gta4l_cpufreq_req_mhz[1],
++	    gta4l_cpufreq_now_mhz,
++	    gta4l_cpufreq_state[0], gta4l_cpufreq_state[1],
++	    gta4l_cpufreq_top_lval[0], gta4l_cpufreq_top_lval[1],
++	    gta4l_cpufreq_vote_raw[0], gta4l_cpufreq_vote_raw[1],
++	    gta4l_cpufreq_vote_mhz[0], gta4l_cpufreq_vote_mhz[1],
++	    gta4l_cpufreq_core_mhz[0], gta4l_cpufreq_core_mhz[1],
++	    gta4l_cpufreq_core_mhz[2], gta4l_cpufreq_core_mhz[3],
++	    gta4l_cpufreq_core_mhz[4], gta4l_cpufreq_core_mhz[5],
++	    gta4l_cpufreq_core_mhz[6], gta4l_cpufreq_core_mhz[7]);
 +}
 +
  static int

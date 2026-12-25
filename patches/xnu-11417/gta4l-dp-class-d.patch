@@ -1,0 +1,66 @@
+diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -52,6 +52,8 @@
+ #include <kern/zalloc.h>
+ #include <miscfs/specfs/specdev.h>
+ #include <security/audit/audit.h>
++#include <pexpert/pexpert.h>
++#include <sys/content_protection.h>
+ 
+ #if CONFIG_MACF
+ #include <security/mac_framework.h>
+@@ -2913,6 +2915,53 @@
+ 		bcopy(&(alp->commonattr), &ab.valid, sizeof(attribute_set_t));
+ 	}
+ 
++	/*
++	 * gta4l: the owner Data volume is an unencrypted APFS volume (fs_flags
++	 * 0x1). apfs.kext does not set MNT_CPROTECT on it and accepts but drops
++	 * protection-class changes there, yet its getattr still marks
++	 * va_dataprotect_class supported and returns the inode's stored
++	 * default_protection_class, which stays 0 for everything created on
++	 * the device. Foundation maps class 0 to a nil NSURLFileProtectionKey
++	 * and NSFileProtectionKey. The 22H390 PosterBoard data store requires
++	 * NSURLFileProtectionNone on its directories and files, so its creation
++	 * failed on every boot (no wallpaper, "Wallpaper Limit Reached"). No
++	 * file on a mount without content protection is protected, so on
++	 * writable mounts without MNT_CPROTECT report class D when the
++	 * filesystem gives no class or class 0. gta4l-dp-class-d=0 restores the
++	 * stock behaviour.
++	 */
++	{
++		static int gta4l_dp_class_d = -1;
++
++		if (gta4l_dp_class_d < 0) {
++			int mode = 1;
++
++			(void)PE_parse_boot_argn("gta4l-dp-class-d", &mode, sizeof(mode));
++			gta4l_dp_class_d = (mode != 0);
++		}
++		if (gta4l_dp_class_d &&
++		    (alp->commonattr & ATTR_CMN_DATA_PROTECT_FLAGS) &&
++		    VATTR_IS_ACTIVE(vap, va_dataprotect_class) &&
++		    (!VATTR_IS_SUPPORTED(vap, va_dataprotect_class) ||
++		    vap->va_dataprotect_class == PROTECTION_CLASS_DIR_NONE)) {
++			mount_t dpmp = mp ? mp : (vp ? vnode_mount(vp) : NULL);
++
++			if (dpmp != NULL &&
++			    !(vfs_flags(dpmp) & (MNT_CPROTECT | MNT_RDONLY))) {
++				static int gta4l_dp_class_d_logged;
++
++				if (!gta4l_dp_class_d_logged) {
++					/* one line per boot shows the mapping is live */
++					gta4l_dp_class_d_logged = 1;
++					printf("gta4l-dp-class-d: %s class %s, reporting D\n",
++					    dpmp->mnt_vfsstat.f_fstypename,
++					    VATTR_IS_SUPPORTED(vap, va_dataprotect_class) ? "0" : "unsupported");
++				}
++				VATTR_RETURN(vap, va_dataprotect_class, PROTECTION_CLASS_D);
++			}
++		}
++	}
++
+ 	/* did we ask for something the filesystem doesn't support? */
+ 	if (vap->va_active &&
+ 	    (!VATTR_ALL_SUPPORTED(vap)

@@ -30,6 +30,7 @@ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern void IODelay(unsigned int microseconds);
 extern void IOSleep(unsigned int milliseconds);
 extern void thread_terminate(thread_t thread);
+extern void thread_soft_bind_cluster_type(thread_t thread, char cluster_type) __attribute__((weak));
 
 static int gta4l_handoff_audit_ran;
 static uint16_t gta4l_apid_map[4096];
@@ -221,6 +222,9 @@ gta4l_buttons_thread(void *parameter, wait_result_t result)
 
 	(void)parameter;
 	(void)result;
+	if (&thread_soft_bind_cluster_type) {
+		thread_soft_bind_cluster_type(current_thread(), 'E');
+	}
 	if (!gta4l_spmi_open()) {
 		gta4l_buttons_state[1] = 1;
 		if (gta4l_buttons_log) {
