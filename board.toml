@@ -51,6 +51,8 @@ archives = [
   # W5 Wi-Fi probe/station archive (17.7.11 21H461 IONetworkingFamily ABI);
   # inert until the default-off diagnostic gta4l-wifi boot argument.
   "build-gta4l-wifi.py",
+  # G1 Adreno 610 read-only GPU probe; inert unless gta4l-gpu=1.
+  "build-gta4l-gpu.py",
   # T2: the vendored ShengHidInput consumer and its board probe, force-loaded
   # by gta4l_defconfig. Inert unless gta4l-touch-hid=1.
   "build-gta4l-hid-input.py",
@@ -384,9 +386,11 @@ text_fixups = [
 ]
 # The probe rebases by entry PC and finds the 22H390 SCTLR sequence; the
 # panic screen draws through the kernel vinfo and uses the larger zero cave
-# after the entry padding.
+# after the entry padding. The cave moves when an xnu patch changes the kernel
+# text before it (the AMP/Edge patches moved it by 0x7000 from
+# 0xfffffff0074ce04c); its 0xfb5-byte zero run is unchanged.
 panic_screen = true
-entry_probe_panic_cave = "0xfffffff0074ca04c"
+entry_probe_panic_cave = "0xfffffff0074d504c"
 entry_probe_no_bars = true
 
 [os_overrides."ipados-18.7.12-22H390".userdata]
@@ -401,6 +405,13 @@ objects = [
 root_match_volume_uuid = "C14D385C-1CEA-4BB7-A6CB-67A37F310C92"
 # iPad7,11 (j171ap) chip-id measured from the 22H390 DeviceTree.
 chip_id = "8010"
+
+[os_overrides."ipados-18.7.12-22H390".device_tree]
+# The 22H390 kernel runs the A53s (cpu0-3) as an E cluster and the A73s
+# (cpu4-7) as a P cluster (patches/xnu-11417/gta4l-amp-topology.patch); this
+# DTS adds the cluster tags to dts/gta4l.dts. The 17.7.11 kernel keeps the
+# untagged tree: it has one cluster and asserts on a CPU tagged P.
+source = "device:dts/gta4l-amp.dts"
 
 [os_overrides."ipados-18.7.12-22H390".components]
 include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "AppleKeyStoreState", "RamBlock", "XnuPrelink", "DarwinBoot", "GopFramebuffer", "QcomGeniSpi"]
@@ -430,6 +441,10 @@ archives = [
   "build-gta4l-battery.py",
   "build-gta4l-reboot-probe.py",
   "build-gta4l-wifi.py",
+  "build-gta4l-gpu.py",
+  # Rung 6: NativeAdreno (NativeMetal's kernel driver) for the A610,
+  # 22H390 only; inert unless gta4l-gpu=6.
+  "build-gta4l-native-adreno.py",
   "build-gta4l-reset.py",
   "build-gta4l-usb.py",
   "build-gta4l-usb-device.py",

@@ -55,6 +55,12 @@ DIAGNOSTIC_NAMES = {
     'wifi-w3': 'gta4l-wifi=3',
     'wifi-w4': 'gta4l-wifi=4',
     'wifi-w5': 'gta4l-wifi=5',
+    'gpu-g1': 'gta4l-gpu=1',
+    'gpu-g2': 'gta4l-gpu=2',
+    'gpu-g3': 'gta4l-gpu=3',
+    'gpu-g4': 'gta4l-gpu=4',
+    'gpu-g5': 'gta4l-gpu=5',
+    'gpu-g6': 'gta4l-gpu=6',
 }
 
 # Derived from the name map so a new stage cannot be added to one list and
@@ -146,6 +152,12 @@ ROOT_DATA_DIAGNOSTICS = {
 }
 SCRATCH_DIAGNOSTICS = {
     'emmc-block-3-scratch': 'emmc-block-3',
+}
+# Owner-requested pairs of diagnostics that run together in one image, named
+# explicitly so the one-diagnostic rule stays the default: the NativeMetal GPU
+# path (gpu-g6) with Wi-Fi (wifi-w5) for an interactive session with network.
+COMBINED_DIAGNOSTICS = {
+    'gpu-g6-wifi-w5': ('gpu-g6', 'wifi-w5'),
 }
 ALL_ROOT_DIAGNOSTICS = {**ROOT_DIAGNOSTICS, **ROOT_DATA_DIAGNOSTICS}
 ROOT_RAMDISK_TOKENS = ('rd=', 'rootdev=')
@@ -301,7 +313,8 @@ def diagnostic_contract(args, expected='any'):
                    if item.startswith(SLOW_PREFIX)]
     checks = {'exactly_one_diagnostic_argument':
               (len(found) == 1) or
-              ((expected in SCRATCH_DIAGNOSTICS) and (len(found) == 2))}
+              ((expected in SCRATCH_DIAGNOSTICS) and (len(found) == 2)) or
+              ((expected in COMBINED_DIAGNOSTICS) and (len(found) == 2))}
     block_selected = [DIAGNOSTIC_NAMES[name] for name in BLOCK_DIAGNOSTICS
                       if DIAGNOSTIC_NAMES[name] in found]
     if block_selected:
@@ -775,6 +788,16 @@ def diagnostic_contract(args, expected='any'):
                 not vread_tokens and
                 not live_tokens and not slow_tokens)
             checks[f'{expected}_no_ramdisk_override'] = not ramdisk_tokens
+        elif expected in COMBINED_DIAGNOSTICS:
+            checks[f'{expected}_diagnostic_selected'] = (
+                sorted(found) == sorted(DIAGNOSTIC_NAMES[name] for name in
+                                        COMBINED_DIAGNOSTICS[expected]) and
+                not partobs_tokens and not partcmp_tokens and
+                not partread_tokens and not deblock_tokens and
+                not breakup_tokens and not sweep_tokens and
+                not consume_tokens and not width_tokens and
+                not widthhold_tokens and not widthpub_tokens and
+                not speed_tokens)
         elif expected in SCRATCH_DIAGNOSTICS:
             checks[f'{expected}_diagnostic_selected'] = (
                 found == [DIAGNOSTIC_NAMES['emmc-block-3'],
@@ -887,6 +910,7 @@ def main():
     parser.add_argument('--payload')
     parser.add_argument('--expect-diagnostic',
                         choices=('any', *DIAGNOSTIC_NAMES,
+                                 *COMBINED_DIAGNOSTICS,
                                  *PARTOBS_DIAGNOSTICS,
                                  *PARTCMP_DIAGNOSTICS,
                                  *PARTREAD_DIAGNOSTICS,

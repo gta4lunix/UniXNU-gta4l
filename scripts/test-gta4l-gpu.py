@@ -1,0 +1,530 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Static and host tests for the gta4l Adreno 610 GPU G1/G2/G3 code and wiring.
+
+Compiles package/Gta4lGpuCore.c with scripts/test-gta4l-gpu-core.c under
+ASan/UBSan (clang) for the decoder, access-gate, speed-bin/OPP, SMMU, SCM
+and fuzz tests; runs the actual G1 probe (package/Gta4lGpuProbe.c) against
+simulated GCC/QFPROM/GPUCC/SMMU/KGSL windows to prove it makes no store
+and never maps an unpowered block; runs the G2/G3 programs
+(package/Gta4lGpuHw.c) against a GCC/GPUCC model that enforces the Linux
+power ordering; runs the actual G2/G3 rungs (package/Gta4lGpuBringup.c)
+against clock, SMMU, TrustZone and CP models; builds the GPU presentation
+job (package/Gta4lGpuPresent.h) for the production geometry and checks it
+word for word; and verifies the source rules, the default-off boot
+arguments and the 17/18 kernel wiring. With
+GTA4L_GPU_FIRMWARE_DIR set to a directory of stock files kept outside the
+tree, the SQE/ZAP pins are also checked against them. No kernel, image or
+device is touched.
+"""
+import argparse
+import os
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+HEADER = ROOT / 'package' / 'Gta4lGpuCore.h'
+CORE = ROOT / 'package' / 'Gta4lGpuCore.c'
+PROBE = ROOT / 'package' / 'Gta4lGpuProbe.c'
+WIFI_CORE = ROOT / 'package' / 'Gta4lWifiCore.c'
+WIFI_HEADER = ROOT / 'package' / 'Gta4lWifiCore.h'
+TEST_C = ROOT / 'scripts' / 'test-gta4l-gpu-core.c'
+ADAPTER_TEST = ROOT / 'scripts' / 'test-gta4l-gpu-adapter.c'
+HW_HEADER = ROOT / 'package' / 'Gta4lGpuHw.h'
+HW = ROOT / 'package' / 'Gta4lGpuHw.c'
+BRINGUP = ROOT / 'package' / 'Gta4lGpuBringup.c'
+VENDOR = ROOT / 'package' / 'Gta4lTouchVendor.c'
+HW_TEST = ROOT / 'scripts' / 'test-gta4l-gpu-hw.c'
+BRINGUP_TEST = ROOT / 'scripts' / 'test-gta4l-gpu-bringup.c'
+PRESENT_HEADER = ROOT / 'package' / 'Gta4lGpuPresent.h'
+PRESENT_TEST = ROOT / 'scripts' / 'test-gta4l-gpu-present.c'
+NATIVE = ROOT / 'package' / 'Gta4lGpuNative.cpp'
+DISPLAY = ROOT / 'scripts' / 'build-gta4l-legacy-display-22H390.py'
+BUILD = ROOT / 'scripts' / 'build-gta4l-gpu.py'
+PATCH = ROOT / 'patches' / 'xnu' / 'gta4l-gpu-probe.patch'
+AUDIT = ROOT / 'docs' / 'gpu-audit.md'
+BOOT_ARGS = ROOT / 'docs' / 'boot-arguments.md'
+BOARD = ROOT / 'board.toml'
+PAYLOAD_CHECK = ROOT / 'scripts' / 'check-gta4l-payload.py'
+DEFCONFIGS = [ROOT / 'configs' / 'gta4l_defconfig',
+              ROOT / 'configs' / 'gta4l_18_defconfig']
+SERIES = [ROOT / 'patches' / 'xnu' / 'series',
+          ROOT / 'patches' / 'xnu' / 'series-18',
+          ROOT / 'patches' / 'xnu' / 'series-18-core']
+DEFAULTS = ROOT / 'configs' / 'gta4l_18_bootargs'
+
+
+def run(argv, **kwargs):
+    return subprocess.run(argv, text=True, capture_output=True, **kwargs)
+
+
+def check_static():
+    header = HEADER.read_text()
+    for needle in (
+            '#define GTA4L_GPU_CHIP_ID 0x06010000u',
+            '#define GTA4L_GPU_PAS_ID 13u',
+            '#define GTA4L_GPU_ZAP_BASE 0x55615000u',
+            '#define GTA4L_GPU_ZAP_SIZE 0x00002000u',
+            '#define GTA4L_GPU_ZAP_MAINLINE_BASE 0x56115000u',
+            '#define GTA4L_GPU_GMEM_BYTES 0x00021000u',
+            '#define GTA4L_GPU_KGSL_BASE 0x05900000u',
+            '#define GTA4L_GPU_GPUCC_BASE 0x05990000u',
+            '#define GTA4L_GPU_GPUCC_SIZE 0x00009000u',
+            '#define GTA4L_GPU_SMMU_BASE 0x059a0000u',
+            '#define GTA4L_GPU_SMMU_SIZE 0x00010000u',
+            '#define GTA4L_GPU_GCC_BASE 0x01400000u',
+            '#define GTA4L_GPU_QFPROM_BASE 0x01b40000u',
+            '#define GTA4L_GPU_GCC_GPU_CFG_AHB_CBCR 0x36004u',
+            '#define GTA4L_GPU_GCC_BIMC_GPU_AXI_CBCR 0x71154u',
+            '#define GTA4L_GPU_CC_CX_GDSCR 0x106cu',
+            '#define GTA4L_GPU_CC_CX_GDS_HW_CTRL 0x1540u',
+            '#define GTA4L_GPU_CC_GX_GDSCR 0x100cu',
+            '#define GTA4L_GPU_CC_HLOS1_VOTE_SMMU_CBCR 0x5000u',
+            '#define GTA4L_GPU_QFPROM_SPEED_BYTE 0x6006u',
+            '#define GTA4L_GPU_REG_RBBM_STATUS (0x0210u * 4u)',
+            '#define GTA4L_GPU_REG_CP_SQE_INSTR_BASE (0x0830u * 4u)'):
+        assert needle in header, needle
+
+    probe = PROBE.read_text()
+    code = re.sub(r'/\*.*?\*/', '', probe, flags=re.S)
+    # Exactly one MMIO accessor, and it only loads.
+    assert code.count('volatile uint32_t *') == 1, 'one MMIO accessor'
+    assert re.search(r'return \*\(volatile uint32_t \*\)\(base \+ offset\);',
+                     code), 'read-only accessor'
+    assert not re.search(r'\*\s*\(\s*volatile[^;]*\)\s*[^;=]*=[^=]', code), \
+        'MMIO store'
+    assert 'write32' not in code and 'gp_write' not in code
+    # Every mapping uses the unmappable allocator with the IO attribute and
+    # is released on every path that obtained it.
+    maps = re.findall(r'ml_io_map_unmappable\(', code)
+    assert len(maps) == 5, len(maps)
+    assert 'ml_io_map(' not in code
+    assert len(re.findall(r'ml_io_unmap\(', code)) == 5
+    assert 'GP_MAP_IO 7u' in code
+    # Gates run before the corresponding window is mapped.
+    for gate, base in (('gta4l_gpu_gpucc_gate(power->gcc_cfg_ahb)',
+                        'GTA4L_GPU_GPUCC_BASE,'),
+                       ('gta4l_gpu_smmu_gate(power)', 'GTA4L_GPU_SMMU_BASE,'),
+                       ('gta4l_gpu_core_gate(power)', 'GTA4L_GPU_KGSL_BASE,')):
+        assert gate in code and base in code, gate
+        assert code.index(gate) < code.index(base), gate
+    # No firmware, RPM, PAS state change or reset.
+    for banned in ('pas_init_image', 'auth_and_reset', 'mem_setup',
+                   'gta4l_emmc', 'gta4l_wifi_rpm', 'rpm_build', 'IOMalloc',
+                   'psci', 'PSCI', 'reboot'):
+        assert banned not in code, banned
+    assert '#define GTA4L_GPU_ARG "gta4l-gpu"' in code
+    assert 'gta4l_gpu_mode_supported(mode)' in code
+    # The 22H390 and 21H461 kernels both export these symbols today (Wi-Fi).
+    for symbol in ('ml_io_map_unmappable', 'ml_io_unmap', 'IOSleep',
+                   'thread_terminate', 'gta4l_log_flush_now'):
+        assert symbol in code, symbol
+
+
+def check_bringup_static():
+    code = re.sub(r'/\*.*?\*/', '', BRINGUP.read_text(), flags=re.S)
+    # One load and one store accessor; every register access goes through
+    # them or the bounded step-program callbacks.
+    assert code.count('volatile uint32_t *)(base + offset)') == 2
+    # Declaration, the block-window loop, the SMMU, the ZAP carveout and the
+    # G3b uncached GOP readback.
+    assert code.count('ml_io_map_unmappable(') == 5
+    assert 'ml_io_map(' not in code
+    # Windows mapped: GCC, GPUCC, KGSL, GMU wrapper (table), SMMU, ZAP.
+    for window in ('GTA4L_GPU_GCC_BASE', 'GTA4L_GPU_GPUCC_BASE',
+                   'GTA4L_GPU_KGSL_BASE', 'GTA4L_GPU_GMU_WRAPPER_BASE',
+                   'GTA4L_GPU_SMMU_BASE', 'GTA4L_GPU_ZAP_BASE',
+                   'GTA4L_GPU_GOP_BASE'):
+        assert window in code, window
+    # No reset, reboot, PMIC/PON/IMEM/TCSR or RPM path.
+    for banned in ('psci', 'PSCI', 'reboot', 'PON', 'IMEM', 'TCSR',
+                   'gta4l_wifi_rpm', 'rpm_build', 'SW_RESET_CMD'):
+        assert banned not in code, banned
+    # sCR0.CLIENTPD stops the rung; the rung never writes sCR0.
+    assert '(scr0 & 1u) != 0u' in code
+    assert 'GTA4L_GPU_SMMU_REG_SCR0,' not in code.replace(
+        'gb_rd(gb.smmu, GTA4L_GPU_SMMU_REG_SCR0)', '')
+    # Firmware is pinned before use.
+    assert 'gta4l_wifi_firmware_verify(file, got, pin)' in code
+    assert code.count('gta4l_wifi_fat_read_pinned(') == 2
+    probe = PROBE.read_text()
+    assert 'gta4l_gpu_bringup_run(mode);' in probe
+    assert probe.index('if (mode == GTA4L_GPU_MODE_G1) {') < \
+        probe.index('gta4l_gpu_bringup_run(mode);')
+    hw = HW.read_text()
+    for needle in ('0x0800020cu', '"a630_sqe.fw", 32264u',
+                   '"a610_zap.mdt", 6860u', '"a610_zap.b02", 2096u',
+                   'GTA4L_GPU_G2_GFX3D_CFG', 'gx-bcr-assert',
+                   'gx-clamp-release', 'cx-gdsc-on', 'gx-gdsc-on',
+                   'pll1-lock'):
+        assert needle in hw or needle in HW_HEADER.read_text(), needle
+
+
+def check_wiring():
+    patch = PATCH.read_text()
+    assert 'bsd/kern/bsd_init.c' in patch
+    assert '+\textern void gta4l_gpu_probe_start(void);' in patch
+    assert '+\tgta4l_gpu_probe_start();' in patch
+    assert ' \tgta4l_wifi_probe_start();' in patch
+    for series in SERIES:
+        lines = [line.strip() for line in series.read_text().splitlines()
+                 if line.strip() and not line.lstrip().startswith('#')]
+        entry = 'device:patches/xnu/gta4l-gpu-probe.patch'
+        assert lines.count(entry) == 1, series.name
+        assert lines[-1] == entry, series.name
+        assert lines.index('device:patches/xnu/gta4l-wifi-probe.patch') < \
+            lines.index(entry), series.name
+    for defconfig in DEFCONFIGS:
+        text = defconfig.read_text()
+        assert text.count('{tree}/build/gta4l-gpu/libGta4lGpu.a') == 1, \
+            defconfig.name
+    board = BOARD.read_text()
+    assert board.count('"build-gta4l-gpu.py"') == 2
+    for block in re.findall(r'(?ms)^archives = \[(.*?)^\]', board):
+        if '"build-gta4l-wifi.py"' in block:
+            assert '"build-gta4l-gpu.py"' in block
+            assert block.index('"build-gta4l-wifi.py"') < \
+                block.index('"build-gta4l-gpu.py"')
+    # Default off: no shipped command line or default enables it.
+    defaults = DEFAULTS.read_text()
+    assert 'gta4l-gpu' not in defaults
+    for path in ROOT.glob('configs/*'):
+        assert 'gta4l-gpu=' not in path.read_text(), path.name
+    payload = PAYLOAD_CHECK.read_text()
+    for mode in (1, 2, 3, 4, 5):
+        assert f"'gpu-g{mode}': 'gta4l-gpu={mode}'" in payload, mode
+    build = BUILD.read_text()
+    assert "'runtime_qualified': False" in build
+    assert 'libGta4lGpu.a' in build
+
+
+def check_present_static():
+    native = NATIVE.read_text()
+    assert '#include "Gta4lGpuPresent.h"' in native
+    assert 'extern "C" int gta4l_gpu_present(' in native
+    assert 'PE_parse_boot_argn("gta4l-fb-gpu", &gFbGpu' in native
+    assert re.search(r'^uint32_t gFbGpu, gFbGpuTimeoutUs = 50000, gFbGpuAsync;$', native,
+                     flags=re.M), 'gta4l-fb-gpu and gta4l-fb-gpu-async default to 0'
+    assert 'PE_parse_boot_argn("gta4l-fb-gpu-async", &gFbGpuAsync' in native
+    # The job reads the scanout and surfaces only through the kernel
+    # connection's imports. A synchronous job never outlives the swap it
+    # serves; an asynchronous one is waited for, with the same deadline and
+    # recovery check, before the next frame touches the slots.
+    assert 'native_adreno_kernel_import(' in native
+    assert native.count('p.dead = true;   // it may still write') == 2
+    locked = native[native.index('int presentLocked('):]
+    locked = locked[:locked.index('\n}\n')]
+    assert locked.index('presentRetire()') < locked.index('presentSurface(source'), 'retire before the slots'
+    display = DISPLAY.read_text()
+    assert 'PE_parse_boot_argn("gta4l-fb-gpu", &optFbGpu' in display
+    assert 'unsigned optFbGpu = 0;' in display
+    kick = display[display.index('::kickOnce()'):]
+    kick = kick[:kick.index('\n}\n')]
+    assert kick.index('gta4l_gpu_swap_wait();') < \
+        kick.index('gta4l_gpu_present(memory'), 'swap wait before the job'
+    for path in ROOT.glob('configs/*'):
+        assert 'gta4l-fb-gpu' not in path.read_text(), path.name
+    # gta4l-dpu-vsync and gta4l-fb-flip-async default to 0 on both sides; the
+    # asynchronous swap is tried before the synchronous wait, and the vsync
+    # handler clears the MDP status before it acts on it.
+    assert re.search(r'^uint32_t gFbFlipAsync;', native, flags=re.M)
+    assert re.search(r'^uint32_t gDpuVsync;', native, flags=re.M)
+    assert 'unsigned optFlipAsync = 0;' in display
+    assert 'unsigned optDpuVsync = 0;' in display
+    assert kick.index('gta4l_gpu_flip_async(memory') < kick.index('gta4l_gpu_swap_wait();')
+    irq = native[native.index('void dpuIrq(void *)'):]
+    irq = irq[:irq.index('\n}\n')]
+    assert irq.index('dpuWr(kMdpIntrClear, status)') < irq.index('flipAsyncVsync(us)')
+    for path in ROOT.glob('configs/*'):
+        text = path.read_text()
+        assert 'gta4l-dpu-vsync' not in text and 'gta4l-fb-flip-async' not in text, path.name
+    # gta4l-fb-damage defaults to 0: no rectangle reaches Gta4lGpuNative and the
+    # copies stay whole. The rectangles are set before either GPU call, and the
+    # check reads the copy-back target before the copy-back writes it.
+    assert 'unsigned optFbDamage = 0, optFbDamageLog = 0, optFbDamageCheck = 0, optFbDamageFull = 0' in display
+    assert 'if (optFbDamage && optFbGpu) gta4l_gpu_present_rects(' in display
+    assert kick.index('gta4l_gpu_present_rects(') < kick.index('gta4l_gpu_flip_async(memory')
+    assert kick.index('damageCheckRun(') < kick.index('gta4l_gpu_present(memory')
+    assert 'volatile uint32_t gPresentRect[2][4], gPresentCuts;' in native
+    for path in ROOT.glob('configs/*'):
+        assert 'gta4l-fb-damage' not in path.read_text(), path.name
+    # New async display verification, copy-back race fixes, exact producer
+    # fence, fail-closed fences, and per-surface damage history: all off by
+    # default and ordered safely.
+    assert re.search(r'^uint32_t gFbFlipBackWait;', native, flags=re.M)
+    assert re.search(r'^uint32_t gFbFlipExactFence;', native, flags=re.M)
+    assert 'PE_parse_boot_argn("gta4l-fb-flip-back-wait", &gFbFlipBackWait' in native
+    assert 'PE_parse_boot_argn("gta4l-fb-flip-exact-fence", &gFbFlipExactFence' in native
+    assert 'kPresentBackStampOffset = 0xf60' in native
+    fences_done = native[native.index('bool flipAsyncFencesDone()'):]
+    fences_done = fences_done[:fences_done.index('\n}\n')]
+    assert 'return false;' in fences_done and 'return true;' not in fences_done, \
+        'flipAsyncFencesDone must fail closed'
+    async_locked = native[native.index('int flipAsyncLocked('):]
+    async_locked = async_locked[:async_locked.index('\n}\n')]
+    assert async_locked.index('presentRetire()') < async_locked.index('presentSurface(source'), \
+        'flipAsyncLocked must retire before touching slots'
+    async_finish = native[native.index('void flipAsyncFinish()'):]
+    async_finish = async_finish[:async_finish.index('\n}\n')]
+    assert async_finish.index('presentRetire()') < async_finish.index('a.verify(') < \
+        async_finish.index('flipBackSubmit('), 'verify hook must run after retire and before copy-back'
+    # The damage checker forces the back wait only when gta4l-fb-flip-back-wait is absent; 2 orders instead of waiting and
+    # only behind flipBackEarly; the post-latch path drops gPresent.lock for the verify hook and the copy-back wait.
+    assert 'const bool backWaitGiven = PE_parse_boot_argn("gta4l-fb-flip-back-wait"' in native
+    assert 'if (!backWaitGiven && PE_parse_boot_argn("gta4l-fb-damage-check"' in native
+    assert async_finish.index('flipBackSubmit(') < async_finish.index('flipBackEarly(') < \
+        async_finish.index('presentRetireUnlocked();\n                    lockUs'), 'early release decided after the submit'
+    verify_at = async_finish.index('a.verify(')
+    assert async_finish.rindex('IOLockUnlock(p.lock);', 0, verify_at) > async_finish.rindex('presentWcMap(', 0, verify_at), \
+        'the verify hook runs without gPresent.lock, after the mappings'
+    assert 'IOLockLock(p.lock);' in async_finish[verify_at:verify_at + 120]
+    early = native[native.index('uint32_t flipBackEarly('):]
+    early = early[:early.index('\n}\n')]
+    for need in ('gFbGpu != 1', 'native_adreno_both_rings_fences', 'f[2]', 'native_adreno_surface_fence(', 'ring != 0'):
+        assert need in early, need
+    assert early.rstrip().endswith('return 0;')
+    assert 'presentResident(source, need)' in async_locked and 'overlapFence' in async_locked
+    # gpu116: a hang in a later job must not count against an early-released copy-back that had already retired. The
+    # interrupts settle it (ring 0's retired fence read before the recovery count), the retire skips the recovery refusal
+    # only for that fence and keeps the path on, and the flip that finds it reports ok 2 (whole copies again).
+    settle = native[native.index('void presentBackSettle()\n{'):]
+    settle = settle[:settle.index('\n}\n')]
+    assert settle.index('native_adreno_both_rings_fences(') < settle.index('native_adreno_recovery[0] != recoveries')
+    assert 'f[2]' in settle and '__atomic_store_n(&gBackSettledFence, fence' in settle
+    irq = native[native.index('void gpuIrq(void *)'):]
+    irq = irq[:irq.index('\n}\n')]
+    assert 'presentBackSettle();' in irq
+    vsync = native[native.index('void flipAsyncVsync(uint64_t us)\n{'):]
+    assert 'presentBackSettle();' in vsync[:vsync.index('\n}\n')]
+    back_submit = native[native.index('bool flipBackSubmit('):]
+    back_submit = back_submit[:back_submit.index('\n}\n')]
+    assert back_submit.index('gBackWatchRec = recoveries;') < back_submit.index('&gBackWatchFence, reply.fence')
+    retire_one = native[native.index('uint32_t presentRetireOne(uint64_t fence, uint32_t recoveries, bool scanJob, '
+                                     'bool backStamped, bool settled)\n{'):]
+    retire_one = retire_one[:retire_one.index('\n}\n')]
+    foreign = retire_one[retire_one.index('!= recoveries && settled'):retire_one.index('} else if (native_adreno_recovery')]
+    assert 'p.dead' not in foreign and 'return' not in foreign and 'gBackForeign = true;' in foreign
+    assert 'presentBackSettled(fence)' in native[native.index('uint32_t presentRetireUnlocked()'):]
+    assert async_finish.index('flipBackSubmit(') < async_finish.index('if (gBackForeign) {')
+    assert 'ordered=%u fr=%u' in native
+    # A flip still in flight after a swap timeout keeps the next swap queued, so damageRects cannot overwrite the
+    # rectangle its finishAsyncFlip commits; dmg-dbg classifies failing checks by the surfaces' redraw shapes.
+    assert kick.index('if (asyncMemory) return;') < kick.index('damageRects(request')
+    assert 'redrawn_src=%u redrawn_dst=%u' in display and 'unreached=%u' in display
+    assert 'in=%04x%016llx/%04x%016llx out=%04x%016llx' in display
+    assert 'GN_LOG("metal flip post t=%u %s"' in native and 'GN_LOG("touch post loop %u %s"' in native
+    assert 'extern "C" void gta4l_gpu_flip_verify_cost(uint32_t which, uint32_t us)' in native
+    assert 'extern "C" void gta4l_gpu_flip_verify_cost(uint32_t which, uint32_t us);' in display
+    # gta4l-fb-damage-hist=2 keeps a presented surface's missed damage; gta4l-fb-dmg-dbg is off by default.
+    assert 'unsigned optDmgDbg = 0;' in display
+    assert 'PE_parse_boot_argn("gta4l-fb-dmg-dbg", &optDmgDbg' in display
+    assert 'if (cur && optFbDamageHist == 2) {' in display
+    assert 'if (optFbDamageHist > 2) optFbDamageHist = 0;' in display
+    assert 'unsigned optFbDamageHist = 0, optFbEventLog = 0, optFrameAudit = 0, optNoBack = 0;' in display
+    assert 'PE_parse_boot_argn("gta4l-fb-damage-hist", &optFbDamageHist' in display
+    assert 'PE_parse_boot_argn("gta4l-fb-event-log", &optFbEventLog' in display
+    for path in ROOT.glob('configs/*'):
+        text = path.read_text()
+        for arg in ('gta4l-fb-flip-back-wait', 'gta4l-fb-flip-exact-fence',
+                    'gta4l-fb-damage-hist', 'gta4l-fb-event-log', 'gta4l-fb-dmg-dbg'):
+            assert arg not in text, f'{arg} in {path.name}'
+
+
+def check_docs():
+    boot = BOOT_ARGS.read_text()
+    assert re.search(r'^\| `gta4l-gpu=1\\\|2\\\|3\\\|4\\\|5\\\|6` \|', boot, flags=re.M), \
+        'boot-arguments.md documents gta4l-gpu=1'
+    audit = AUDIT.read_text()
+    assert 'Gta4lGpuProbe.c' in audit and 'test-gta4l-gpu.py' in audit
+    assert '0x55615000' in audit
+
+
+ADAPTER_STUBS = {
+    'sys/types.h': """#ifndef TEST_SYS_TYPES_H
+#define TEST_SYS_TYPES_H
+#include_next <sys/types.h>
+#include <stdint.h>
+typedef uintptr_t vm_offset_t;
+typedef size_t vm_size_t;
+typedef void *thread_t;
+typedef int wait_result_t;
+typedef int kern_return_t;
+#define KERN_SUCCESS 0
+#endif
+""",
+    'pexpert/pexpert.h': """#ifndef TEST_PEXPERT_H
+#define TEST_PEXPERT_H
+int PE_parse_boot_argn(const char *arg, void *value, int max_len);
+#endif
+""",
+    'machine/machine_routines.h': """#ifndef TEST_MACHINE_ROUTINES_H
+#define TEST_MACHINE_ROUTINES_H
+#endif
+""",
+    'kern/thread.h': """#ifndef TEST_KERN_THREAD_H
+#define TEST_KERN_THREAD_H
+#include <sys/types.h>
+thread_t current_thread(void);
+kern_return_t kernel_thread_start(void (*start)(void *, wait_result_t),
+    void *arg, thread_t *thread);
+void thread_deallocate(thread_t thread);
+#endif
+""",
+    'kern/locks.h': """#ifndef TEST_KERN_LOCKS_H
+#define TEST_KERN_LOCKS_H
+typedef struct test_lck_grp lck_grp_t;
+typedef struct test_lck_mtx lck_mtx_t;
+#define LCK_GRP_ATTR_NULL ((void *)0)
+#define LCK_ATTR_NULL ((void *)0)
+lck_grp_t *lck_grp_alloc_init(const char *name, void *attr);
+lck_mtx_t *lck_mtx_alloc_init(lck_grp_t *grp, void *attr);
+void lck_mtx_lock(lck_mtx_t *lock);
+void lck_mtx_unlock(lck_mtx_t *lock);
+#endif
+""",
+    'kern/debug.h': """#ifndef TEST_KERN_DEBUG_H
+#define TEST_KERN_DEBUG_H
+int kprintf(const char *format, ...);
+#endif
+""",
+}
+
+SANITIZE = ['-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+            '-fno-omit-frame-pointer']
+
+
+def check_core(scratch):
+    binary = scratch / 'test-gpu-core'
+    command = ['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
+               '-pedantic', *SANITIZE, '-I', str(ROOT / 'package'),
+               str(CORE), str(WIFI_CORE), str(TEST_C), '-o', str(binary)]
+    result = run(command)
+    if result.returncode != 0:
+        raise SystemExit('compile failed:\n' + result.stdout + result.stderr)
+    result = run([str(binary)])
+    if result.returncode != 0:
+        raise SystemExit(result.stdout + result.stderr)
+    match = re.search(r'^PASS gta4l gpu core \((\d+) checks\)$',
+                      result.stdout, flags=re.M)
+    if not match or int(match.group(1)) < 200:
+        raise SystemExit('unexpected core test output: ' + result.stdout)
+
+
+def check_adapter(scratch):
+    include = scratch / 'adapter-include'
+    for name, text in ADAPTER_STUBS.items():
+        path = include / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    binary = scratch / 'test-gpu-adapter'
+    command = ['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
+               *SANITIZE, '-I', str(include), '-I', str(ROOT / 'package'),
+               str(CORE), str(ADAPTER_TEST), '-o', str(binary)]
+    result = run(command)
+    if result.returncode != 0:
+        raise SystemExit('adapter compile failed:\n' + result.stdout +
+                         result.stderr)
+    result = run([str(binary)])
+    if result.returncode != 0:
+        raise SystemExit(result.stdout + result.stderr)
+    if not re.search(r'^PASS gta4l gpu adapter \(\d+ checks\)$',
+                     result.stdout, flags=re.M):
+        raise SystemExit('unexpected adapter test output: ' + result.stdout)
+
+
+def compile_run(scratch, name, sources, expect, include=None,
+                env_extra=None, args=()):
+    binary = scratch / name
+    command = ['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
+               '-Wshadow', *SANITIZE]
+    if include is not None:
+        command += ['-I', str(include)]
+    command += ['-I', str(ROOT / 'package'), *[str(s) for s in sources],
+                '-o', str(binary)]
+    result = run(command)
+    if result.returncode != 0:
+        raise SystemExit(f'{name} compile failed:\n' + result.stdout +
+                         result.stderr)
+    env = dict(os.environ)
+    env.update(env_extra or {})
+    result = run([str(binary), *args], env=env)
+    if result.returncode != 0:
+        raise SystemExit(result.stdout + result.stderr)
+    if expect is not None:
+        match = re.search(expect, result.stdout, flags=re.M)
+        if not match:
+            raise SystemExit(f'unexpected {name} output: ' + result.stdout)
+    return result.stdout
+
+
+def check_hw(scratch):
+    out = compile_run(scratch, 'test-gpu-hw',
+                      [CORE, HW, WIFI_CORE, HW_TEST],
+                      r'^PASS gta4l gpu hw \((\d+) checks\)$')
+    assert int(re.search(r'\((\d+) checks\)', out).group(1)) >= 1000
+    firmware = os.environ.get('GTA4L_GPU_FIRMWARE_DIR')
+    if firmware:
+        out = compile_run(scratch, 'test-gpu-hw-pins',
+                          [CORE, HW, WIFI_CORE, HW_TEST], None,
+                          args=('--verify-dir', firmware))
+        assert out.count('PINNED ') == 3, out
+        print('gta4l gpu: stock firmware matches the three pins')
+
+
+def check_present(scratch):
+    out = compile_run(scratch, 'test-gpu-present',
+                      [CORE, HW, WIFI_CORE, PRESENT_TEST],
+                      r'^PASS gta4l gpu present \((\d+) checks\)$')
+    assert int(re.search(r'\((\d+) checks\)', out).group(1)) >= 1000
+
+
+def check_bringup(scratch):
+    include = scratch / 'adapter-include'
+    for name, text in ADAPTER_STUBS.items():
+        path = include / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    # The rung keeps its GPU-owned buffers for the rest of the boot.
+    compile_run(scratch, 'test-gpu-bringup',
+                [CORE, HW, WIFI_CORE, VENDOR, BRINGUP_TEST],
+                r'^PASS gta4l gpu bringup \(\d+ checks\)$',
+                include=include, env_extra={'ASAN_OPTIONS': 'detect_leaks=0'})
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--require', action='store_true')
+    args = parser.parse_args()
+    inputs = [HEADER, CORE, PROBE, WIFI_CORE, WIFI_HEADER, TEST_C,
+              ADAPTER_TEST, HW_HEADER, HW, BRINGUP, VENDOR, HW_TEST,
+              BRINGUP_TEST, PRESENT_HEADER, PRESENT_TEST, NATIVE, DISPLAY,
+              BUILD, PATCH, AUDIT, BOOT_ARGS, BOARD,
+              PAYLOAD_CHECK, DEFAULTS, *DEFCONFIGS, *SERIES]
+    for path in inputs:
+        if not path.is_file():
+            if args.require:
+                raise SystemExit(f'missing input: {path}')
+            print('SKIP: missing input ' + str(path))
+            return
+    check_static()
+    check_bringup_static()
+    check_wiring()
+    check_present_static()
+    check_docs()
+    with tempfile.TemporaryDirectory(prefix='gta4l-gpu-') as temp:
+        scratch = Path(temp)
+        check_core(scratch)
+        check_adapter(scratch)
+        check_hw(scratch)
+        check_bringup(scratch)
+        check_present(scratch)
+    print('PASS gta4l gpu host G1/G2/G3 (static rules, ASan/UBSan core, '
+          'fuzz, G1 simulated-MMIO adapter, power-order model, hw_init '
+          'table, PM4, G2/G3 rung with SMMU/TZ/CP models, GPU presentation '
+          'job, default-off boot arguments, 17/18 series)')
+
+
+if __name__ == '__main__':
+    main()

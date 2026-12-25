@@ -1,0 +1,58 @@
+gta4l: xVanTuring/ArmSmmu4K ef9280d ("fix(streams): claim slots whose S2CR is of fault type")
+on UniXNU/ArmSmmu4K caa70b01. Qualcomm adreno_smmu firmware keeps other S2CR fields when a slot
+is written to fault type, so a slot reading back as fault type with extra bits is free to claim.
+
+diff --git a/ArmSmmu4KStreams.c b/ArmSmmu4KStreams.c
+index 4145ef2..16ac4d0 100644
+--- a/ArmSmmu4KStreams.c
++++ b/ArmSmmu4KStreams.c
+@@ -40,7 +40,10 @@ static ArmSmmu4KStatus scan(const ArmSmmu4KIo *io,const ArmSmmu4KStream *s,unsig
+             unsigned live=valid(r->id0,smr,s2cr);
+             if(attached) {
+                 if(smr!=(valid_smr(r->id0)|s[own].sid) || s2cr!=(bank|valid_s2cr(r->id0)))return ArmSmmu4KStateMismatch;
+-            } else if((s2cr&~valid_s2cr(r->id0))!=FAULT ||
++            /* A slot to claim must route nothing: its S2CR type is FAULT. The other fields are not required to be
++             * zero: firmware that traps S2CR (the SM6225 GPU SMMU, tb128fu-028; mainline qcom_smmu_cfg_probe) ignores
++             * FAULT writes and turns BYPASS into FAULT, so such a slot keeps whatever bank and attributes it held. */
++            } else if((s2cr&(3u<<16))!=FAULT ||
+                 (live && smr!=(valid_smr(r->id0)|s[own].sid)))return ArmSmmu4KBusy;
+             ++r->streams_verified;
+         } else if(valid(r->id0,smr,s2cr)) {
+diff --git a/test_streams.c b/test_streams.c
+index 47cce21..4db1c42 100644
+--- a/test_streams.c
++++ b/test_streams.c
+@@ -115,7 +115,7 @@ int main(void)
+         reset(exid);f.fail_call=45;f.cleanup_fail=1;
+         CHECK(attach()!=ArmSmmu4KSuccess && result.must_retain_resources);isolated(exid);
+         /* Every global/context/route refusal must precede any register write. */
+-        for(unsigned control=0;control<16;++control) {
++        for(unsigned control=0;control<17;++control) {
+             reset(exid);
+             switch(control) {
+             case 0:memory[0]|=1;break;case 1:memory[0]&=~0x400;break;case 2:memory[0]^=8;break;
+@@ -130,12 +130,17 @@ int main(void)
+             case 13:memory[0xc00/4]=(exid?1u<<10:0)|2;break;
+             case 14:memory[0]&=~2u;break;   /* no global fault reporting */
+             case 15:memory[0]&=~4u;break;   /* no global fault interrupt */
++            case 16:memory[0xc08/4]=0xffu;break;   /* claimed slot translating (to bank 0xff) */
+             }
+             CHECK(attach()!=ArmSmmu4KSuccess && !f.writes && !state.attempted && result.must_retain_resources);
+         }
+         /* Configuration-access fault reporting clear, as the sheng Adreno SMMU firmware leaves it (0x002f0406). */
+         reset(exid);memory[0]&=~0x30u;
+         CHECK(!attach() && state.attached);
++        /* Claimed slots of type FAULT with other fields, as firmware that ignores FAULT writes leaves them (tb128fu-028 read
++         * 0x001200ff and, after a BYPASS write, 0x000200ff). */
++        reset(exid);memory[0xc08/4]=0x001200ffu;memory[0xc10/4]=0x000200ffu;
++        CHECK(!attach() && state.attached);
+         reset(exid);
+         CHECK(!ArmSmmu4KCheckFaultedStreams(&io,routes,2,2,&result) && !f.writes);
+         CHECK(!attach());writes=f.writes;memory[0xc08/4]^=1;
+@@ -151,5 +156,5 @@ int main(void)
+         memory[0xc08/4]^=1;
+         CHECK(ArmSmmu4KFaultStreams(&io,&state,&result)==ArmSmmu4KStateMismatch && f.writes==writes);
+     }
+-    printf("PASS: legacy/EXIDS stream attachment and quarantine, %u per-call I/O failure cases, 32 pre-write refusals, 2 attachments without GCFGFRE/GCFGFIE, actual context readback and unrelated-route isolation (software registers only)\n",fault_cases);
++    printf("PASS: legacy/EXIDS stream attachment and quarantine, %u per-call I/O failure cases, 34 pre-write refusals, 2 attachments without GCFGFRE/GCFGFIE, 2 over fault slots with other fields, actual context readback and unrelated-route isolation (software registers only)\n",fault_cases);
+ }

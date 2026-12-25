@@ -1,0 +1,20 @@
+{
+  "kernelcache_sha256": "f18b4df865405f2a287b84977d7aca745e056d656d9fc9df1662970ce2969de7",
+  "family": "com.apple.iokit.IOGPUFamily",
+  "family_text_sha256": "d372b021ff816aaf6f2e3ca991d0f88d2322af0e06e6bb739740f5d6d5f23b35",
+  "slide": -16777216,
+  "classes": {
+    "IOAcceleratorES": {
+      "base": "IOService",
+      "size": 136,
+      "slots": 168,
+      "pure": [],
+      "overrides": [
+        0,
+        1,
+        7
+      ],
+      "bound": true
+    }
+  }
+}

@@ -81,6 +81,8 @@ def main():
     assert names == sorted(ALLOWED), names
     for series in SERIES18:
         lines = [line.strip() for line in series.read_text().splitlines() if line.strip()]
+        # The G1 GPU probe hook may follow the Wi-Fi tail.
+        lines = [l for l in lines if not l.endswith('gta4l-gpu-probe.patch')]
         entry = 'device:patches/xnu-11417/gta4l-staged-apps.patch'
         assert entry in lines, series.name
         assert (lines[-1].endswith('gta4l-usb.patch') or
