@@ -17,6 +17,15 @@ private data is already in published history, stop and report it; rewriting
 published history requires explicit owner approval, a backup bundle and a
 coordinated force-push.
 
+## Commits
+
+Commit regularly without waiting to be asked: after every verified step (a
+hardware-validated change, an integrated subagent result, regenerated
+component patches, a finished audit or record). Use small logical commits on
+the working branch and run the privacy checks above first. Pushing and pull
+requests still need the owner's request; never open pull requests to UniXNU
+repositories.
+
 ## Read first
 
 Read this README and the following UniXNU documentation before changing the port:
