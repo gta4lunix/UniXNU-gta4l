@@ -1,0 +1,2234 @@
+# gta4l Adreno 610 GPU Bring-Up Audit
+
+Status: **audit, G0 inventory (SM-T505N), and G1/G2/G3 rungs host-verified**
+(`[S]` source/DT/documentation verified, `[C]` derived engineering conclusion,
+`[H]` hardware observation, `[U]` unresolved). Sections 1–7 are the original
+audit. Section 8 is the G1 read-only probe. Section 9 holds the G0 inventory
+and the G2/G3 rungs. Section 10 records hardware runs.
+
+Branch baseline: `bringup/gpu` fast-forwarded to `org/main` (`61f00d7`,
+`Merge pull request #19 from gta4lunix/bringup/wifi` on
+`https://github.com/gta4lunix/UniXNU-gta4l`). Target scope covers both
+**SM-T500 (`gta4lwifi`)** and **SM-T505N (`gta4l`)** with zero firmware
+redistribution; SM-T500 firmware/fuse deltas are tracked explicitly as `[U]`.
+
+Mandatory upstream GPU references:
+- [UniXNU GPU and NativeMetal adaptation](https://unixnu.com/porting/gpu)
+- [UniXNU/LLM-Docs English Index](https://github.com/UniXNU/LLM-Docs/blob/main/en/README.md)
+  (and linked `en/native-metal/README.md`, `en/native-metal/HYBRID_PAGE_TABLE_AND_DPU.md`,
+  `en/native-metal/MACOS_METAL_BUNDLE_CONTRACT.md`, `en/m2v/GPU_BOOT_ARGS_REFERENCE.md`,
+  and `en/CONTRIBUTING.md`)
+
+Repository cross-references: [porting.toml](../porting.toml),
+[board.toml](../board.toml), [hardware.md](hardware.md),
+[memory-map.md](memory-map.md), [archlinux-gta4l-evidence.md](archlinux-gta4l-evidence.md),
+[rpm-power-interface.md](rpm-power-interface.md), [wifi-bringup-plan.md](wifi-bringup-plan.md),
+[wifi-w0-audit.md](wifi-w0-audit.md), [ipados-18.7.12-ipad7-11-audit.md](ipados-18.7.12-ipad7-11-audit.md),
+[boot-dtb-provenance.md](boot-dtb-provenance.md), [boot-arguments.md](boot-arguments.md),
+[t500-audit.md](t500-audit.md), [linuxforgta4l-org-audit.md](linuxforgta4l-org-audit.md),
+[building.md](building.md).
+
+---
+
+## 1. Executive Summary & Architectural Conclusions
+
+Five verified findings govern the `gta4l` GPU bring-up:
+
+1. **GPU is the primary remaining UI bottleneck (`[H]`):**
+   Both iPadOS 18.7.12 (`22H390`, active development profile) and iPadOS 17.7.11
+   (`21H461`, default profile) reach SpringBoard using QuartzCore's CPU renderer
+   over the GOP framebuffer (`0x5c000000`, `1200×2000`, `stride=4800`), with
+   ~4:10–4:25 first-frame times on 18.7.12 and ~4.62 ms mean CPU scanout copies
+   on the B fast path (`porting.toml`, `docs/hardware.md`). CPU frequency and
+   P-core placement tuning confirmed that the GPU-less software renderer is the
+   bottleneck (`[H]`).
+
+2. **Follow mainline `NativeMetal`; reject deprecated `m2v`/`AdrenoMetal` (`[S]`/`[C]`):**
+   Both [unixnu.com/porting/gpu](https://unixnu.com/porting/gpu) and
+   [UniXNU/LLM-Docs](https://github.com/UniXNU/LLM-Docs/blob/main/en/README.md)
+   explicitly deprecate `metal2vulkan` + Turnip (`UniXNU/AdrenoMetal`) and
+   direct all new ports to the mainline **`NativeMetal`** architecture (direct
+   `AIR -> NIR -> IR3 + PM4`, zero Vulkan/Turnip/`libLLVM` runtime dependency).
+   This also aligns with `gta4l`'s tight memory budget (`3 GiB` DRAM,
+   `1,984 MiB` DarwinBoot owned window), where `NativeMetal`'s measured `829 MiB`
+   lower wired footprint and `3.7×` smaller peak BO footprint over `m2v` on
+   `sheng` (`LLM-Docs` `en/native-metal/README.md` §5) are decisive (`[C]`).
+
+3. **Adreno 610 (SM6115, Gen6, GMU-less) is NOT a drop-in for `Adreno740` or `pm4-a740` (`[S]`/`[C]`):**
+   Upstream UniXNU's GPU stack targets **Adreno 740/750** (SM8550, Gen7, full
+   GMU/HFI, 3 MiB GMEM, UBWC 4.0, 48-bit VA). SM6115 carries an **Adreno 610**
+   (`chip_id = 0x06010000`, `ADRENO_6XX_GEN1`, **no real GMU** — host-managed
+   `qcom,adreno-gmu-wrapper` + `gpucc` + `rpmpd SM6115_VDDCX`, **132 KiB GMEM**,
+   **UBWC 1.0 `hbb=14`**, **`ADRENO_QUIRK_4GB_VA`**, `a630_sqe.fw` + TZ-signed
+   `a610_zap` at `PAS_ID=13`). Direct inspection confirms:
+   - `UniXNU/Adreno740` (`NativeAdrenoA740HwInit.h`, `NativeAdrenoCpInit.cpp`,
+     `NativeAdrenoGmu*`) is A740/SM8550-specific, though its **`NativeAdrenoABI.h`
+     v2 wire protocol**, **`AGXAccelerator` / `IOAcceleratorES` pattern**, and
+     VM/BO/fence lifecycle design can be reused (`[S]`/`[C]`).
+   - `UniXNU/NativeMetal` (`cpp/air-to-nir/src/air_to_nir_cabi.cpp:268,279`)
+     explicitly rejects any `chip_id` other than A740/A750 and requires
+     `fd_dev_gen() == 7`, even though its underlying Mesa `ir3` compiler
+     natively supports A610 (`gen == 6`) (`[S]`).
+   - `UniXNU/NativeMetal` (`cpp/pm4-a740/src/emitter.cpp`) uses 95 `CP_SET_AMBLE`
+     sites, `A7XX_*` registers, 3 MiB GMEM, and UBWC 4.0 with zero A610 paths,
+     even though it already vendors Mesa's generated `a6xx.xml.h`,
+     `a6xx-pack.xml.h`, `a6xx_descriptors.xml.h`, and `adreno_pm4.xml.h` (`[S]`).
+   - Therefore, bringing up Adreno 610 requires: (a) an **SM6115/A610 kernel GPU
+     backend** speaking `NativeAdrenoABI` v2 and reusing `ArmSmmu4K` +
+     `AdrenoPM4` packet encoders, and (b) **A610 (`gen=6`) support in
+     `NativeMetal`** (`air-to-nir` + `pm4-a610` emitter) (`[C]`).
+
+4. **CPU page granule, ABI, and display pipeline differ from `sheng` (`[S]`/`[C]`):**
+   - **4 KiB CPU + 4 KiB GPU (1:1):** SM6115's Cortex-A53/A73 (ARMv8.0) lacks
+     16 KiB CPU page tables, PAN, and PAC (`arm64e`). `gta4l` already runs
+     `LLM-Docs` `HYBRID_PAGE_TABLE_AND_DPU.md` §1.2's supported **4 KiB CPU +
+     4 KiB SMMU fallback profile** (`CONFIG_XNU_ARM64_16K_PAGES=n`,
+     `CONFIG_XNU_NATIVE_CS_HASH_CACHE=y`) and needs **no `arm64e` PAC
+     wrappers** (`RustPacBoundary.c` / `rust-pac-rewrite.py`) (`[S]`/`[C]`).
+   - **OS ABI target (`22H390` / `21H461` vs `24A446` / `26C5035r`):** Upstream
+     `NativeMetal` targets iPadOS/macOS 27 (`AIR 2.9`). `gta4l` boots iPadOS
+     18.7.12 (`22H390`, `iPad7,11`, `chip_id=0x8010`) and 17.7.11 (`21H461`,
+     `iPad7,1`, `chip_id=0x8011`), both of which already prelink
+     `com.apple.iokit.IOGPUFamily`, `com.apple.iokit.IOMobileGraphicsFamily`,
+     and `com.apple.iokit.IOSurface`. Bringing up GPU on **18.7.12 (`22H390`)
+     first** (matching the Wi-Fi W1–W5 strategy and avoiding 17.7.11's nearly
+     full 972/1,024 B explicit boot-arg line) requires verifying `22H390`'s
+     `IOAcceleratorES` ABI, Metal bundle discovery path, and `MTLCompiler` AIR
+     version in Stage G0 (`[C]`/`[U]`).
+   - **GOP scanout first, MDSS/DPU later:** `gta4l` has no SM6115 MDSS/DPU
+     direct-scanout driver yet (`docs/hardware.md`, `porting.toml`). Initial GPU
+     bring-up should present linear GPU-rendered `IOSurface` frames through the
+     existing `IOMobileFramebufferLegacy` / `GopFramebuffer` path (avoiding
+     coupling GPU bring-up to MDSS/DPU bring-up); hardware DPU scanout, real
+     VBLANK, and UBWC 1.0 scanout belong in a separate follow-on phase (`[C]`).
+
+5. **Substantial SM6115 platform infrastructure is already hardware-verified (`[H]`):**
+   Wi-Fi W1–W5 and display/storage work on `gta4l` have already proven on
+   SM-T505N hardware:
+   - **RPM-GLINK (`rpm_requests`, `RPMPD_RWCX` / `SM6115_VDDCX`, `QCOM_SMD_RPM_MISC_CLK`)** (`package/Gta4lWifiMpss.c`, `package/Gta4lWifiCore.c`),
+   - **TrustZone SCM / PIL PAS (`pas_init_image`, `pas_mem_setup`, `pas_auth_and_reset`, SMCCC interrupted-session resume)** (`package/Gta4lWifiMpss.c`),
+   - **ARM `qsmmu-v500` 4 KiB stage-1 programming** (proven on `apps_smmu@0x0c600000`, informing `adreno_smmu@0x059a0000`),
+   - **Read-only GPT/FAT16/MDT and `super/vendor` firmware loading** (`package/Gta4lWifiMpss.c`, `package/Gta4lTouchVendor.c`),
+   - **`HAS_UCNORMAL_MEM=1`** (`patches/xnu-11417/bcm2837-machine-config.patch` — fixing `VM_WIMG_RT` Normal-NC mapping for QuartzCore `IOSurface`s),
+   - **`ml_io_map_unmappable`** (preventing 8 MiB `io_submap` exhaustion), and
+   - **`NGPUADD2` boot-time addon unpacking and union mounts** (`patches/xnu/series-18-core` `zzy-native-gpu-addon-mount.patch`, `scripts/build-gta4l-diagnostic-payload.py --gpu-addon`).
+
+---
+
+## 2. Pinned References & Provenance
+
+No GPL code is imported into BSD/MIT kernel or userspace sources. Linux, Mesa
+reference documentation, and postmarketOS sources below are used strictly for
+hardware registers, clock/GDSC tables, firmware discovery paths, and behavioral
+verification.
+
+| Reference | Revision / URL | Scope & Role in This Audit |
+| --- | --- | --- |
+| `gta4lunix/UniXNU-gta4l` | `org/main` (`61f00d7`) `[S]` | Device config (`board.toml`, `porting.toml`, `dts/gta4l.dts`), memory map (`docs/memory-map.md`), RPM-GLINK/PAS/SMMU/NGPUADD2 infrastructure (`docs/wifi-bringup-plan.md`, `package/Gta4lWifi*`) |
+| `gta4lunix/UniXNU-sm6115-common` | `4137c1c1fbe2b3693e5a61985fd01bbacc8fdabc` (`feeds.toml`) `[S]` | Shared SM6115 DTSI (`dts/sm6115.dtsi`), `soc.toml`; currently has CPU/PSCI/GIC/timer/UFS only — no GPU/GPUCC/SMMU nodes yet |
+| `gta4lunix/UniXNU` vs `UniXNU/UniXNU` | `persistence/userdata-store` (`46dfb8c`) vs upstream `main` `[S]` | `components.toml` diff: upstream adds `NativeMetal` (`677cdbbb`), `Adreno740` (`0bd6c5e4`), `ArmSmmu4K` (`caa70b01`), `AdrenoPM4` (`282606b5`), `AdrenoFirmware` (`20ad3d7a`), `AirNir` (`69ae6f36`), `GopFramebuffer` (`46de7847`) |
+| UniXNU GPU Porting Guide | `https://unixnu.com/porting/gpu` `[S]` | Official GPU porting procedure, `NativeMetal` mainline mandate, `AdrenoMetal` deprecation, `ArmSmmu4K` low-overhead rules, offline test commands |
+| `UniXNU/LLM-Docs` | `https://github.com/UniXNU/LLM-Docs/blob/main/en/README.md` (`main`) `[S]` | Mainline `NativeMetal` architecture (`en/native-metal/README.md`), 16K/4K hybrid page table & DPU (`HYBRID_PAGE_TABLE_AND_DPU.md`), bundle & SPI contract (`MACOS_METAL_BUNDLE_CONTRACT.md`), boot-args (`m2v/GPU_BOOT_ARGS_REFERENCE.md`), PR Draft & cross-link rules (`CONTRIBUTING.md`) |
+| `UniXNU/Adreno740` | `main` (`0bd6c5e4`) `[S]` | Kernel GPU reference (`NativeAdrenoABI.h`, `NativeAdrenoAccelerator.cpp`, `NativeAdrenoA740HwInit.h`, `NativeAdrenoCpInit.cpp`, `NativeAdrenoSmmuService.cpp`, `NativeAdrenoGmuPlatform.h`) |
+| `UniXNU/NativeMetal` | `main` (`677cdbbb`) `[S]` | Mainline Metal frontend (`objc/NativeAdrenoMetalV2`, `cpp/air-to-nir`, `cpp/pm4-a740`, `rust/metal-plan`, `rust/backend-xnu-adreno`, pinned Mesa `85fda3b36405` XML headers) |
+| `UniXNU/ArmSmmu4K`, `AdrenoPM4`, `AdrenoFirmware`, `AdrenoMetal` | `main` (`caa70b01`, `282606b5`, `20ad3d7a`, `a28c12ee`) `[S]` | Reusable 4 KiB SMMU builder (`ArmSmmu4K.h`), PM4 packet encoders, `OriginalAcceleratorABI.h` (`IOAcceleratorES` 136 B) |
+| `limonabisi/linux-gta4l` | `gta4l-7.2-clean` (`65019bffbcb96e497606da579731c984b4d053d0`) `[S]` | SM6115/gta4l hardware contract: `sm6115.dtsi`, `sm6115-samsung-gta4l.dts`, `gpucc-sm6115.c`, `gcc-sm6115.c`, `a6xx_catalog.c`, `a6xx_gpu.c`, `a6xx_gmu.c`, `adreno_gpu.c`, `ubwc_config.c` |
+| `limonabisi/archlinux-on-gta4l` & `limonabisi/pmaports-gta4l` | `main` (`docs/archlinux-gta4l-evidence.md`, `gta4l-firmware-import`, `firmware-samsung-gta4l/APKBUILD`) `[S]` | Working-stack evidence (Adreno 610 + freedreno/Turnip + Plasma Wayland on SM-T500) and stock partition firmware paths (`a610_zap.mbn` from `apnhlos`/`modem`, `firmware-qcom-adreno-a610` for `a630_sqe.fw`) |
+
+---
+
+## 3. SM6115 / `gta4l` Adreno 610 Hardware Contract
+
+### 3.1 GPU Identity, Capabilities & Hardware Init Parameters
+
+Verified from `limonabisi/linux-gta4l` (`a6xx_catalog.c:681-715`, `a6xx_gpu.c`,
+`adreno_gpu.c`, `ubwc_config.c:150`) `[S]`:
+
+| Parameter | Adreno 610 (SM6115 / `gta4l`) | Notes & Constraints |
+| --- | --- | --- |
+| Compatible | `qcom,adreno-610.0`, `qcom,adreno` `[S]` | Integrated SM6115 (Bengal) GPU |
+| Chip ID / Family / Rev | `chip_id = 0x06010000`, `ADRENO_6XX_GEN1`, `revn = 610` `[S]` | Shared across SM6115 (Bengal), SM6125 (Trinket), SM6225 (Khaje); speed-bin table is Bengal-specific |
+| On-chip GMEM | `132 KiB` (`SZ_128K + SZ_4K` = `0x21000`) `[S]` | Mapped in GPU VA at `[0x100000 .. 0x120fff]` (`UCHE_GMEM_RANGE_MIN = SZ_1M`) |
+| Virtual address quirk | `ADRENO_QUIRK_4GB_VA` (`4 GiB` private VM size) `[S]` | `adreno_private_vm_size()` caps userspace TTBR0 VM to `SZ_4G` (`0x100000000`) |
+| UBWC configuration | `UBWC_1_0`, `highest_bank_bit = 14` (default; overridable by SMEM DRAM HBB) `[S]` | `ubwc_config.c` (`qcom,sm6115` -> `ubwc_1_0_hbb14`); no UBWC 4.0 `rgb565_predicator` |
+| GMU model | **GMU-less** (`qcom,adreno-gmu-wrapper`, `a6xx_gmuwrapper_funcs`) `[S]` | No GMU microcontroller, no GMU firmware, no HFI, no RSCC/PDC/cmd-db |
+| 64-bit addressing | Explicit software enable required (`!adreno_is_a7xx`) `[S]` | Must write `0x1` to all 12 `*_ADDR_MODE_CNTL` registers (`CP`, `VSC`, `GRAS`, `RB`, `PC`, `HLSQ`, `VFD`, `VPC`, `UCHE`, `SP`, `TPL1`, `RBBM_SECVID_TSB`) |
+| HWCG / Clock control | `hwcg = a612_hwcg`, `RBBM_CLOCK_CNTL = 0xaaa8aa82`, `gmu_cgc_mode = 0x00020202` `[S]` | Does **not** touch `GPU_GMU_GX_SPTPRAC_CLOCK_CONTROL` (`adreno_is_a610_family`) |
+| CP register protection | `protect = a630_protect` (32 entries, last entry infinite range) `[S]` | `CP_PROTECT_CNTL` = `ACCESS_PROT_EN \| ACCESS_FAULT_ON_VIOL_EN \| LAST_SPAN_INF_RANGE` |
+| GBIF / UCHE config | `GBIF_QSB_SIDE0..3 = 0x00071620`, `RBBM_GBIF_CLIENT_QOS_CNTL = 0x3`, `UCHE_FILTER_CNTL = 0x804`, `UCHE_CACHE_WAYS = 0x4` `[S]` | Plus `UCHE_WRITE_RANGE_MAX = trap_base + 0xfc0`, `UCHE_CLIENT_PF = BIT(7) \| 0x1` |
+| CP ROQ / Mem pool / PrimFIFO | `CP_ROQ_THRESHOLDS_1 = 0x40201b16`, `CP_ROQ_THRESHOLDS_2 = 0x00800060`, `CP_MEM_POOL_SIZE = 48`, `CP_MEM_POOL_DBG_ADDR = 47`, `PC_DBG_ECO_CNTL = 0x00080000` `[S]` | Distinct from A630/A640/A740 values |
+| Hang detection | `RBBM_INTERFACE_HANG_INT_CNTL = (1 << 30) \| 0x3ffff` `[S]` | Much shorter threshold than A740 (`0xcfffff`) |
+| CP init packet | `a6xx_cp_init()`: `CP_ME_INIT` (8 words: `0x0000002f`, `0x3`, `0x20000000`, `0`, `0`, `0`, `0`, `0`) `[S]` | No `CP_THREAD_CONTROL` concurrent-binning disable, no `pwrup_reglist`, no BV/BR split |
+| Secure-mode exit | TZ PAS `GPU_PAS_ID = 13` (`a610_zap`), then PM4 `CP_SET_SECURE_MODE(0)` `[S]` | Never write `RBBM_SECVID_TRUST_CNTL` directly when ZAP is enforced by TZ |
+
+### 3.2 MMIO Windows & Interrupts
+
+Verified from `limonabisi/linux-gta4l` `sm6115.dtsi` `[S]`. **Critical XNU
+constraint (`[H]`):** per Wi-Fi W5 (`porting.toml`), `ml_io_map()` draws from
+a fixed 8 MiB `io_submap` that panics SPMI/buttons when exhausted. Every GPU,
+GMU-wrapper, GPUCC, GCC, QFPROM, and `adreno_smmu` mapping **must** use
+`ml_io_map_unmappable(..., 7u)` with paired `ml_io_unmap()` cleanup (`[C]`).
+
+| Block | Physical Base | Size | Interrupts (GIC SPI) | Role |
+| --- | --- | --- | --- | --- |
+| `gpu` (`kgsl_3d0_reg_memory`) | `0x05900000` | `0x40000` (256 KiB) | SPI `177` (`LEVEL_HIGH`) | Core Adreno 610 RBBM/CP/UCHE/RB/SP/TPL1/GBIF registers `[S]` |
+| `gpu` (`cx_dbgc`) | `0x05961000` | `0x800` (2 KiB) | — | CX debug controller window `[S]` |
+| `gmu_wrapper` (`gmu@596a000`) | `0x0596a000` | `0x30000` (192 KiB) | None | GMU register wrapper (CX/GX power domain owner, AO counter, CGC) `[S]` |
+| `gpucc` (`clock-controller@5990000`) | `0x05990000` | `0x9000` (36 KiB) | — | GPU PLL0/PLL1, RCGs, branch clocks, `GPU_CX_GDSC`, `GPU_GX_GDSC`, `GPU_GX_BCR` `[S]` |
+| `gpu` (`cx_mem`) | `0x0599e000` | `0x1000` (4 KiB) | — | GPU CX misc registers `[S]` |
+| `adreno_smmu` (`iommu@59a0000`) | `0x059a0000` | `0x10000` (64 KiB) | Global SPI `163`; 8× CB SPIs `167..174` (`LEVEL_HIGH`) | Dedicated GPU `qcom,sm6115-smmu-500` (`arm,mmu-500`), separate from `apps_smmu@0x0c600000` `[S]` |
+| `gcc` (`clock-controller@1400000`) | `0x01400000` | `0x1f0000` | — | Global GPU/BIMC/MEMNOC/SNOC/GPLL0 parent & bus clocks `[S]` |
+| `qfprom` (`qfprom@1b40000`) | `0x01b40000` | `0x7000` | — | `gpu_speed_bin` at offset `+0x6006` (2 bytes, bits `[5..12]`) `[S]` |
+
+### 3.3 Reserved Memory & the `pil_gpu_mem` Address Trap
+
+| Region | Physical Base | Size | Source & Verification |
+| --- | --- | --- | --- |
+| **`pil_gpu_mem` (CORRECT `gta4l` address)** | **`0x55615000`** | **`0x2000` (8 KiB)** | `sm6115-samsung-gta4l.dts:130-133` (`/delete-node/ &pil_gpu_mem;` overriding mainline `sm6115.dtsi`'s `0x56115000`), matching captured SM-T505N `live.dts` (`docs/memory-map.md`: `IPA firmware/GSI/GPU 0x55600000..0x55617000` = `0x10000` IPA fw + `0x5000` IPA GSI + `0x2000` GPU ZAP) `[S]` |
+| Mainline `sm6115.dtsi` `pil_gpu_mem` (**WRONG for `gta4l`**) | `0x56115000` | `0x2000` | **DO NOT USE:** copying mainline `sm6115.dtsi` blindly would pass the wrong physical address to TZ PAS `mem_setup(13, ...)` `[S]`/`[C]` |
+| DarwinBoot owned XNU window | `0x80000000` | `0x7c000000` (1,984 MiB) | `board.toml` + `docs/memory-map.md`; all GPU/IPA/splash/SMEM reservations stay strictly below `0x80000000` `[S]`/`[H]` |
+
+### 3.4 Power Domains, Clocks, PLLs & OPP Table (GMU-Wrapper Model)
+
+Because Adreno 610 has **no real GMU**, the host kernel drives power, clocks,
+and voltage corners directly in the order established by Linux `a6xx_pm_resume()`
+and `gpucc-sm6115.c` (`[S]`):
+
+1. **RPM-GLINK voltage corner (`SM6115_VDDCX`):**
+   Vote `RPMPD_RWCX` (`0x78637772`, `id = 0`, key `vlvl = 0x6c766c76`) over
+   `rpm_requests` (`rpm_msg_ram` `0x045f0000`, `apcs_glb` ch `0`, SPI `194`) —
+   the exact RPM-GLINK transport already verified on hardware in Wi-Fi W2
+   (`docs/wifi-bringup-plan.md` §3.5, `package/Gta4lWifiMpss.c`) (`[S]`/`[H]`).
+   Ensure `RPM_SMD_XO_CLK_SRC` (`QCOM_SMD_RPM_MISC_CLK`, `id = 0`, key `ENABLE`)
+   is voted active (`[S]`).
+2. **GCC parent & bus clocks (`0x01400000`):**
+   - `GCC_GPU_CFG_AHB_CLK` (`+0x36004`, critical),
+   - `GCC_GPU_MEMNOC_GFX_CLK` (`+0x3600c`, voted),
+   - `GCC_GPU_SNOC_DVM_GFX_CLK` (`+0x36018`),
+   - `GCC_BIMC_GPU_AXI_CLK` (`+0x71154`),
+   - `GCC_GPU_GPLL0_CLK_SRC` (`+0x79004` bit 15) and `GCC_GPU_GPLL0_DIV_CLK_SRC` (`+0x79004` bit 16),
+   - `GCC_GPU_IREF_CLK` (`+0x36100`), `GCC_GPU_THROTTLE_CORE_CLK` (`+0x36048`) (`[S]`).
+3. **`gpucc` PLLs & branch configuration (`0x05990000`, `gpucc-sm6115.c`):**
+   - Configure `gpu_cc_pll0` (`+0x0`, 1200 MHz: `l=0x3e, alpha=0, alpha_hi=0x80, vco=0, config_ctl=0x4001055b, test_ctl_hi1=1`) and `gpu_cc_pll1` (`+0x100`, 640 MHz: `l=0x21, alpha=0x55555555, alpha_hi=0x55, vco=2, config_ctl=0x4001055b, test_ctl_hi1=1`).
+   - Set wakeup/sleep `0xf` on `gpu_cc_cx_gmu_clk` (`+0x1098`); set `force_mem_core` and `force_periph_on` on `gpu_cc_gx_gfx3d_clk` (`+0x1054`).
+   - Enable `GPU_CX_GDSC` (`+0x106c`, `gds_hw_ctrl=+0x1540`, votable), then `GPU_GX_GDSC` (`+0x100c`, `clamp_io_ctrl=+0x1508`, reset `GPU_GX_BCR=+0x1008`, parent `GPU_CX_GDSC`).
+   - Enable branch clocks: `gpu_cc_cxo_aon_clk` (`+0x1004`), `gpu_cc_gx_gfx3d_clk` (`+0x1054`, RCG `+0x101c`), `gpu_cc_gx_cxo_clk` (`+0x1060`, critical), `gpu_cc_ahb_clk` (`+0x1078`, critical), `gpu_cc_cx_snoc_dvm_clk` (`+0x108c`), `gpu_cc_sleep_clk` (`+0x1090`), `gpu_cc_cx_gmu_clk` (`+0x1098`, RCG `+0x1120` = 200 MHz from `GPLL0/3`), `gpu_cc_cxo_clk` (`+0x109c`), `gpu_cc_cx_gfx3d_clk` (`+0x10a4`), and `gpu_cc_hlos1_vote_gpu_smmu_clk` (`+0x5000`, voted) (`[S]`).
+4. **QFPROM speed-bin & OPP table (`sm6115.dtsi:1756-1807`, `a6xx_catalog.c:708-714`):**
+   - Read 8-bit speed bin from `qfprom@0x01b40000 + 0x6006` bits `[5..12]`; Bengal mapping: `{0 -> bin 0 (mask 0x01), 206 -> bin 1 (0x02), 200 -> bin 2 (0x04), 157 -> bin 3 (0x08), 127 -> bin 4 (0x10)}`.
+
+| OPP Frequency | `gpu_cc_gx_gfx3d_clk_src` Parent / Div | Required `SM6115_VDDCX` Corner | `opp-supported-hw` Mask |
+| ---: | --- | --- | --- |
+| 320 MHz | `GPU_CC_PLL1_OUT_AUX` / 2 | `low_svs` | `0x1f` (all bins) `[S]` |
+| 465 MHz | `GPU_CC_PLL1_OUT_AUX` / 2 | `svs` | `0x1f` (all bins) `[S]` |
+| 600 MHz | `GPU_CC_PLL0_OUT_AUX2` / 2 | `svs_plus` | `0x1f` (all bins) `[S]` |
+| 745 MHz | `GPU_CC_PLL0_OUT_AUX2` / 2 | `nom` | `0x0f` (bins 0–3) `[S]` |
+| 820 MHz | `GPU_CC_PLL0_OUT_AUX2` / 2 | `nom_plus` | `0x07` (bins 0–2) `[S]` |
+| 900 MHz | `GPU_CC_PLL0_OUT_AUX2` / 2 | `turbo` | `0x07` (bins 0–2) `[S]` |
+| 950 MHz | `GPU_CC_PLL0_OUT_AUX2` / 2 | `turbo_plus` | `0x04` (bin 2 only) `[S]` |
+| 980 MHz | `GPU_CC_PLL0_OUT_AUX2` / 2 | `turbo_plus` | `0x03` (bins 0–1) `[S]` |
+
+Bring-up recommendation: start Stages G2–G3 at a conservative, universal bin
+(`320 MHz` / `low_svs` or `465 MHz` / `svs`) before adding speed-bin-gated OPP
+scaling and TSENS thermal throttling (`[C]`). Whether BIMC/DDR interconnect
+bandwidth votes over RPM-GLINK are required for full GPU throughput remains
+`[U]` until G2/G3 hardware testing.
+
+### 3.5 Dedicated `adreno_smmu@0x059a0000` (`qcom,sm6115-smmu-500`)
+
+| Property | Value | Notes |
+| --- | --- | --- |
+| Compatible | `qcom,sm6115-smmu-500`, `qcom,adreno-smmu`, `qcom,smmu-500`, `arm,mmu-500` `[S]` | Dedicated GPU SMMU instance, separate from `apps_smmu@0x0c600000` |
+| MMIO & IRQs | `0x059a0000+0x10000`; global SPI `163`, CB0..CB7 SPIs `167..174` `[S]` | Power `GPU_CX_GDSC` and enable `mem`/`hlos`/`iface` SMMU clocks **before** touching any register `[C]` |
+| Stream specifier | `iommus = <&adreno_smmu 0 1>` (SID `0`, mask `1`) `[S]` | Matches SIDs `0` and `1` |
+| Page table model | 4 KiB LPAE stage-1 (`ArmSmmu4K`), 1:1 with 4 KiB CPU pages `[S]`/`[C]` | Per-process TTBR0 switching via `CP_SMMU_TABLE_UPDATE` on Context Bank 0 (`a6xx_gpu.c:292-299`), kernel global space on TTBR1 or shared CB `[C]` |
+| Address width & VA cap | `ADRENO_QUIRK_4GB_VA` (`4 GiB` user TTBR0) `[S]`; actual `ID0`/`ID1`/`ID2` IAS/OAS on `0x059a0000` pending G1 probe `[U]` | Note: Wi-Fi W4 proved `apps_smmu` on SM6115 has 36-bit IAS/OAS (`TCR 0x0080351c`, `TCR2 0x00038011`) and faulted when programmed for 39/40-bit (`porting.toml`) `[H]`. G1 must read `adreno_smmu` `ID0..ID2` before writing any register `[C]` |
+
+### 3.6 Firmware Inputs & Zero-Redistribution Path
+
+| Firmware | Purpose | Expected Location on Device | Provenance & Open Audit Items |
+| --- | --- | --- | --- |
+| `a610_zap.mbn` or split `a610_zap.mdt` + `a610_zap.b00..b02` | TrustZone-signed GPU ZAP shader (`GPU_PAS_ID = 13`, loaded to `pil_gpu_mem` `0x55615000`, `0x2000`) `[S]` | `apnhlos` (`p42`, FAT16 `/image`) per `pmaports-gta4l` `gta4l-firmware-import` (`sm6115-samsung-gta4l.dts` uses `qcom/sm6115/Samsung/gta4l/a610_zap.mbn`) `[S]` | Exact filenames, byte sizes, ELF segments, and SHA-256 hashes on SM-T505N and SM-T500 are `[U]` (Stage G0 TWRP read-only inventory). Load read-only on boot via existing GPT/FAT16/MDT loader (`package/Gta4lWifiMpss.c`), never redistribute `[C]` |
+| `a630_sqe.fw` | Adreno 610 CP SQE microcode (`CP_SQE_INSTR_BASE` `0x0830`) `[S]` | `linux-firmware` (`firmware-qcom-adreno-a610` -> `qcom/a630_sqe.fw`) and/or stock `super/vendor/firmware/a630_sqe.fw` `[S]` | Presence and SHA-256 inside stock SM-T505N/SM-T500 `super/vendor` vs `linux-firmware` are `[U]` (Stage G0). Record pin & provenance in `proprietary-files.txt`, never commit binary blob `[C]` |
+| GMU firmware | **None** (`[S]`) | N/A | Adreno 610 uses `qcom,adreno-gmu-wrapper`; no `gmu_gen*.bin` exists or is needed `[S]` |
+
+---
+
+## 4. Component-by-Component Audit Against Upstream UniXNU & `LLM-Docs`
+
+### 4.1 Hardware & Platform Comparison: `sheng` (Adreno 740) vs `gta4l` (Adreno 610)
+
+| Dimension | Upstream Reference (`sheng`, SM8550) | Target (`gta4l`, SM6115) | Porting Impact |
+| --- | --- | --- | --- |
+| GPU Silicon | Adreno 740 (`0x43050a01`, Gen7 / A7xx Gen2) `[S]` | Adreno 610 (`0x06010000`, Gen6 / A6xx Gen1) `[S]` | New A610 HW init, CP init, and PM4 emitter required `[C]` |
+| GMU / Power Control | Full GMU + HFI + RSCC/PDC/RPMh `cmd-db` (`Sm8550Platform`, `AdrenoFirmware`) `[S]` | GMU-less (`gmu_wrapper`) + host `gpucc`/`gcc` + RPM-GLINK `SM6115_VDDCX` `[S]` | Drop `AdrenoFirmware`/`Sm8550Platform`; reuse `gta4l` RPM-GLINK + add SM6115 `gpucc` `[C]` |
+| GMEM Size & VA | `3 MiB` (`0x300000`) @ `0x01000000` (`SZ_16M` range) `[S]` | `132 KiB` (`0x21000`) @ `0x00100000` (`SZ_1M` range) `[S]` | 23.3× smaller GMEM; A610 tile planner needs small tiles & tight CCU carveout `[C]` |
+| UBWC | UBWC 4.0 (`hbb=16`, `swizzle=6`, `macrotile=1`) `[S]` | UBWC 1.0 (`hbb=14`, SMEM HBB override) `[S]` | Start linear-only; UBWC 1.0 is a later optimization `[C]` |
+| GPU VA Space | 48-bit (`0x1_0000_0000 .. 0xffff_ffff_ffff`) `[S]` | 4 GiB (`ADRENO_QUIRK_4GB_VA`) `[S]` | Clamp `NativeAdrenoAbiParams.input_bits` and VA allocator to 4 GiB `[C]` |
+| CPU / SMMU Page Granule | 16 KiB CPU + 4 KiB SMMU hybrid (4×4 KiB expansion) `[S]` | 4 KiB CPU + 4 KiB SMMU (1:1; ARMv8.0 A53/A73 has no 16K) `[S]` | Supported natively by `ArmSmmu4K` and `LLM-Docs` fallback profile (`CONFIG_XNU_ARM64_16K_PAGES=n`) `[C]` |
+| CPU ISA / PAC | `arm64e` (PAC; needs `RustPacBoundary.c` + `rust-pac-rewrite.py`) `[S]` | Plain `arm64` (ARMv8.0; no PAC, no PAN) `[S]`/`[H]` | Simpler bundle link — no PAC symbol rewriting needed `[C]` |
+| OS Profiles | macOS 27.3 (`26C5035r`) & iPadOS 27 (`24A446`, AIR 2.9) `[S]` | iPadOS 18.7.12 (`22H390`, active) & 17.7.11 (`21H461`, default) `[S]` | Audit `22H390` `IOAcceleratorES`, bundle discovery, private SPIs, and AIR 2.7 vs 2.9 `[C]`/`[U]` |
+| Display Pipeline | SM8550 DPU 9.0 (multi-layer, QSEED4, YUV/UBWC 4.0, hw VBLANK, 120 Hz) `[S]` | GOP framebuffer (`0x5c000000`, `1200×2000`, linear `BGRA8`, `IOMobileFramebufferLegacy`, fixed 60 Hz) `[H]` | Present linear `IOSurface` via GOP first; SM6115 MDSS/DPU direct scanout is a separate phase `[C]` |
+| DRAM / Owned Window | 8–16 GiB RAM `[S]` | 3 GiB split DRAM; `1,984 MiB` (`0x7c000000`) DarwinBoot window `[H]` | Strict BO/cache/shader-pool caps; zero unnecessary staging buffers `[C]` |
+| BOOT Partition / Payload | Larger UEFI storage / UFS `[S]` | 100,663,296 B BOOT partition; 80 MiB FAT16 payload `[H]` | Must budget `NativeAdrenoMetal.bundle` size inside `NGPUADD2` / 80 MiB payload `[C]` |
+
+### 4.2 Upstream UniXNU Component Audit (`components.toml`)
+
+1. **`gta4lunix/UniXNU` Pin Drift (`[S]`/`[C]`):**
+   Comparing `gta4lunix/UniXNU` (`persistence/userdata-store`, `46dfb8c`) against
+   upstream `UniXNU/UniXNU` `main` shows `gta4lunix/UniXNU` is missing the
+   `NativeMetal` component entry (as well as `NativeIOA2Audio`,
+   `QcomSdx70Baseband`, `QcomIris`) and pins older `Adreno740`, `ArmSmmu4K`,
+   `AdrenoPM4`, and `GopFramebuffer` revisions. Syncing `gta4lunix/UniXNU`
+   (already listed as a `next_action` in `porting.toml` `configuration`) or
+   explicitly pinning `ArmSmmu4K`, `AdrenoPM4`, and `NativeMetal` is a clean
+   prerequisite before Stage G2/G5 (`[C]`).
+
+2. **`UniXNU/ArmSmmu4K` (`caa70b01`) — REUSE (`[S]`/`[C]`):**
+   Pure-C, allocation-free ARM LPAE stage-1 4 KiB page-table builder supporting
+   `input_bits = 32..48`, `output_bits = 32,36,40,42,44,48`, both TTBR0
+   (`ArmSmmu4KBuild`) and TTBR1 (`ArmSmmu4KBuildUpper`), 2 MiB block entries,
+   64 KiB contiguous runs, partial-unmap splitting, and explicit cache/shareability
+   validation (`ArmSmmu4K.h`). It matches `unixnu.com/porting/gpu` §3's
+   low-overhead rules (exclusive owned-memory batch mapping, TLBIVAL <= 512
+   pages vs ASID invalidation, no unconditional submit TLB flush) and runs 1:1
+   with `gta4l`'s 4 KiB CPU pages. Verify `adreno_smmu@0x059a0000` IAS/OAS and
+   SMR/CB count in G1 before wiring live MMIO programming (`[C]`/`[U]`).
+
+3. **`UniXNU/AdrenoPM4` (`282606b5`) — PARTIAL REUSE (`[S]`/`[C]`):**
+   `AdrenoPM4Type4` and `AdrenoPM4Type7` packet encoders (`AdrenoPM4.c`) are
+   architecturally shared across A6xx and A7xx. A740-specific raster/VPC/shader
+   helpers (`AdrenoRaster.c`, `AdrenoVPC.c`, `AdrenoShader.c`) must not be
+   assumed valid for A610 without checking each register offset against Mesa's
+   `a6xx.xml` (`[C]`).
+
+4. **`UniXNU/AdrenoFirmware` (`20ad3d7a`) & `UniXNU/Sm8550Platform` (`507be685`) — DO NOT USE (`[S]`/`[C]`):**
+   Both implement SM8550 GMU cold start, HFI messaging, and `cmd-db` votes.
+   Adreno 610 has no GMU or HFI; SM6115 GPU clock/GDSC/RPM-GLINK helpers belong
+   in `UniXNU-sm6115-common` (for shared SM6115 resources per `AGENTS.md`) and
+   board-specific firmware/DT wiring in `UniXNU-gta4l` (`[C]`).
+
+5. **`UniXNU/Adreno740` (`0bd6c5e4`) — REUSE ABI & LIFECYCLE, IMPLEMENT A610 HW BACKEND (`[S]`/`[C]`):**
+   - **Reusable contract:**
+     - `NativeAdrenoABI.h` (ABI v2: `AGXAccelerator` `open_type=0x4147`, tunnel
+       selector `0`, magic `0x4e544e4c`, Methods 1–21 including `BoAlloc`,
+       `BoImport`, `BoMap`, `Submit`, `SubmitManifestFlex`, `WaitFence`,
+       `GetTimestamp`, `GetStatus`, `GetDeviceInfo`, RO shared status page, and
+       capability flags). Keeping exact wire compatibility lets
+       `NativeMetal`'s `rust/backend-xnu-adreno` work without forking the user-kernel
+       protocol (`[C]`).
+     - `NativeAdrenoAccelerator.cpp` + `OriginalAcceleratorABI.h` (`IOAcceleratorES`
+       136 B base, `AGXAccelerator` class name so Apple sandbox profiles allow
+       opens without loading Apple's AGX kext) — subject to `22H390`/`21H461`
+       binary ABI qualification (`[S]`/`[U]`).
+     - `NativeAdrenoSmmuService.cpp`, `NativeAdrenoHandleIndex.h`,
+       `NativeAdrenoVm.h`, `NativeAdrenoBoard.h` patterns.
+   - **A740-only code that MUST NOT be executed on A610:**
+     - `NativeAdrenoA740HwInit.h` (A740 registers, `a740_hwcg`, 48-entry `a730_protect`),
+     - `NativeAdrenoCpInit.cpp` (emits `CP_THREAD_CONTROL` `CONCURRENT_BIN_DISABLE`,
+       7-word A7xx `CP_ME_INIT` with `pwrup_reglist_iova`),
+     - `NativeAdrenoGmu*` / `NativeAdrenoPwrup*` (GMU/HFI/power-up reglist),
+     - `NativeAdrenoPreempt.cpp` (two-ring A740 preemption; defer until single-ring A610 is solid).
+
+6. **`UniXNU/NativeMetal` (`677cdbbb`) — MAINLINE FRONTEND TARGET (`[S]`/`[C]`):**
+   - **Directly reusable layers:**
+     - `schema/` (`NmCommandBatch`, `FenceToken`, `ResourceContract` — Contracts 1–3 in `LLM-Docs`),
+     - `rust/metal-plan`, `rust/backend-xnu-adreno`, `rust/native-metal-v2-ffi`,
+     - `objc/NativeAdrenoMetalV2` — already contains `#if !TARGET_OS_OSX` iPadOS
+       support (flat bundle layout `NativeAdrenoMetal.bundle/NativeAdrenoMetal`,
+       `IOAcceleratorES` discovery, `backboardd` shader cache path, `IOSurface`
+       import handling, `OpenGLES.framework` / `MTLCompiler` lookup, and Apple2
+       `supportsFamily:` for CoreImage) (`[S]`),
+     - `cpp/pm4-a740/third_party/mesa-registers/` — already vendors Mesa
+       `85fda3b36405` generated `a6xx.xml.h`, `a6xx-pack.xml.h`,
+       `a6xx_descriptors.xml.h`, `a6xx_enums.xml.h`, and `adreno_pm4.xml.h` (`[S]`).
+   - **Required A610 & iPadOS 18/17 adaptations (`[S]`/`[C]`):**
+     - **`cpp/air-to-nir` (`air_to_nir_cabi.cpp:268,279`):** Add
+       `NM_AIR_CHIP_ADRENO_610` (`0x06010000`) and permit `fd_dev_gen() == 6`.
+       Audit every gen-7 assumption in `ir3_pipeline.cpp` (e.g., `has_early_preamble`,
+       `has_alias_rt`, `lower_fs_deriv_to_shfl_xor` already guards
+       `chip_id < 0x43050000u`, `load_global_ir3` `ldg.a`/`stg.a` offsets,
+       `widen_fp16_div_for_ftz` already applies to `compiler->gen < 8`, bindless
+       descriptor slot layout, UBO/const/imageblock handling). Also verify
+       `mtlb_parser.cpp` / `air_to_nir.cpp` accept iPadOS 18.7.12 (`22H390`)
+       AIR bitcode (AIR 2.7 vs macOS/iPadOS 27's AIR 2.9) (`[U]`).
+     - **A610 PM4 emitter (`cpp/pm4-a610` or gen-dispatched emitter):**
+       `cpp/pm4-a740/src/emitter.cpp` contains 95 `CP_SET_AMBLE` calls and
+       A740-only registers/constants (`NM_A740_GMEM_TOTAL_BYTES = 3 MiB`,
+       `NM_A740_TILE_ALIGN_W = 96`, UBWC 4.0). An A610 emitter consuming the
+       same `NmCommandBatch` ABI must emit A6xx Gen1 packets (no `CP_SET_AMBLE`,
+       no BV/BR split, no concurrent binning, A6xx descriptor/register encodings,
+       `132 KiB` GMEM tile planner at `0x100000`, linear surfaces first, optional
+       UBWC 1.0 `hbb=14` later), verified offline with ASan/UBSan and Mesa
+       `cffdump` (`[C]`).
+     - **`objc/NativeAdrenoMetalV2` on `22H390` `arm64`:** Build for plain
+       `arm64` (no `arm64e` PAC shims needed), verify `IOGPUMetalDevice` /
+       `_MTLDevice` / `MTLCompiler` SPI compatibility against `22H390` SDK/dyld
+       shared cache, and verify 19-protocol conformance (`MACOS_METAL_BUNDLE_CONTRACT.md`
+       §1–§2) (`[C]`/`[U]`).
+
+7. **`UniXNU/AdrenoMetal` (`a28c12ee`) — REJECTED (`[S]`/`[C]`):**
+   Deprecated by both `unixnu.com/porting/gpu` and `LLM-Docs/en/README.md`.
+   Do not adopt `metal2vulkan-runtime` or `libvulkan_freedreno.dylib` for
+   `gta4l`; keep `AdrenoMetal/OriginalAcceleratorABI.h` only as a 21-line
+   reference for `IOAcceleratorES` sizing (`[C]`).
+
+8. **`UniXNU/GopFramebuffer` (`gta4lunix` `5d28aff` vs upstream `46de7847`) — DISPLAY BRIDGE (`[S]`/`[C]`):**
+   `gta4l` currently runs `IOMobileFramebufferLegacy` on GOP `0x5c000000`
+   (`package/Gta4lLegacyDisplay22.cpp`, `package/Gta4lLegacyDisplayProbe.cpp`)
+   with CPU copy (~4.62 ms mean). Upstream `GopFramebuffer` adds
+   `NativeGOPWire.h` (`fb-gpu=1`) and `NativeAdrenoScanoutSync.h` for
+   bidirectional GPU/DPU fence synchronization. For `gta4l`, initial GPU
+   rendering should target **linear `BGRA8` `IOSurface`s** handed to the
+   existing `IOMobileFramebufferLegacy` GOP scanout path with explicit GPU
+   fence wait + cache invalidation before CPU copy (`[C]`). That cleanly
+   decouples GPU bring-up from a full SM6115 MDSS/DPU/DSI scanout driver,
+   which can follow later to eliminate the 4.6 ms copy and tearing (`[C]`).
+
+---
+
+## 5. `gta4l`-Specific Hazards, Budgets & Governance
+
+1. **Memory & Payload Budgets (`[H]`/`[C]`):**
+   - **Runtime RAM:** XNU owns `1,984 MiB` (`0x7c000000` at `0x80000000`) out of
+     3 GiB physical DRAM (`docs/memory-map.md`). GPU kernel pools, BO caches,
+     and userspace shader/descriptor arenas must use tight caps (`NativeAdrenoParamsMemoryPressure`
+     reclamation wired from day one; never mirror `sheng` 8–16 GiB cache sizes).
+   - **BOOT image & `NGPUADD2` size:** `BOOT` is `100,663,296 B`, payload is
+     `80 MiB` (`board.toml`), and current 18.7.12/17.7.11 BOOT images are already
+     ~`85.7 MiB` (`porting.toml`). Static Mesa compiler archives (`libvtn.a`,
+     `libnir.a`, `libfreedreno_ir3.a`, `libir3encode.a`, etc.) linked into
+     `NativeAdrenoMetal.bundle` can be tens of megabytes; Stage G0 must measure
+     the stripped `arm64` bundle size and confirm whether it fits inside the
+     80 MiB payload (`NGPUADD2`) or requires staging on the Data volume /
+     re-evaluating payload size within the `100,663,296 B` BOOT ceiling (`[C]`/`[U]`).
+2. **Boot-Argument Budget (`[S]`/`[C]`):**
+   - `GTA4L_BOOT_LINE_LENGTH` is fixed at `1,024 B`. On 18.7.12, the worst
+     diagnostic line is `457 B` (`porting.toml`), leaving ample headroom for a
+     default-off diagnostic `gta4l-gpu=1..5` rung switch. On 17.7.11, the
+     explicit line is already `972 B` (`984 B` with `gta4l-log=1`), so GPU
+     bring-up **must target 18.7.12 (`22H390`) first** and keep GPU strictly
+     default-off until hardware-qualified (`[C]`).
+3. **Security & Isolation Invariants (`[S]`/`[C]`):**
+   - Never expose `/dev/pmem` or raw physical memory/SMC/RPM writes to userland.
+   - Never run `adreno_smmu@0x059a0000` in bypass (`CB_SCTLR.M=0`); enforce
+     4 KiB stage-1 translation (`ArmSmmu4K`) with bounded IOVA ranges and
+     per-process TTBR0 isolation (`CP_SMMU_TABLE_UPDATE`).
+   - On GPU fault or hang, mark the session poisoned, capture fault registers
+     (`RBBM_STATUS`, `RBBM_INT_0_STATUS`, `CP_HW_FAULT`, `adreno_smmu`
+     `GFSR`/`CB_FSR`/`CB_FAR`), reset `GPU_GX_GDSC`/`GPU_GX_BCR`, and rebuild
+     cleanly (`LLM-Docs` Contracts 5–6).
+4. **SM-T500 (`gta4lwifi`) vs SM-T505N (`gta4l`) Parity (`[S]`/`[U]`):**
+   - Both variants share SM6115 / Adreno 610 and the same GPT partition names
+     for `apnhlos`, `modem`, and `super` (`docs/t500-audit.md`,
+     `docs/wifi-bringup-plan.md` §3.6).
+   - Firmware hashes (`a610_zap*`, `a630_sqe.fw`), QFPROM speed-bin value, and
+     SMEM DRAM HBB can differ across units/variants and must be verified on both
+     SM-T505N and SM-T500 before hard-pinning single-variant constants (`[U]`).
+5. **Privacy & `LLM-Docs` Contribution Governance (`[S]`):**
+   - Follow `AGENTS.md` privacy rules strictly (no serials, unique chip IDs,
+     usernames, hostnames, emails, IPs, or absolute home paths; no committed
+     proprietary firmware).
+   - Per [LLM-Docs/en/CONTRIBUTING.md](https://github.com/UniXNU/LLM-Docs/blob/main/en/CONTRIBUTING.md),
+     any upstream PR to `UniXNU/NativeMetal`, `UniXNU/Adreno740`,
+     `UniXNU/ArmSmmu4K`, or `UniXNU/GopFramebuffer` stays in `Draft` until
+     tested and is cross-linked with a `UniXNU/LLM-Docs` progress update.
+
+---
+
+## 6. Phased Bring-Up Roadmap (Stages G0–G6)
+
+Following the staged, host-tested, default-off diagnostic methodology proven in
+Wi-Fi W0–W5 (`docs/wifi-bringup-plan.md`) and [unixnu.com/porting/gpu](https://unixnu.com/porting/gpu):
+
+| Stage | Goal | Key Gates & Exit Criteria |
+| --- | --- | --- |
+| **G0: Host & Read-Only Device Inventory** | Close every `[U]` input with zero boot/kernel code changes | (1) Read-only TWRP inventory of SM-T505N (and SM-T500 when available) `apnhlos` (`a610_zap*`) and `super/vendor/firmware` (`a630_sqe.fw`) with SHA-256 pins; (2) Static audit of `22H390` `IOGPUFamily` (`IOAcceleratorES` size/vtable), Metal bundle search path, and `MTLCompiler` AIR version; (3) Prototype stripped `arm64` `NativeAdrenoMetal.bundle` size check against 80 MiB payload budget; (4) Plan `gta4lunix/UniXNU` sync to upstream `UniXNU` `main` |
+| **G1: Read-Only Hardware Probe (`gta4l-gpu=1`)** — implemented, host-verified (section 8) | Confirm live SM6115 GPU/GPUCC/SMMU/QFPROM/TZ state on 18.7.12 | Map via `ml_io_map_unmappable`; read QFPROM `gpu_speed_bin` (`0x01b46006`), SMEM DRAM HBB, `gcc`/`gpucc` initial GDSC/PLL/branch state, `PAS_IS_SUPPORTED(13)`, and (only if `GPU_CX_GDSC`/SMMU clocks are already on, or after safe read-only check) `adreno_smmu@0x059a0000` `ID0`/`ID1`/`ID2`/`SMR`/`S2CR`/`CB`. Zero writes, zero panic, clean TWRP return |
+| **G2: Power, Clocks, `adreno_smmu` & ZAP Auth (`gta4l-gpu=2`)** | Bring Adreno 610 out of reset, configure SMMU, and authenticate ZAP | Reuse RPM-GLINK `SM6115_VDDCX` (`low_svs`/`svs`) + `gpucc` PLL0/PLL1 + `GPU_CX_GDSC` + `GPU_GX_GDSC` + GCC/GPUCC clocks; read `RBBM_CHIP_ID` (`0x06010000`); program `adreno_smmu` stage-1 via `ArmSmmu4K` (SID `0`/`1`, verified IAS/OAS, 4 GiB cap); load pinned `a610_zap` from `apnhlos` into `0x55615000` (`0x2000`) and pass TZ `pas_init_image`/`mem_setup`/`auth_and_reset(13)` with `GFSR=0` |
+| **G3: SQE Boot, CP Init & Fence Submission (`gta4l-gpu=3`)** | Prove live PM4 command execution and IRQ/fence completion | Execute A610 `hw_init` (12× `*_ADDR_MODE_CNTL`, `a612_hwcg`, `a630_protect`, `GBIF`, `UCHE_GMEM_RANGE`, `CP_MEM_POOL_SIZE=48`, `ROQ`, `UBWC 1.0 hbb=14`), load `a630_sqe.fw`, run `a6xx_cp_init` + `CP_SET_SECURE_MODE(0)`, submit bounded PM4 `CP_MEM_WRITE` + timestamp fence, verify GIC SPI `177` completion, and test timeout/hang recovery |
+| **G4: `AGXAccelerator` & `NativeAdrenoABI` v2 (`gta4l-gpu=4`)** | Expose kernel GPU user-client to userspace | Publish `22H390`-qualified `AGXAccelerator` (`IOAcceleratorES` subclass, `0x4147` tunnel, `NativeAdrenoABI` v2 Methods 1–21, RO status page, per-process `CP_SMMU_TABLE_UPDATE`, `IOSurface` import with `ArmSmmu4K` + bounded cache maintenance, strict 1.98 GiB RAM pressure hooks) |
+| **G5: `NativeMetal` A610 Bring-Up (`gta4l-gpu=5`)** | Hardware-accelerated Metal rendering into SpringBoard | Add `chip_id=0x06010000` (`gen=6`) in `NativeMetal/cpp/air-to-nir` + A610 PM4 emitter (`cpp/pm4-a610`, 132 KiB GMEM, no `CP_SET_AMBLE`, linear-first); pass all offline `NativeMetal` suites (`verify_schemas.py`, `run_cpp_tests.py`, `cargo test`, `verify_rust_cpp_e2e.py`, `run_air_tests.py`, `cffdump`); stage `arm64` `NativeAdrenoMetal.bundle` via `NGPUADD2` + 4K trust cache; pass compute/blit/3D golden tests, then render `backboardd`/SpringBoard onto linear `IOSurface` -> `IOMobileFramebufferLegacy` GOP |
+| **G6: Tuning, DCVS, UBWC 1.0 & Optional MDSS/DPU** | Performance, thermals, and tear-free presentation | Enable speed-bin-gated GPU OPP scaling (`320..980 MHz`) with TSENS thermal ceiling, UBWC 1.0 (`hbb=14`) for private render targets, persistent Format-v3 shader cache on Data, optional two-ring preemption, and (in a separate display track) SM6115 MDSS/DPU direct scanout + hardware VBLANK |
+
+---
+
+## 7. Open Questions Requiring Stage G0/G1 Closure (`[U]`)
+
+1. **Stock firmware inventory (SM-T505N & SM-T500):** Exact filenames, byte
+   sizes, and SHA-256 hashes of `a610_zap*` in `apnhlos` (`p42`) and whether
+   `a630_sqe.fw` exists in `super/vendor/firmware` or must be staged from
+   `linux-firmware` (`[U]`).
+2. **`adreno_smmu@0x059a0000` hardware capabilities & TZ policy:** Actual
+   `ID0`/`ID1`/`ID2` (SMR count, CB count, IAS/OAS bit widths) and whether EL1
+   has direct read/write access to global `adreno_smmu` registers on Samsung's
+   TZ/HYP build (`[U]`).
+3. **TZ PAS ID 13 (`a610_zap`) behavior:** Confirm `pas_init_image(13)`,
+   `pas_mem_setup(13, 0x55615000, 0x2000)`, and `pas_auth_and_reset(13)` succeed
+   with the SMCCC resume loop (noting `PAS_IS_SUPPORTED(4)` returned 0 for MPSS
+   even though PAS 4 worked) (`[U]`).
+4. **QFPROM speed bin & SMEM DRAM HBB:** Live `gpu_speed_bin` (`0x01b46006`)
+   and SMEM HBB values on SM-T505N and SM-T500 (confirming max legal OPP and
+   whether HBB stays 14) (`[U]`).
+5. **BIMC/DDR interconnect bandwidth:** Whether firmware/RPM defaults leave
+   sufficient GPU-to-DDR bandwidth or require explicit RPM-GLINK interconnect
+   votes (`[U]`).
+6. **`22H390` (and `21H461`) Metal & `IOGPUFamily` ABI:** Exact `IOAcceleratorES`
+   size/vtable/metaclass, userspace Metal bundle discovery path
+   (`/System/Library/Extensions/` vs `/Library/GPUBundles/`), `MTLCompiler`
+   emitted AIR bitcode version (2.7/2.6 vs 2.9), and Seatbelt/Launch-Constraint
+   requirements (`no-lc=1` vs signed bundle/trust-cache) (`[U]`).
+7. **Bundle binary footprint vs 80 MiB payload:** Stripped `arm64` size of
+   `NativeAdrenoMetal.bundle` (with static Mesa `ir3`/NIR compiler archives)
+   versus remaining headroom inside the 80 MiB FAT16 payload and 100,663,296 B
+   BOOT partition (`[U]`).
+
+---
+
+## 8. G1 Implementation (read-only probe, host-verified)
+
+| File | Role |
+| --- | --- |
+| `package/Gta4lGpuCore.{h,c}` | Portable core: register map from section 3, branch/GDSC/alpha-PLL/RCG decoders, read-access gates, QFPROM speed-bin and OPP table, SMMUv2 `ID0`/`ID1`/`ID2`/SMR/S2CR decoding, read-only SCM call builders |
+| `package/Gta4lGpuProbe.c` | Kernel G1 probe started from `bsd_init` when `gta4l-gpu=1`; one kernel thread, `GTA4L-GPU` log lines |
+| `scripts/build-gta4l-gpu.py` | Builds `build/gta4l-gpu/libGta4lGpu.a` from the `bsd_init.o` compile record (no-op bootstrap stub on the first pass) |
+| `patches/xnu/gta4l-gpu-probe.patch` | Calls `gta4l_gpu_probe_start()` right after the Wi-Fi W1 hook; last entry of `series`, `series-18` and `series-18-core` |
+| `scripts/test-gta4l-gpu.py`, `scripts/test-gta4l-gpu-core.c`, `scripts/test-gta4l-gpu-adapter.c` | Host tests (below) |
+
+The archive is listed in both `board.toml` archive plans and force-loaded by
+`gta4l_defconfig` and `gta4l_18_defconfig`. No shipped command line or default
+sets `gta4l-gpu`; `scripts/check-gta4l-payload.py` recognises `gta4l-gpu=1` as
+the `gpu-g1` diagnostic. Pass it with `--kernel-arg gta4l-gpu=1`.
+
+### 8.1 Probe order and access rules
+
+1. **GCC** (always clocked): each GPU branch (`0x36004`, `0x3600c`, `0x36018`,
+   `0x36040`, `0x36048`, `0x36100`, `0x71154`) and the vote registers
+   `0x79004`/`0x7900c` are read by mapping only the 4 KiB page that holds them.
+2. **QFPROM**: the word at `0x01b46004`. Bits `[5..12]` of its upper half are
+   the `gpu-speed-bin@6006` cell. The fuse is decoded to the Bengal bin,
+   `opp-supported-hw` mask and maximum OPP. An unknown fuse falls back to
+   `BIT(0)`, as the Linux driver does.
+3. **GPUCC** is read only if `gcc_gpu_cfg_ahb_clk` reports running
+   (`CLK_OFF` clear). A read behind a gated AHB interface clock can hang the
+   bus. When it is read, the probe logs both PLLs (decoded rate: PLL0
+   `1,200,000,000` Hz and PLL1 `639,999,999` Hz for the Linux
+   configurations), both GDSCs (CX `PWR_ON` from `GDS_HW_CTRL` because CX is
+   votable), both RCGs and all eleven branches.
+4. **`adreno_smmu`** is mapped only if CX GDSC is on and `gpu_cc_ahb`,
+   `gpu_cc_hlos1_vote_gpu_smmu`, `gcc_gpu_memnoc_gfx`, `gcc_gpu_snoc_dvm_gfx`
+   and `gcc_gpu_cfg_ahb` all report running. In that case it reads `sCR0`,
+   `ID0/1/2/7`, `sGFSR` and `sGFSYNR0`. It decodes the geometry and rejects
+   any layout larger than the 64 KiB window before reading SMR/S2CR or
+   context banks. It logs every SMR that matches stream 0 or 1
+   (`<&adreno_smmu 0 1>`) and the context bank it translates to, or CB0 if
+   no SMR matches.
+5. **Adreno core** (`RBBM_STATUS`, `RBBM_INT_0_STATUS`, `CP_HW_FAULT`,
+   `CP_SQE_INSTR_BASE`) is read only if both GDSCs and the core, iface,
+   mem_iface, alt_mem_iface, gmu and xo clocks report running.
+6. **TrustZone**: `IS_CALL_AVAIL(PIL, PAS_IS_SUPPORTED)`, then
+   `PAS_IS_SUPPORTED(13)` if that call is available. The SCM call builders
+   are byte-identical to the hardware-verified Wi-Fi W1 builders (checked by
+   the host test).
+
+A skipped block logs `need=0x…`, using the `GTA4L_GPU_NEED_*` bits in
+`Gta4lGpuCore.h`. The probe has exactly one MMIO accessor, and it only loads.
+It makes no GCC, GPUCC, GDSC, PLL, SMMU, RPM, PON, IMEM or TCSR write, loads
+no firmware and performs no PAS state change or reset. Every mapping uses
+`ml_io_map_unmappable(..., 7u)` and is unmapped before the thread exits.
+
+### 8.2 Host verification
+
+`python3 scripts/test-gta4l-gpu.py --require`:
+
+- Static rules: the single load-only MMIO accessor, five maps paired with
+  five unmaps, each gate before its window's map, no firmware/RPM/PAS
+  mutation symbols, default-off boot argument, the 17/18 series positions,
+  the defconfig and `board.toml` wiring.
+- `test-gta4l-gpu-core.c` (ASan/UBSan, `-pedantic`): 241 checks plus
+  200,000 fuzz rounds. Every decoded SMMU layout keeps CB and S2CR reads
+  inside the mapped window.
+- `test-gta4l-gpu-adapter.c` (ASan/UBSan): runs the real
+  `Gta4lGpuProbe.c` against simulated GCC/QFPROM/GPUCC/SMMU/KGSL windows for
+  five power states (argument absent, zero or unsupported; everything off;
+  GPUCC only; CX + SMMU clocks; fully powered). It checks that every window is
+  byte-identical after the probe, every map is unmapped, and no unpowered
+  window is mapped. Two mutants (an injected GPUCC store and a bypassed SMMU
+  gate) both fail the suite.
+
+The kernel objects build with the 17.7.11 `bsd_init.o` compile record
+(`-Weverything -Werror`). They import only symbols the Wi-Fi probe already
+uses on both profiles.
+
+### 8.3 What G1 does not settle yet
+
+Hardware results, the live speed-bin fuse, `adreno_smmu` IAS/OAS and SMR/CB
+counts, PAS 13 support and the boot-time power state of GPUCC are all `[U]`
+until an owner boot with `gta4l-gpu=1`. If the bootloader leaves
+`gcc_gpu_cfg_ahb_clk` or `GPU_CX_GDSC` off, G1 records only the GCC, QFPROM
+and TrustZone results. The SMMU ID registers then move to G2, after the power
+sequence in section 3.4. The SMEM DRAM highest-bank-bit read (UBWC) and the G0
+firmware inventory are not implemented.
+
+---
+
+## 9. G0 Inventory and the G2/G3 Rungs
+
+### 9.1 G0 read-only firmware inventory (SM-T505N, 2026-12-22) `[H]`
+
+Read in TWRP without writing to the tablet. `apnhlos` was already mounted by
+TWRP. The `vendor` logical partition (`dm-1`, ext4, 772,083,712 bytes) was
+copied to the flash host and read with `debugfs`, so nothing was mounted on the
+device. The files stay outside the tree.
+
+| File | Location | Bytes | SHA-256 |
+| --- | --- | ---: | --- |
+| `a630_sqe.fw` | `vendor` `/firmware/` (inode 1105, one 8-block extent) | 32,264 | `57eece0d8032b0ab2467d856c304ce22f502ae8d4b2f8169b9d1ca890ceb463c` |
+| `a610_zap.mdt` | `apnhlos` `/image/` | 6,860 | `f7674f763597b0d8a946a2ca3564135405834bcb6639a895d9250824d4316e0e` |
+| `a610_zap.b00` | `apnhlos` `/image/` | 148 | `422ed7993d7cd924ba3200b1acd18c120b0a40f4357b55362eddcbe4a0c8e019` |
+| `a610_zap.b01` | `apnhlos` `/image/` | 6,712 | `53d6b246fa7512ffbe7db30ddb868ba0532552f5a89e96804873fb7fff612373` |
+| `a610_zap.b02` | `apnhlos` `/image/` | 2,096 | `84c657996f3ec60a90d0c7223faad9b0700074fe00dc55596e0d3ba69b914d33` |
+
+- The SQE microcode version (`buf[0] & 0xfff` after the file header dword) is
+  `0x197`. That is at least `0x190`, so `CP_WHERE_AM_I` and the rptr shadow
+  are supported (`a6xx_ucode_check_version`). No `linux-firmware` copy is
+  needed.
+- `a610_zap.mdt` is `.b00` + `.b01` (ELF header/phdrs + hash segment) and is
+  the PAS metadata as is. The hardware-verified Wi-Fi MDT parser reports
+  three phdrs and one loadable segment (index 2, paddr `0x5000`, 0x830
+  bytes). The image is relocatable with span `0x1000`, so it loads at offset
+  0 of `pil_gpu_mem` `0x55615000` and `mem_setup(13, 0x55615000, 0x1000)`
+  applies.
+- The vendor partition also carries `a620/a650/a702` ZAP images and
+  `a650_gmu.bin`. They are not used.
+- SM-T500 hashes are still `[U]`. A mismatch fails closed at the pin check.
+
+### 9.2 Implementation
+
+| File | Role |
+| --- | --- |
+| `package/Gta4lGpuHw.{h,c}` | Step-program interpreter. G2 power-up and G3 `hw_init` programs as data. PM4 type-4/7 encoders and ring emitters (`CP_ME_INIT`, `CP_SET_SECURE_MODE`, `CP_WHERE_AM_I`, `CP_MEM_WRITE`, `CP_REG_TO_MEM`, `CACHE_FLUSH_TS`). SMMU SMR/CB selection. SMMU-aperture SCM encoding. Firmware pins. SQE version check |
+| `package/Gta4lGpuBringup.c` | Kernel G2/G3 rungs, entered from the G1 thread after the baseline for `gta4l-gpu=2/3` |
+| `scripts/test-gta4l-gpu-hw.c` | Interpreter, power-order model, `hw_init` table, PM4, SMMU/SCM/firmware tests. `--verify-dir DIR` checks the pins against stock files |
+| `scripts/test-gta4l-gpu-bringup.c` | The real rung against GCC/GPUCC, SMMU (stage-1 walker over the rung's own tables), TrustZone and CP models |
+
+**G2 power-up** (order from `gpucc-sm6115.c`, `gdsc.c`, `clk-alpha-pll.c`,
+`clk-branch.c`, `clk-rcg2.c` and the GMU-wrapper resume):
+
+1. GCC: `gcc_gpu_cfg_ahb`, the GPLL0 source votes, `memnoc_gfx`,
+   `snoc_dvm_gfx` and `bimc_gpu_axi`.
+2. Configure PLL0 (1,200 MHz) and PLL1 (640 MHz). A running PLL is skipped.
+3. CBCR wakeup/sleep and GX retention settings.
+4. CX GDSC: `gdsc_init` waits, collapse clear, `GDS_HW_CTRL` `PWR_ON`.
+5. CX clocks, with the GMU RCG set to 200 MHz from GPLL0/3.
+6. GX GDSC: BCR pulse, clamp release, collapse clear, `PWR_ON`.
+7. PLL1 enable (bypass, 5 µs, reset release, lock, output).
+8. gfx3d RCG at 320 MHz (PLL1 aux/2), then the GX/CX gfx3d branches.
+
+Every poll is bounded. A failure logs the step name and the last value read.
+The GPU is then checked with a `CP_SCRATCH(7)` round trip.
+
+**G2 SMMU:**
+
+- Stop on `sCR0.CLIENTPD`, a missing stage-1 or 4 KiB capability, or OAS
+  below 36 bits. `sCR0` is never written.
+- Reuse an existing GPU SMR (stream 0, mask 1), otherwise take the first
+  free one. Use context bank 0, unless another stream already uses it.
+- Build the stage-1 tables with the Wi-Fi W4 builder over one contiguous
+  256 KiB pool at IOVA `0xa0000000` (inside the 4 GiB A610 VA). The bank
+  is programmed with the hardware-verified W4 register order and values,
+  followed by TLBIASID, sync and readback.
+- Call `QCOM_SCM_MP_CP_SMMU_APERTURE_ID` for bank 0 when TrustZone offers it.
+
+**G3:**
+
+1. Read `a630_sqe.fw` through GPT → `super` → LP metadata → `vendor` →
+   ext4, check its pin, and copy it minus the header dword.
+2. Run the static A610 `hw_init` program: GBIF halts, TSB, 12×
+   `ADDR_MODE_CNTL`, GMU-wrapper CGC plus `a612_hwcg` plus
+   `RBBM_CLOCK_CNTL=0xaaa8aa82` (skipped when already set), GBIF QSB, QoS,
+   UCHE trap/write/GMEM ranges, ROQ, memory pool, primFIFO, UBWC 1.0
+   `hbb=14` (`0xb`/`0xa00000`), hang detect `0x4003ffff`, `a630_protect`
+   and the interrupt mask.
+3. Program the SQE and ring bases and `RB_CNTL=0x0800020c` (no-update plus
+   the WHERE_AM_I shadow), start the SQE and send `CP_ME_INIT`. The rung
+   then waits for idle (rptr = wptr, RBBM idle except the CX AHB master, no
+   hang).
+4. ZAP: GPT → `apnhlos` FAT16, read the pinned `.mdt` into contiguous PAS
+   metadata, `init_image(13)` and `mem_setup(13, 0x55615000, 0x1000)`. Load
+   the pinned `.b02` into the cacheable-mapped carveout, clean it to PoC and
+   call `auth_and_reset(13)`. Then `CP_SET_SECURE_MODE(0)`. Without the PAS
+   information call, the rung falls back to the Linux direct
+   `RBBM_SECVID_TRUST_CNTL=0`.
+5. Two fenced submissions, each with `CP_MEM_WRITE`, a `CP_REG_TO_MEM` of
+   `CP_SCRATCH(7)` and `CACHE_FLUSH_TS`. The rung polls each fence and
+   checks both values through the CPU after invalidating its cache.
+
+Each failure stops the rung with a status dump: RBBM/CP status, rptr/wptr,
+`sGFSR` and the CB0 FSR/FAR/FSYNR0. The GPU, its buffers and the SMMU bank
+are left in place for the rest of the boot. No IRQ handler is installed;
+completion is polled.
+
+### 9.3 Host verification
+
+`python3 scripts/test-gta4l-gpu.py --require` now also runs:
+
+- **`test-gta4l-gpu-hw.c`** (37,980 checks). The power program runs against
+  a GCC/GPUCC model that rejects any GPUCC access with the GPU AHB off, CX
+  clocks before the CX GDSC, GX before CX, GX with the clamp or reset
+  asserted or without a reset pulse, a PLL leaving bypass after reset,
+  output before lock, gfx3d switched to a stopped PLL, and branches enabled
+  before their RCG. The final tree decodes to PLL1 639,999,999 Hz, gfx3d
+  ~320 MHz and GMU 200 MHz. The `hw_init` table is compared register by
+  register with independently written Linux values. The PM4 parity is
+  checked against a brute-force reference.
+- **`test-gta4l-gpu-bringup.c`** (119 checks, six scenarios):
+  - Full G3. Every packet is parity-checked and executed through the
+    rung's real page tables. The PAS calls carry the exact metadata and
+    carveout arguments, and memory writes are dropped until the secure-mode
+    exit.
+  - G2 only.
+  - GX stuck: no KGSL or SMMU access.
+  - `CLIENTPD`: no SMMU write.
+  - SQE pin mismatch: no `hw_init`.
+  - Dead CP: idle timeout and dump.
+  - No PAS information: direct trust release.
+  - PAS authentication refused: no submission.
+  - Mutants that drop the secure-mode exit or corrupt the opcode parity
+    both fail the suite.
+- `GTA4L_GPU_FIRMWARE_DIR=<stock dir>` verifies the three pins against the
+  inventoried files.
+
+The four objects build with the 17.7.11 kernel compile record
+(`-Weverything -Werror`). All their imports resolve in the kernel link
+archive or in the force-loaded Wi-Fi and eMMC archives.
+
+Not covered by host tests: the VDDCX corner (G2 relies on the boot-time CX
+level for 320 MHz/`low_svs`; an RPM vote shares the Wi-Fi RPM-GLINK channel
+and is deferred), BIMC/DDR bandwidth votes, GPU IRQs, GPU power-down, OPP
+scaling, and every userspace layer (section 6 G4–G6).
+
+
+### 9.4 G3b: the 2D engine (`gta4l-gpu=4`)
+
+`gta4l-gpu=4` runs G3, then renders with the A6xx 2D engine
+(`gta4l_gpu_emit_2d_init()` / `gta4l_gpu_emit_2d_fill()` in
+`Gta4lGpuHw.c`). The sequence follows the pinned Mesa `85fda3b36405` turnip
+`r2d_*` and gallium `fd6_blitter.cc` clear path, with the A610 values from
+`freedreno_devices.py`:
+
+1. Static state: the raw magic registers and `RB_DBG_ECO_CNTL=0x04100000`,
+   `RB_RBP_CNTL=1`.
+2. Per fill:
+   1. CCU clean/invalidate events.
+   2. `CP_SET_MARKER(RM6_BLIT2DSCALE)`.
+   3. WFI, then `RB_CCU_CNTL=0x01000001` (sysmem: fast clear off, color CCU at
+      `0x2000` after the one 8 KiB depth cache).
+   4. `GRAS_A2D_DEST_TL/BR`, `RB_A2D_CLEAR_COLOR_DW0..3`, and
+      `RB_A2D_BLT_CNTL`/`GRAS_A2D_BLT_CNTL=0x00f03080` (mask 0xf,
+      `FMT6_8_8_8_8_UNORM`, `R2D_UNORM8`, solid color).
+   5. `SP_A2D_OUTPUT_INFO=0xf180` and `RB_A2D_PIXEL_CNTL=0`.
+   6. Linear BGRA8 destination (`0x430`, WXYZ swap) with zeroed flag
+      buffers.
+   7. `CP_BLIT(BLIT_OP_SCALE)`, WFI, `PC_CCU_FLUSH_COLOR_TS`, WFI.
+
+The rung fills a 128×128 surface in the pool with `(0x20,0x40,0x80)`, then
+fills the inner 64×64 square at (32,16) with `(0xff,0,0)`. The CPU checks
+every pixel after invalidating its cache. It then fills a 256×64 rectangle
+at (472,60) directly in the GOP framebuffer. The first 1 MiB of
+`0x5c000000` is mapped at IOVA `0xa0100000` before the bank is enabled, and
+the CPU reads the rectangle back through an uncached mapping.
+
+The host CP model runs type-4 register writes and a 2D engine that buffers
+pixels in a model CCU until `PC_CCU_FLUSH_COLOR_TS`. It rejects a blit
+without the sysmem CCU value, the 2D marker, the A610 blit/output/destination
+values or `RB_DBG_ECO_CNTL`.
+
+---
+
+## 10. Hardware Runs (SM-T505N, iPadOS 18.7.12 22H390)
+
+Each image is written once to BOOT only, with full readback and with RECOVERY,
+EFS, sec_efs, the userdata manifest and both vroots verified unchanged. It is
+booted through `twrp reboot` and returns to TWRP after `gta4l-usb-return=600`.
+The `GTA4L-GPU` lines are read from the eMMC log window
+(`scripts/pull-gta4l-log.sh`). Command line additions: `gta4l-log=1
+gta4l-buttons-log=1 gta4l-usb-return=600 gta4l-gpu=3`. No Wi-Fi rung was
+enabled.
+
+### 10.1 `gpu1` — BOOT `135e4367…`, kernel `4f7f8b80…` (AMFI copy `c7463d70…`), payload `3c388d2c…`
+
+Preflight: 17/17 gates, including `test-gta4l-gpu.py`. iPadOS came up
+(Apple USB at 188 s) and the tablet returned to TWRP at 665 s.
+
+- **G1 baseline `[H]`:**
+  - The bootloader leaves the GPU off. Both GDSCs are collapsed (GDSCR
+    `00222001`, clamp asserted) and PLL0/PLL1 are unconfigured (mode/L 0).
+    Both RCGs run from XO.
+  - `gcc_gpu_cfg_ahb` runs (`00000009`), so GPUCC was readable. The SMMU
+    (`need=0x7c`) and core (`need=0xfac`) reads were skipped.
+  - Several branches are enabled but report `CLK_OFF`: GCC `memnoc_gfx`
+    `80004221` and GPUCC `ahb`/`cxo`/`gx_cxo` `80000001`.
+- **Speed bin `[H]`:** QFPROM word `0x19010000` gives fuse 200, Bengal bin 2,
+  `opp-supported-hw` 0x4, 7 OPPs, maximum 950 MHz.
+- **TrustZone `[H]`:** the PIL `PAS_IS_SUPPORTED` information call is
+  available, and `PAS_IS_SUPPORTED(13)` returns 0. The MPSS query gives the
+  same answer, yet MPSS boots through PAS, so G3 does not treat this as
+  unsupported.
+- **G2 `[H]`:** the power program stopped at step 7, the
+  `gcc-gpu-snoc-dvm-gfx-on` poll, with the branch still `80000001` after
+  enable. No KGSL or SMMU register was touched and the boot continued
+  normally.
+  - Cause: with `GPU_CX_GDSC` collapsed, the GCC GPU NoC/BIMC branches do
+    not leave `CLK_OFF` (see the baseline above). Linux powers the GDSCs
+    before enabling these clocks.
+  - Fix: the GCC `memnoc_gfx`/`snoc_dvm_gfx`/`bimc_gpu_axi` enables now
+    follow `cx-gdsc-on`. Both host models enforce the same rule, so the old
+    order fails the suite.
+
+### 10.2 `gpu2` — BOOT `b98b74c0…`, kernel `ea18aa41…` (AMFI copy `e933dd7a…`), payload `448de7d2…`
+
+Preflight: 17/17 gates. The SSH session dropped while issuing `twrp reboot`,
+but the reboot ran: iPadOS came up and the tablet auto-returned to TWRP.
+
+- **G2 passed on hardware `[H]`:**
+  - All 68 power steps: CX `GDS_HW_CTRL` `80001fe0`, GX GDSCR `f8282000`,
+    PLL1 mode `c0000007`, gfx3d CFG `0x303` (320 MHz).
+  - `RBBM_STATUS` `00000001`, and the `CP_SCRATCH(7)` round trip matches.
+- **`adreno_smmu` `[H]`:**
+  - `sCR0` `002f0406` (CLIENTPD clear); 4 SMRs and 5 context banks.
+  - IAS/OAS 36 bits, UBS 48 bits, stage-1 with 4 KiB tables, no EXIDS.
+  - SMR 0/CB0 programmed and read back (TCR `0080351c`, TCR2 `00038011`,
+    SCTLR `00000067`).
+  - TrustZone accepted `CP_SMMU_APERTURE(0)` (status 0, result 0).
+- **G3 `[H]`:**
+  - The eMMC driver was ready after 2.75 s. `super` was found through the
+    GPT, and `a630_sqe.fw` read from vendor matched its pin (version
+    `0x197`).
+  - The 141-step `hw_init` passed with no out-of-window access, and the SQE
+    and ring were programmed.
+  - `CP_ME_INIT` then did not complete: `RBBM_STATUS` `00800005`, `INT_0`
+    `00800200` (hang detect + CP hardware error), `CP_INTERRUPT_STATUS`
+    `00000080`.
+  - CB0 reported `FSR` `00000408` (permission fault, AArch64 format),
+    `FAR` `0xa0008000` (the SQE base) and `FSYNR0` `00000043` (level-3
+    **instruction** fetch).
+  - Cause: the CP fetches the SQE microcode as instruction accesses, and the
+    shared W4 table builder marks every leaf PXN/UXN.
+  - Fix: `gta4l_gpu_smmu_allow_exec()` clears XN on the GPU pool's leaves
+    (Linux `io-pgtable-arm` sets XN only for `IOMMU_NOEXEC`). The host SMMU
+    walker now faults instruction fetches on XN pages.
+
+### 10.3 `gpu3` — BOOT `d14358fc…`, kernel `0475f26a…` (AMFI copy `71539bde…`), payload `6121f7e9…`
+
+Preflight: 17/17 gates, with `gta4l-usb-return=150`. iPadOS came up at
+189 s and the tablet was back in TWRP at 222 s.
+
+- **G2:** passed again with the same values `[H]`.
+- **`CP_ME_INIT` completed `[H]`:** idle after 1 ms, rptr = wptr = 12. The
+  SQE now runs from the executable pool.
+- **The WHERE_AM_I rptr shadow read 0 `[H]`.** `gpu4` shows the shadow
+  updating before the ZAP exit, so this was caused by the SQE fault below,
+  not by secure mode.
+- **Second SMMU fault `[H]`:** CB0 `FSR` `00000408`, `FAR` `0xa000a260`
+  (inside the SQE), `FSYNR0` `00000063`, a level-3 **privileged** instruction
+  fetch.
+  - Cause: under stage-1 rules, memory writable at EL0 is implicitly PXN, and
+    the W4 leaves set `AP[1]` (EL0 read/write).
+  - Fix: `gta4l_gpu_smmu_set_readonly()` sets `AP[2]` on the SQE pages, as
+    Linux maps the `MSM_BO_GPU_READONLY` microcode BO.
+- **ZAP `[H]`:** stopped at the `apnhlos` mount with status 3 (`BOUNDS`).
+  - Cause: the stock FAT16 boot sector claims more sectors than the GPT
+    partition holds. The Wi-Fi W3 BDF path handles the same partition.
+  - Fix: mount with the FAT-claimed size from
+    `gta4l_gpu_fat_mount_bytes()`, with every read bounded to the partition
+    end.
+- **Host models now enforce both rules:** privileged SQE fetches fault on
+  XN or EL0-writable leaves, and the eMMC stub serves an over-claiming
+  `apnhlos` boot sector while counting any read past the partition.
+
+### 10.4 `gpu4` — BOOT `04e6087b…`, kernel `1ec16894…` (AMFI copy `984c37b2…`), payload `623f4420…`: **G3 passed**
+
+Preflight: 17/17 gates. iPadOS came up at 190 s and the tablet was back in
+TWRP at 222 s. G2 was unchanged. Every G3 step passed on hardware `[H]`:
+
+- **SQE and CP:** SQE `0x197` pinned and run from read-only executable
+  pages. The 141-step `hw_init` passed. `CP_ME_INIT` went idle after 1 ms
+  with rptr = shadow = 12.
+- **`apnhlos`:** GPT partition 100,663,296 B; the FAT claims 188,743,680 B
+  and is mounted with reads bounded to the partition.
+- **ZAP:** `a610_zap.mdt` (6,860 B) and `.b02` (2,096 B) matched their pins.
+  `PAS_INIT_IMAGE(13)`, `PAS_MEM_SETUP(13, 0x55615000, 0x1000)` and
+  `PAS_AUTH_AND_RESET(13)` all returned status 0, result 0, even though
+  `PAS_IS_SUPPORTED(13)` answers 0. `CP_SET_SECURE_MODE(0)` went idle after
+  1 ms (rptr = 17).
+- **Fenced submissions:** two submissions each completed in 1 ms through
+  adreno_smmu CB0. `CP_MEM_WRITE` wrote `c0ffee01`/`c0ffee02`, and
+  `CP_REG_TO_MEM` copied `CP_SCRATCH(7)` = `47544134`. The CPU read both back
+  after invalidating its cache.
+- **Final state:** `RBBM_STATUS` `00000001`, `INT_0` 0, `CP_HW_FAULT` 0,
+  `sGFSR` 0, CB0 `FSR` `00000400` (format field only, no fault), rptr = wptr
+  = 49. The boot continued to iPadOS normally.
+
+The source state behind this image is recorded outside the tree as a single
+SHA-256 over `git rev-parse HEAD`, `git diff` and the untracked GPU files.
+
+
+### 10.5 `gpu5` — BOOT `f1a0a393…`, kernel `f1be6371…` (AMFI copy `5ca7b1fe…`), payload `39105b2e…`: **G3b rendered**
+
+`gta4l-gpu=4`, preflight 17/17 gates. The tablet returned to TWRP at 220 s.
+The 5-second USB poll did not catch the Apple device window this time, but
+the return timing matches the earlier runs. G1 to G3 repeated the `gpu4`
+results. G3b on hardware `[H]`:
+
+- **Off-screen surface:** the 128×128 BGRA8 surface held exactly 12,288
+  pixels of `ff204080` and 4,096 of `ffff0000` (the inner 64×64 square at
+  32,16), with 0 wrong pixels. The fill fence completed in 1 ms.
+- **GOP framebuffer:** the 256×64 rectangle at (472,60) read back as
+  `ff3090ff` in all 16,384 pixels, and the pixel above it was untouched
+  (`ff000000`). The fence completed in 1 ms.
+- **Final state:** `RBBM_STATUS` `00000001`, no interrupt, no CP hardware
+  fault, `sGFSR` 0, CB0 `FSR` `00000400` (no fault), rptr = wptr = 249.
+
+This meets the porting record's first rendering milestone: the A610
+renders a known image through the CP, the 2D engine, the CCU and
+adreno_smmu, and the CPU checks it pixel by pixel.
+
+### 10.6 `gpu6` — BOOT `52308fdf…`, kernel `624afc32…` (AMFI copy `57389ebd…`), payload `4d23fc9d…`: **G4a service published**
+
+`gta4l-gpu=5`, preflight 17/17 gates. BOOT was the only partition written;
+EFS, sec_efs and RECOVERY matched before and after, and the post-write full
+p69 hash was `820ebbb8…`. The tablet left TWRP at 2 s, showed the Apple
+device at 189 s and returned to TWRP at 215 s `[H]`:
+
+- G1 to G3b repeated the `gpu5` results. The surface had 0 wrong pixels, and
+  the GOP rectangle was `ff3090ff` with 0 wrong pixels. The owner saw the
+  blue 256×64 rectangle above the Apple logo on the panel. That is the first
+  GPU-rendered output seen on the display, not only read back.
+- `g4 service Gta4lGpu registered`, `g4 service ready=1 published=1`, and
+  `g5 done ok=1 bad=0`. Final state: `RBBM_STATUS` `00000001`, no interrupt
+  or CP fault, `sGFSR` 0, CB0 `FSR` `00000400` (no fault), rptr = wptr = 249.
+- Publishing the service did not change the boot: the OS reached userspace
+  and the timed USB return worked as before.
+
+After this run, the G4a user client was restricted to administrator (root)
+tasks (`clientHasPrivilege(kIOClientPrivilegeAdministrator)`). Submitted PM4
+runs in the one shared GPU address space, which includes the ring, the
+memptrs and the GOP.
+
+## 11. Userspace GPU path: NativeMetal only
+
+The owner chose the **NativeMetal** architecture for all userspace GPU
+work (2026-12-22). UniXNU's LLM-Docs index (`90f1a31`) calls it the active
+mainline: native Metal → Adreno, with no metal2vulkan, Vulkan/Turnip or
+libLLVM. It marks `m2v` (metal2vulkan + Turnip + AdrenoMetal) as deprecated,
+not for new ports. This port therefore does not use AdrenoMetal, Turnip or
+metal2vulkan. That includes the older a6xx Turnip-based trees: OnePlus 6T
+`johnpanos/NativeMetal` `fajita-a630`, IOS-26-Hot (A640), and nabu (A640).
+Those trees remain hardware references only, for A6xx register and packet
+behaviour.
+
+**Gap analysis, NativeMetal `main` (`7b8620c`) against gta4l** `[S]`:
+
+| Layer | NativeMetal today | gta4l needs |
+| --- | --- | --- |
+| Kernel ABI | `UniXNU/Adreno740`: `AGXAccelerator` (`IOAcceleratorES`, open type `0x4147`, tunnel selector 0, magic `0x4e544e4c`), NativeAdrenoABI v2 up to Method 21 `SubmitManifestFlex` | The same ABI from a GMU-less A610 backend over the hardware-verified G2/G3 sequences (power, adreno_smmu, SQE, ZAP, hw_init, ring, fences). `xVanTuring/Adreno610` (`3ef7068`) adds an A6xx generation (`setGeneration(6)`) to Adreno740's ring, CP init and IRQ decode; this is a host-tested starting point. |
+| PM4 emitter | `cpp/pm4-a740` | A6xx gen1 emitter (A610: 1 CCU, 128 KiB GMEM, no `CP_SET_AMBLE`, no BV/BR split, no APRIV), using the same pinned Mesa `a6xx.xml.h` / `fd6_pack.h` |
+| Compiler | `cpp/air-to-nir` (AIR 2.9 → NIR → IR3) | IR3 for `chip_id 0x06010000` (gen 6), and AIR as emitted by the 22H390 `MTLCompiler` |
+| Frontend | `objc/NativeAdrenoMetalV2`: `IOGPUMetalDevice` subclass, macOS 27 / iOS 27 arm64e, PAC boundary | iPadOS 18.7.12 (22H390) arm64 (no PAC). Requires the `IOGPUMetalDevice` contract and private SPI of that OS. |
+| Delivery | `NativeAdrenoMetal.bundle` through the NGPUADD2 addon, `gpu-addon=1`, owner trust | The same: the existing `zzy-native-gpu-addon-mount.patch` `addons/` → `/System/Library/Extensions` mount, 4 KiB-signed, CDHashes appended to the 22H390 trust bundle |
+
+The board-specific G4a user client (`Gta4lGpu`, section 9) stays a
+diagnostic rung. The NativeMetal kernel interface replaces it, and its
+userspace probe (G4b) was not flashed.
+
+**Scope:** iPadOS 18.7.12 (22H390) only. iPadOS 17.7.11 gets this later
+through a static backport; no 17 inputs are produced now (owner,
+2026-12-22).
+
+### 11.1 Kernel reference: a GMU-less A610 already runs NativeAdreno
+
+`xVanTuring/UniXNU-tb128fu` (`a9c3863`, Lenovo TB128FU, SM6225, A610 v2
+`0x06010001`, no GMU, iPadOS 17.7.11) builds **Adreno610** `[S]`. Adreno610
+is the `tb128fu` branch of `xVanTuring/Adreno610`, pinned at `43848231`: a
+GMU-less a6xx build of Adreno740's NativeAdreno (`scripts/build-adreno610.py`).
+It links only the GPU half: context, SMMU context/memory, memory, CPU, VM,
+ring, submit, timer, user client, publish, CP init and IRQ. It also uses the
+ArmSmmu4K fork `b464afc9` and AdrenoPM4. Its board probe
+(`package/GpuProbe.cpp`, stage 7) makes these calls in order:
+
+1. `NativeAdrenoGpuContextBringup(smmu, 0x10000, bank 0, asid, slot 0/SID 0,
+   slot 1/SID 1)`. ArmSmmu4K claims context bank 0 and the five kernel
+   buffers: SQE, ring, memptrs, power-up list and scratch
+   (`NativeAdrenoGpuContextBuffers`).
+2. Board hw_init. The SQE goes into NativeAdreno's buffer, then
+   `NativeAdrenoRing` attaches and `NativeAdrenoCpInit` runs generation 6:
+   `CP_ME_INIT` alone, `A6XX_INT_MASK` `0x03d0e242`, the fence as
+   `CACHE_FLUSH_TS`.
+3. ZAP and `CP_SET_SECURE_MODE(0)` through the ring, then
+   `NativeAdrenoTimer`.
+4. The staged `AGXAccelerator` static initializer, then
+   `native_adreno_publish(vm, submit, ring, clock, timer, device_info, …)`.
+   Device info: chip `0x06010001`, GMEM `0x21000` at `0x1000000`, UCHE trap
+   `0x1fffffffff000`, client IOVA window `0x20000000`+`0x60000000`, highest
+   bank bit 14, client-chosen IOVAs.
+
+Its README reports the A610 powered, the SMMU context, ZAP, CP and
+interrupt up, NativeAdreno published, and the user-client self test passing
+on hardware. Its userspace was the m2v stack, which this port does not
+reuse.
+
+### 11.2 Plan for the 22H390 NativeMetal kernel rung (`gta4l-gpu=6`)
+
+| Step | Work | Exit |
+| --- | --- | --- |
+| N1a | Fetch Adreno610 `43848231`, the ArmSmmu4K fork `b464afc9` and AdrenoPM4 `282606b5` as pinned inputs. Build the GPU half with the `bsd_init`/`IOPlatformExpert` recipes, plus the staged `AGXAccelerator` against the recorded **22H390** `IOAcceleratorES` bindings (`gpu-original-bindings.S/.json`). | Archive builds; every `NativeAdreno`/`ArmSmmu4K`/`AdrenoPM4` symbol resolves; ABI check against the 0x88-byte, 168-slot base |
+| N1b | `gta4l-gpu=6`: G1, the verified G2 power, then steps 1–4 of 11.1 with gta4l's inputs: adreno_smmu `0x059a0000`, SID 0 mask 1 → slots 0/1, the verified A610 `hwinit_steps`, the pinned `a630_sqe.fw`, the ZAP through TZ PAS 13, and chip `0x06010000` (v1, GMEM 132 KiB). | Host model passes; on hardware `AGXAccelerator` is published and a NativeAdreno IB completes |
+| N2 | NativeMetal userspace for A610 (gen 6) on 22H390 arm64: the PM4 emitter, IR3 for gen 6, and the frontend's `_MTLDevice` discovery contract on iPadOS 18 | Offline NativeMetal suites, then device discovery and a known image |
+
+### 10.7 `gpu7` — BOOT `352d3089…`, kernel `c219a9c4…` (AMFI copy `89ccfb9b…`), payload `bdd5dc44…`: **NativeAdreno runs the A610**
+
+`gta4l-gpu=6`, preflight 17/17 gates. BOOT was the only partition written;
+EFS, sec_efs and RECOVERY matched, and the post-write full p69 hash was
+`aa2adc3d…`. The tablet left TWRP at 2 s and returned at 216 s `[H]`.
+
+Linking `libGta4lNativeAdreno.a` moved `__TEXT_EXEC` up by 0x4000. The
+22H390 panic-screen cave moved with it, from `0xfffffff0074ca04c` to
+`0xfffffff0074ce04c` (the same 0xfb5-byte zero run), and the 18 profile
+`entry_probe_panic_cave` was updated. The first gpu7 payload build had
+stopped on the old address, before any flash.
+
+| Step | Result |
+| --- | --- |
+| G1 + G2 power | Same as `gpu4`–`gpu6`. SQE read from vendor and pin OK (`0x197`, WHERE_AM_I). |
+| NativeAdreno context | `NativeAdrenoGpuContextBringup` status 0: ArmSmmu4K took CB0 (OAS 36) with a 128 MiB BO pool. CB0 `ACTLR` `3 → 1` (CPRE off), TLB sync 0. Kernel buffers: SQE `0x100000` (`0x13000`), ring `0x200000` (32 KiB), memptrs `0x300000`, power-up list `0x301000`, scratch `0x302000`. |
+| hw_init | gta4l's 141-step program, 0 failed, 0 bad accesses; GMEM then moved to 16 MiB. |
+| CP | Generation-6 `CP_ME_INIT` fence 1 seen. The `CP_MEM_WRITE` scratch read back `a6100c0d`. `RBBM_STATUS` `00000001`, rptr = wptr = 27, no CP or SMMU fault. |
+| ZAP | PAS 13 init, mem_setup and auth all ok. `CP_SET_SECURE_MODE(0)` through the NativeAdreno ring completed. |
+| Publish | `NativeAdrenoSubmit` and the CP timer attached; `native_adreno_publish` 0; the service is published. |
+| User-client self test | Round 1: 4/4 dwords, 18/18 steps. Round 2: 4/4, 18/18. The second round shows the client slot and IOVAs are reused after `clientClose`. Final rptr = wptr = 70, no fault. |
+
+This is the NativeAdrenoABI v2 kernel path NativeMetal's
+`backend-xnu-adreno` uses (open type `0x4147`, BO alloc/map, CPU views,
+submit, fence wait, timestamp), running on gta4l under 22H390. What remains
+before Metal: the GPU interrupt (fences poll at 20 µs today), registering
+the staged `AGXAccelerator` (already linked, its initializer outside
+`__mod_init_func`) once the bundle exists, and the NativeMetal userspace
+(section 11, N2).
+
+### 10.8 `gpu8` — BOOT `87c1dd85…`, kernel `5a329743…` (AMFI copy `3a774160…`), payload `b7f9c9d1…`: **SPI 177 interrupt-driven fences**
+
+`gta4l-gpu=6`, preflight 17/17 gates. BOOT was the only partition written;
+EFS, sec_efs, RECOVERY, the userdata manifest and both vroots matched
+before and after, and the post-write full p69 hash was `1d180058…`. The
+tablet left TWRP at 2 s and returned at 218 s (log generation 241: 264
+blocks, 180,945 B, 0 missing, 0 torn) `[H]`.
+
+`package/Gta4lGpuNative.cpp` attaches the stock `kgsl_3d0_irq` line
+(SPI 177, level-high, INTID 209) via `armcpu_spi_attach` after
+`CP_SET_SECURE_MODE(0)`. The handler clears `RBBM_INT_0_STATUS` via
+`RBBM_INT_CLEAR_CMD`, guards against repeating non-timestamp error storms
+(>100,000 repeats masks `RBBM_INT_0_MASK`), and wakes fence waiters with
+`thread_wakeup`. `naIdle` sleeps up to 100 µs on that event when
+interrupts/preemption allow, falling back to 20 µs spin before attach
+(`gta4l-gpu-irq=0` forces polled fences).
+
+- **IRQ attach & probe:** `irq attach=0x0 readback=a002 router=0 count=1->2
+  seen=00100000 masked=0 fence=1 int0=00000000 sleeps=1`. The pending
+  `CACHE_FLUSH_TS` (bit 20, `0x00100000`) fired IRQ #1 on attach and
+  cleared cleanly; the `CP_NOP` fence fired IRQ #2 and woke the sleeper.
+- **User-client self test:**
+  - Round 1: `matched=4/4 steps=18/18 first-error=0x0 irqs=3 sleeps=2
+    spins=3` (all 3 spins were pre-attach; 0 post-attach spins).
+  - Round 2: `matched=4/4 steps=18/18 first-error=0x0 irqs=4 sleeps=2
+    spins=3`.
+- **Final state:** `rbbm-status=00000001 rptr=78 wptr=78 hw-fault=00000000
+  cp-int=00000000 int0=00000000 cb0-fsr=00000400`, `native done ok=1`.
+
+The NativeAdreno kernel rung (power, ArmSmmu4K CB0, A610 `hw_init`, gen-6
+CP, ZAP/secure exit, SPI 177 IRQ-driven fences, NativeAdrenoABI v2 publish
+and user-client self test) is now complete on hardware; only registering
+the staged `AGXAccelerator` (held until the NativeMetal bundle is built)
+and N2 userspace remain.
+
+### 11.3 N2 inventory: NativeMetal userspace for A610 on 22H390 `[S]`
+
+Sources: NativeMetal `main` `7b8620c`, upstream UniXNU `main` `484b8a6`
+(`scripts/build-native-metal-plugin.py`, 1,199 lines, targets `macos27`
+and `ios27`, both arm64e), and the sheng board's `gpu_backend = "native"`.
+
+| Piece | Size | A610 / 22H390 work |
+| --- | --- | --- |
+| `objc/NativeAdrenoMetalV2` | 48.6k lines ObjC++ | On iOS the principal class is a `_MTLDevice` subclass entered through `initWithAcceleratorPort:`, backed by a dynamically built device class (`nm_v2_metal_device_class`). This is the same discovery contract the iPadOS 17 AdrenoMetal plugin used (`IOAcceleratorES` → `MetalPluginName` → bundle → principal class). Port it to the 22H390 `_MTLDevice`/`IOGPU` private SPI, built as arm64 without the PAC boundary. |
+| `cpp/air-to-nir` | AIR → Mesa NIR → IR3 | Chip-parametric through Mesa `fd_dev_info` (`nm_air_compiler_create` today accepts only the A740 and A750). Allow `0x06010000` (A610, gen 6), audit the A7xx-only options (preamble constants, SALU, scalar ALU), and check AIR as the 22H390 `MTLCompiler` emits it. |
+| `cpp/pm4-a740` | 26.6k lines C++ | The A740 emitter: GMEM/binning, sysmem 3D, descriptors, UBWC 4.0 and the IB writer. Needs an A6xx gen-1 backend: one CCU, 132 KiB GMEM, no BV/BR, no `CP_SET_AMBLE`, UBWC 1.0, a6xx register variants from the same pinned Mesa `a6xx.xml.h`. Linear/sysmem first, GMEM later. |
+| `rust/metal-plan`, `backend-xnu-adreno` | Rust | Planner and the NativeAdrenoABI v2 backend, whose kernel side runs on gta4l (10.7). Check the chip and limit tables. |
+| Build | upstream `build-native-metal-plugin.py` | Add an `ios18` target: `arm64-apple-ios18.0`, Rust `aarch64-apple-ios`, Mesa compiler archives for that triple, the iPhoneOS SDK (Xcode 27.1 on the build Mac), 4 KiB signing. The build Mac now has Rust 1.100.1 with `aarch64-apple-ios` and a venv with mako/pyyaml (2026-12-22). |
+
+### 11.4 A610 buffer blits and segment synchronization
+
+NativeMetal component work started from `7b8620cbd28a257d87d67d1ce3298dd4ad7f8911`.
+The pinned Mesa register reference is `85fda3b36405bcaea8bffc64aa4f2651dc90770d`.
+The gpu8 kernel and its interrupt handler were already validated on 22H390
+in section 10.8.
+
+- NativeAdreno's gen-6 framed ring writes the IBs between UCHE/CCU
+  invalidation at entry and a kernel-owned `CP_EVENT_WRITE(CACHE_FLUSH_TS |
+  IRQ)` at exit. The exit event writes the fence page observed by the
+  waiter. Its opcode is also 0x46 on gen 7, with a different payload.
+- The initial emitter draft reused the A740 prologue and post-barriers.
+  Its event translation needed a writable GPU sequence-number address,
+  but the A610 FFI configuration disabled the VSC buffer used for that
+  address. The A740 prologue also programs generation-specific registers.
+- The A610 path accepts aligned linear buffer fill and non-overlapping
+  copy, plus barriers and NOPs. It uses `CP_MEM_WRITE` and
+  `CP_MEM_TO_MEM` and checks each span against the batch's buffer
+  references. It drains CP writes with `CP_WAIT_MEM_WRITES` before a
+  dependent operation and before an IB ends with outstanding writes.
+  This covers both an IB split within one kernel submission and the final
+  return to the kernel ring. It requires one reserved dword per segment
+  for the drain. Each segment retains the BO references it uses.
+- Shader dispatch and raster commands return unsupported until the
+  generation-specific pipeline and cache ownership are implemented.
+  Timestamped userspace cache events, when needed for those operations,
+  require a mapped scratch allocation retained through the fence.
+
+The changes are in the local NativeMetal component checkout at
+`.cache/gpu-native/NativeMetal`. The next device check is to submit a fill
+followed by a copy through NativeAdreno on 22H390, force an IB split, and
+compare the destination after the IRQ fence. This precedes bundle discovery
+and `AGXAccelerator` registration.
+
+**Host verification.** NativeMetal's `tools/run_cpp_tests.py` C++ test
+binaries passed under Clang ASan/UBSan, including the new
+`test_a610_cp_blit_segment_sync` case. Both A610 chip IDs produced the
+expected packet sequence in one IB and across a forced split. The test also
+covers BO references, a barrier-only batch, out-of-range buffer spans,
+and a rejected compute dispatch. The external `cffdump` fixture comparison
+requires the upstream capture tools. `tools/verify_schemas.py` passed.
+The Rust workspace passed 129 tests with
+`CCACHE_DISABLE=1 CXX=g++ RUSTFLAGS="-C link-arg=-no-pie" cargo test --workspace --offline`
+on Linux with loopback TCP available for the RPC test.
+
+Adreno610 `43848231e83ab219fe0852437dce2d42d41d0fcf`'s
+`tests/test_ring.cpp` passed under Clang ASan/UBSan
+with its host IOKit fixture, including the gen-6 prologue and IRQ fence
+packet layout. The board's `scripts/test-gta4l-gpu.py` passed. Host
+sanitizer runs disabled leak detection because the sandbox blocks its
+process inspection. `scripts/porting-record.py check --device` reported
+14 areas checked.
+
+A separate Clang ASan/UBSan smoke test linked the AIR compiler to the
+pinned Mesa host libraries. It supplied function constant 0 as uint32 value
+5 to the existing synthetic AIR 2.8 fixture `fc_spec_fs`. Both A610 chip IDs
+returned 128 bytes of IR3 with matching chip reflection. The iPadOS 18
+`MTLCompiler` corpus and shader execution remain pending.
+
+**QEMU.** This userspace stream has host coverage only.
+
+**Hardware.** The last hardware result remains the gpu8 SM-T505N kernel
+self-test on 22H390. SM-T500 and userspace fill/copy readback still need
+hardware evidence.
+
+### 11.5 Mode 6 two-IB readback diagnostic on 22H390
+
+The second mode-6 user-client self-test round in
+`package/Gta4lGpuNative.cpp` now submits a fill IB and a copy IB in
+the same `NativeAdrenoMethodSubmit`. It runs after the existing
+three-write test and reuses the two mapped BOs. The copy IB begins 64
+bytes after the fill IB, and both IBs end with `CP_WAIT_MEM_WRITES`.
+The ring receives two indirect buffers and appends one completion fence.
+
+The diagnostic uses the packet layout tested in NativeMetal's
+`test_a610_cp_blit_segment_sync` with the self-test's mapped IOVAs.
+It waits once, then checks the source and destination for `0x12345678`
+and four surrounding guard words for `0xdeadbeef`. It logs the result,
+fence and IRQ counts in `GTA4L-GPU g6 split-blit`. A submission error,
+fence error or readback mismatch fails the second round. The hardware
+acceptance line is `split-blit ok=1 ibs=2`, with matching source and
+destination, `guards=4/4`, ring progress and no GPU fault.
+
+This diagnostic exercises the compiled kernel submission and the A610
+packets independently of loading the userspace bundle. Its device
+result will cover command-stream execution. The userspace bundle and
+Metal discovery remain separate milestones.
+
+**Host.** Rebuilt the `gta4l_18_defconfig` 22H390 kernel with
+`unixnu build kernel --os ipados-18.7.12-22H390` from board base
+`61f00d7566ffdc1fe07464847f7f25b4d3a0b7de` and the working tree.
+The 25-object NativeAdreno archive built, and the linked kernel
+contains the split-blit diagnostic. The GPU host suite and a Clang
+ASan/UBSan model of the new diagnostic passed, including the two IBs,
+wait timeout, submit failure and guard mismatch. The `gpu9` mode-6
+preflight passed 17/17 gates and its hashes matched the staged files.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| `out/gta4l/combined2/boot-18-gpu9.img` (85,700,608 bytes) | `32aeb1223bd32f25999106eef8a7c154a3788c775fdce8a7a4aa5f74274d5e3b` |
+| Kernel used for payload staging | `9c9e7b87a3044ea0154b9f4ce158133a00aed48cb2c74c316a601efa06964154` |
+| Kernel build output | `cc94624374a1d829f71ab4e6e77df7bbbd259518239c86f9ec809bd5abce642a` |
+| Payload | `268979e6965f1a77be5200e97ef7ba3eb9763ef1b7b5dbb6eb57b3ca59e12972` |
+
+The preflight report is a local artifact at
+`/tmp/opencode/variants/preflight-gpu9.json`.
+
+**QEMU.** The 22H390 storage-interface audit stopped at `bsd_init` on
+the kernel build output and verified the live IOKit block and service
+ABI with 4 KiB pages. This checks storage ABI continuity for the kernel
+build. The A610 packet execution still requires the tablet.
+
+**Hardware preparation.** The owner approved the `gpu9` BOOT-only write
+on the SM-T505N. The existing EFS/CPEFS backup hashes matched the live
+partitions before the write. The tablet's `gpu8` BOOT hash matched the
+previous flash record. The `gpu9` image region and preserved tail
+passed readback. The full BOOT readback matched the predicted SHA-256
+`b1e0a17a71ecd0cc025fc45895957207c246f42c81ed2cf86fb6b01a2da64f19`.
+RECOVERY, EFS, CPEFS, the userdata manifest and both VerifiedRoot
+objects matched before and after. The staging files were removed.
+The flash record is `out/gta4l/combined2/boot-18-gpu9.flash.json`.
+**Hardware result `[H]`.** The tablet booted `gpu9` through the
+approved TWRP reboot path. It left TWRP at 3 s, enumerated as the Apple
+device at 189 s, and returned to TWRP at 216 s. The log was read back
+from TWRP. G1, G2, the NativeAdreno context, hw_init, CP init, ZAP and
+the secure exit repeated `gpu7`/`gpu8`. The interrupt attached
+(`readback=a002`) and fired for the NOP fence (`count=1->2`,
+`seen=00100000`).
+
+| Line | Result |
+| --- | --- |
+| `selftest round=1` | 4/4 dwords, 18/18 steps, 3 IRQs, 2 fence sleeps |
+| `split-blit` | `ok=1 ibs=2 fence=7 src=12345678 dst=12345678 guards=4/4 irqs=4->5` |
+| `selftest round=2` | 4/4 dwords, 19/19 steps |
+| Final state | `RBBM_STATUS` `00000001`, rptr = wptr = 99, no CP hardware fault, no CP interrupt, `RBBM_INT_0_STATUS` 0, CB0 `FSR` `00000400` (no fault) |
+| `g6 done` | `ok=1 bad=0` |
+
+The A610 fill and copy packets, emitted by NativeMetal's A610 path,
+executed from two user BOs in one NativeAdrenoABI v2 submission:
+- The copy read the fill's result after the fill IB's
+  `CP_WAIT_MEM_WRITES`.
+- The guard words on both sides of both targets were untouched.
+- The single ring fence completed on the GPU interrupt.
+
+This is the first NativeMetal-emitted command stream executed on gta4l.
+Shader-based compute and rendering, the userspace bundle and Metal
+discovery remain.
+
+### 11.6 NativeAdreno moves to Adreno740 main (the ABI NativeMetal is written against)
+
+gpu7–gpu9 ran the GPU half of `xVanTuring/Adreno610` `43848231`, which
+implements NativeAdrenoABI methods 1–16 and one capability bit. NativeMetal
+`7b8620c` (`rust/backend-xnu-adreno`) is written against UniXNU/Adreno740
+main, which adds the following. Several are used without a capability check
+(`set_priority`, scoped submits, and the GOP hand-off range).
+- Methods 17–21: SetPriority, Note, SubmitManifest, GetSurfaceGen and
+  SubmitManifestFlex.
+- Nine capability bits.
+- Scoped host-import submits.
+- Per-process GPU address spaces.
+
+The kernel side therefore moves to the catalog revisions upstream UniXNU
+`484b8a6` pins, with recorded gta4l patches:
+
+| Input | Revision | gta4l patch |
+| --- | --- | --- |
+| UniXNU/Adreno740 | `0bd6c5e4` | `patches/components/Adreno740/gta4l-a6xx-gen6.patch`: xVanTuring's generation-6 commit `3ef70689` rebased onto main (six ring conflicts resolved by hand). On generation 6 the ring refuses a secondary ring and preemption records; its CP table switch is the A6XX `a6xx_set_pagetable()` entry (table mode 2, `gta4l-gpu-ttbr-cp=1`). A board switch `native_adreno_smmu_coherent_walk` (default 1) selects non-cacheable table walks. |
+| UniXNU/ArmSmmu4K | `caa70b01` | `patches/components/ArmSmmu4K/gta4l-s2cr-fault-claim.patch`: xVanTuring `ef9280d`. A slot whose S2CR reads back as fault type with extra bits is claimable, which matches the Qualcomm readback behaviour gpu7 logged. |
+| UniXNU/AdrenoPM4 | `282606b5` | none |
+
+The board choices for the A610 in `package/Gta4lGpuNative.cpp`:
+- **Address-space switching:** table mode 1 by default. The CPU waits for the
+  GPU to go idle and writes TTBR0 between clients. `gta4l-gpu-ttbr-cp=1` asks
+  TrustZone for context bank 0's CP aperture and, when it is granted and
+  NativeAdreno's proof switch passes, uses mode 2: the gen-6 ring emits the
+  A6XX `CP_SMMU_TABLE_UPDATE` entry and the CPU no longer drains the GPU.
+  Not yet run on hardware.
+- **Coherence:** `native_adreno_smmu_coherent_walk = 0` and
+  `native_adreno_io_coherent = 0`. SM6115's adreno_smmu has no
+  `dma-coherent`, and kgsl gives the A610 no `ADRENO_IOCOHERENT`.
+- **Client window:** each client gets its own 4 GiB window from
+  `GpuClientVaStart` (4 GiB). The device is published with 33 input bits,
+  because mainline `a6xx_catalog.c` gives the A610 `ADRENO_QUIRK_4GB_VA` and
+  msm's private VM for such parts is 4 GiB at `ADRENO_VM_START`.
+- **Kernel buffers:** Adreno740 main allocates 11. The first five keep
+  gpu7's IOVAs. The two 4192 KiB preemption records stay unused on
+  generation 6.
+
+**xnu-11417 compatibility.** Adreno740 main uses the xnu-12377 GPU roles
+(`task_get_gpu_role`, `PRIO_DARWIN_GPU_BACKGROUND`/`UTILITY`).
+`package/Gta4lNativeAdrenoXnu11417.h`, force-included into the Adreno740 C++
+sources, maps 22H390's RunningBoard bit (`task_is_gpu_denied`) to
+`PRIO_DARWIN_GPU_DENY` or `_ALLOW`. Four optional hooks are guarded weak
+imports: sheng's scheduler note, its DCVS levels, a pmap reverse lookup and
+the gpupool pager-close patch. A static kernel link must resolve them, so
+they get weak definitions in the glue that behave as absent. The recorded
+`OriginalAcceleratorABI.h` now defines `NATIVE_ACCELERATOR_BASE`, which
+main's `AGXAccelerator` derives from; `record-gta4l-gpu-bindings.py` emits
+it.
+
+**Host.** The merged Adreno740 tree passed `test_ring` (including the
+gen-6 case), `test_cpinit` and `test_irq` on arm64 with ASan/UBSan. The
+27-object archive built against the 22H390 compile records, and its 326
+kernel imports all resolve in the 22H390 kernel. The GPU host suite passed.
+
+**Hardware: `gpu10`** (BOOT `ac76e521…`, kernel build `09c33b9e…`, AMFI copy `588850e1…`, payload `3f38c973…`; post-write full p69 `384f5dac…`). `gta4l-gpu=6` on the Adreno740-main kernel side, preflight 17/17. BOOT was the only partition written; EFS, sec_efs and RECOVERY matched afterwards. The tablet left TWRP at 3 s and returned at 218 s `[H]`.
+
+| Line | Result |
+| --- | --- |
+| `context` | status 0. ArmSmmu4K CB0 with OAS 36 and IAS 48 (the device publishes 33 input bits). Kernel buffers 0–4 at gpu7's IOVAs. |
+| `me-init`, `mem-write`, `secure-exit` | fence 1 seen, scratch `a6100c0d`, secure exit complete |
+| `irq` | attached, `count=1->2` |
+| `selftest round=1` / `split-blit` / `round=2` | 4/4 dwords and 18/18 steps; `ok=1 ibs=2 fence=7 src=dst=12345678 guards=4/4` with the client BOs at `GpuClientVaStart + 0x4000`/`+0x5000`, above 4 GiB; 4/4 dwords and 19/19 steps |
+| Final | `RBBM_STATUS` `00000001`, rptr = wptr = 99, no CP or SMMU fault; `g6 done ok=1 bad=0` |
+
+The A610 executes from a per-client address space above 4 GiB through
+table mode 1 (the CPU writes TTBR0), with non-cacheable table walks. This is
+the configuration Adreno740 main gives NativeMetal.
+
+### 11.7 NativeMetal on 22H390: the bundle builds; Metal discovery reaches the accelerator
+
+**Bundle.** `scripts/build-gta4l-native-metal.py` builds `NativeAdrenoMetal.bundle` for `arm64-apple-ios18.0` on the build Mac (Xcode iPhoneOS 27.1 SDK, Rust 1.100.1 `aarch64-apple-ios`, pinned GNU bison 3.8.2). It follows upstream `build-native-metal-plugin.py` without the arm64e PAC steps, which the 22H390 userland and the SM6115 cores don't use. Inputs:
+- NativeMetal `7b8620cb` with `patches/components/NativeMetal/gta4l-a610-gen6.patch`. The patch now also lets a `NativeAdrenoMetal.clients` file beside the bundle limit which processes get the device.
+- Mesa `85fda3b` with the seven compiler patches in `patches/components/mesa`, built compiler-only.
+
+The first complete build is 15.7 MB, ad-hoc signed with 4 KiB pages (CDHash `0513876e…` for the allowlist build). It links only libobjc, libz, libc++, libSystem, Foundation, Metal, IOSurface, IOKit, QuartzCore and CoreFoundation. All 569 strong imports exist in the 22H390 dyld cache, checked against every export trie (2,878,783 names in 3,793 images). The only missing names are two weak references to the iOS 27 `MTLFunctionReflection` class.
+
+**Addon.** `scripts/build-gta4l-gpu-addon.py` packs the bundle, `NativeAdrenoMetal.publish` and `NativeAdrenoMetal.clients` under `addons/` (NGPUADD2, 3.4 MB). It appends the bundle CDHash to the pinned 22H390 trust bundle. Boot arguments: `gta4l-gpu=6 gta4l-gpu-metal=1 gpu-addon=1 no-lc=1`.
+
+**Kernel.** With `gta4l-gpu-metal=1`, rung 6 registers the staged `AGXAccelerator` after the self test passes, as sheng's `publishMetal` does on iOS:
+1. Load IOGPUFamily.
+2. Check the parent class is the 136-byte `IOAcceleratorES`.
+3. Run the class's initializer inside `preModLoad`/`postModLoad`.
+4. Set `MetalPluginName`/`MetalPluginClassName`, grant opens through the sandbox, and attach under the NativeAdreno service.
+
+A monitor thread logs the NativeAdreno Metal diagnostic tables every 15 s.
+
+**Hardware `[H]`.**
+- **`gpu11`** (BOOT `d370444c…`, AMFI kernel `25c2ffbd…`, payload `71824d29…`; clients: `iconservicesagent`). The self test's first user IB failed. The CP fetched the whole IB at `0x1_00004000`, then raised an opcode error (`CP_INT_STATUS` bit 0). There was an interrupt storm of about 103k, the fence-5 hang was logged five times by NativeAdreno's hangcheck, and there was no SMMU fault. Metal was not registered because the self test failed.
+- **`gpu11` booted again unchanged (`gpu11r`).** Self test 18/18 and 19/19, split-blit ok. Then `metal stage=5 status=0x0`. backboardd read `MetalPluginName` twice and opened the accelerator. No plugin progress markers appeared: backboardd is not on the allowlist, and `iconservicesagent` had not started before the 150 s automatic return.
+
+The gpu11 failure is intermittent: the same image passed on the next boot, and gpu10 passed. Open question: a race in which the GPU reads stale bytes for a CPU-written, write-combined client BO. It stays on the list for the extended self test.
+
+**Hardware: `gpu12`** (BOOT `a5baaf8e…`, post-write full p69 `acf6e209…`; `gta4l-gpu-selftest-rounds=12`, 600 s window; clients: `iconservicesagent`). This build also cleans write-combined BOs at allocation (`native_adreno_wc_clean_on_alloc=1`). The tablet left TWRP at 2 s, enumerated at 190 s and returned at 670 s `[H]`:
+- **Self test:** 12/12 rounds passed (`failed=0`), with 11 split-blits ok and final rptr = wptr = 479, no fault. The gpu11 stale-IB failure did not recur, which fits a zero-fill write-back as its cause.
+- **Metal:** `metal stage=5`. Addon `files=11 same=11 failed=0`. The `/System/Library/Extensions` mount reached stage 5 with status 0: mounted, and the bundle's `Info.plist` visible.
+- **Discovery:** backboardd, SpringBoard and RecentsAvocado read `MetalPluginName`. iconservicesagent did not query Metal within 670 s, so no process received the device.
+
+### 11.8 A610 command coverage in NativeMetal (host-verified)
+
+`patches/components/NativeMetal/gta4l-a610-gen6.patch` now covers the following on A610 (chip `0x06010000`/`0x06010001`). Each item has a PM4 test in `pm4_a740_test.cpp`; the suite passes under ASan/UBSan with live asserts.
+
+| Command | A610 path |
+| --- | --- |
+| `BLIT_FILL_BUFFER`, `BLIT_COPY_BUFFER` | CP `MEM_WRITE`/`MEM_TO_MEM`, write drains at segment boundaries (gpu9: hardware) |
+| `BIND_COMPUTE_PIPELINE`, `SET_COMPUTE_BINDLESS`, `DISPATCH_COMPUTE` | A6XX compute state with the gen-6 instruction-cache preload (host only) |
+| `BLIT_CLEAR_TEXTURE` | `IbWriter::emit_a610_a2d_clear`: the G3b hardware sequence (CCU clean and invalidate, `RM6_BLIT2DSCALE`, A610 magic and sysmem `RB_CCU_CNTL`, A6XX A2D registers, `CP_BLIT`, colour CCU flush). The `*_TS` events write to a dummy word in the kernel scratch page every address space maps. Linear layouts. |
+| `BLIT_COPY_BUFFER_TO_TEXTURE`, `_TEXTURE_TO_BUFFER` | `emit_a610_a2d_copy`: A6XX source texture registers (`0xb4c0`–`0xb4c4`) and source window. Unaligned bases go into the window or destination x, as Mesa `fd6_blitter` does. Linear, 64-byte pitches. |
+| `BLIT_COPY_TEXTURE` | the same copy; linear to linear, same format, no rotation |
+| `BEGIN_PASS`…`END_PASS` without draws | lowered to one 2D clear per CLEAR colour attachment, with clear colours packed by `pack_a2d_clear_color`. State commands are accepted only inside such a pass. Draws, resolves, MSAA and stored depth/stencil clears are refused. |
+
+Remaining for rendering (R2): an A610 sysmem 3D emitter for `BIND_RENDER_PIPELINE`, vertex input, viewport/scissor, blend, depth and the draws. It follows Turnip's `CHIP == A6XX` program, VPC, MRT and VFD paths with the A6XX register variants from the same pinned Mesa headers; `NmRenderPipelinePayload` already carries the VS/FS binaries and their linkage. Tiled and UBWC 1.0 layouts and GMEM rendering come after that.
+
+**Hardware: `gpu13`** (BOOT `b96e33d3…`; bundle `d960b4df…` with the A610 2D work; clients: `RecentsAvocado`). The tablet returned to TWRP at 665 s `[H]`.
+- **Self test:** 4/4 rounds. The addon wrote 4 changed files (7 unchanged), and the mount reached stage 5 with status 0.
+- **Discovery:** cameracaptured, backboardd, SpringBoard and RecentsAvocado read `MetalPluginName`.
+- **First real open:** RecentsAvocado ran the NativeMetal frontend, passed the allowlist and opened the NativeAdreno device. The driver counted the open and the grant (`o5 g1`).
+- **Refused by the sandbox:** the open was then refused: `Sandbox: RecentsAvocado(285) deny(1) iokit-open-user-client AGXDeviceUserClient … failed MACF`. This version of `zzw-native-adreno-sandbox-grant.patch` matches process names exactly, and `"*"` is no wildcard in it. The accelerator now names its grant processes explicitly.
+
+**Hardware: `gpu14`** (BOOT `4a13f152…`; explicit `NativeSandboxGrantProcess` list). The tablet returned to TWRP at 664 s `[H]`.
+- **Self test:** 4/4 rounds.
+- **RecentsAvocado:** opened the device and kept the connection (`o1 c0`). Its NativeMetal frontend made 5 tunnel calls and 1 selector probe (`tun5 pr1`); the last was SetPriority (selector 17). No BO was allocated, because the extension rendered nothing during the boot.
+- **Result:** NativeMetal's iPadOS 18 frontend initializes in a real 22H390 process and speaks NativeAdrenoABI v2 to the A610 kernel driver.
+
+Next: the A610 draw path (R2), so that rendering clients (backboardd, PosterBoard, SpringBoard) can be granted the device.
+
+### 11.9 A610 sysmem draw path in NativeMetal (host-verified, behind `NATIVE_METAL_A610_3D`)
+
+The A740 sysmem 3D emitter (`sysmem_3d.cpp`) now also emits A6XX state. The A610 path is off unless the process has `NATIVE_METAL_A610_3D=1`. On iOS the frontend sets it when a sibling `NativeAdrenoMetal.a610-3d` file sits beside the bundle (`build-gta4l-gpu-addon.py --a610-3d`). With the gate off, a pass with draws is still refused on A610, as before. With it on, such a pass takes the general sysmem path instead of the 2D-clear lowering, and the batch stays in one segment.
+
+| Area | A6XX change (reference: Mesa Turnip `CHIP == A6XX`, pinned `a6xx.xml`) |
+| --- | --- |
+| Register variants | Builders are chosen at run time: `NMV` picks the A6XX or A7XX variant of each register; `A7O` drops A7XX-only registers on A6XX (render/clear-target, CCU cache, buffer, VGS, stereo, LRZ CNTL2, PS CNTL_1, output constants). `emit_reg32` and `emit_context_reg_bunch` skip those. On A6XX, `emit_context_reg_bunch` emits one PKT4 per register, as Turnip does. A6XX arrays the A7XX builders name individually (viewport, scissors, z clamp, `RB_MRT[i].BUF_INFO`) are packed by hand. |
+| Segment init | `ensure_a610_3d_static_init`: CCU flush and invalidate, `CACHE_INVALIDATE`, `SP_UPDATE_CNTL` (bindless `0x1f`), WFI, A610 magic, `tu6_init_static_regs<A6XX>` for a non-a702 part, the G3b sysmem `RB_CCU_CNTL` and all draw-state groups disabled. Border-colour bases are not programmed. |
+| Cache events | A7XX `CP_EVENT_WRITE7` cache events map to their A6XX forms in one place (`IbWriter::emit_a6xx_event7`): CCU clean or flush becomes `PC_CCU_FLUSH_*_TS`, `CACHE_CLEAN`/`CACHE_FLUSH7` becomes `CACHE_FLUSH_TS`, and `CACHE_INVALIDATE7` becomes `CACHE_INVALIDATE`. Timestamps go to the dummy scratch word. LRZ, resolve-group and fence events are dropped. Multi-word forms are refused. Each pass ends with colour and depth CCU flushes. |
+| Shaders | `CP_LOAD_STATE6_GEOM/FRAG` instruction-cache preload of `min(instrlen, 64)` units (`tu6_emit_xs_constants<A6XX>`). PS is always `THREAD64`, because a6xx_gen1_low has no double thread size. FS texture prefetch is refused, because `has_fs_tex_prefetch = False` and IR3 emits none for A610. The A6XX `SP_PS_INITIAL_TEX_LOAD` command layout is packed if one ever appears. |
+| Bindless | Five sets, each written to both `SP_GFX_BINDLESS_BASE` (`0xab10`) and `HLSQ_BINDLESS_BASE` (`0xbb20`). The compute path now also writes both copies, `0xa9e8` and `0xb9c0`. |
+| LRZ | Off on A610: `GRAS_LRZ_CNTL`/`RB_LRZ_CNTL` stay 0, and the LRZ begin and clear steps are skipped. |
+| Barriers, present | In a batch with 3D work, a `BARRIER` outside a pass and `PRESENT_SCANOUT` emit `IbWriter::emit_a610_full_barrier`: colour/depth CCU flush, `CACHE_FLUSH_TS`, WFI, then CCU and UCHE invalidates. |
+| Layouts | On an A6XX device the frontend calls `nm_a740_set_ubwc4_disabled(1)`, so every UBWC 4.0 layout query fails and textures fall back to TILE6_3 or linear. An A610 pass with a UBWC, MSAA or resolve attachment is refused. |
+
+`test_a610_sysmem_draw` builds a linear BGRA8 pass with a CLEAR load action. It binds a pipeline, sets viewport/scissor, vertex buffers, VS/FS constants, bindless set 0, a VS UBO and the blend colour, then runs a non-indexed and a u16 indexed draw. It checks the following:
+- the gate refuses the pass when it is off;
+- the stream has no A7XX-only register, packet or event;
+- both shader preloads are present (`ST6_SHADER`, `SS6_INDIRECT`);
+- `RB_CCU_CNTL = 0x01000001`, `SP_PS_CNTL_0` is THREAD64, and there are two `CP_DRAW_INDX_OFFSET`;
+- a `BARRIER` and a `PRESENT_SCANOUT` after the pass each add a `CACHE_INVALIDATE`.
+
+A separate host check walked the same stream against every register offset, PM4 opcode and `vgt_event_type` value that Mesa's `a6xx.xml`/`adreno_pm4.xml` mark valid for A6XX. It found 393 register writes and 0 problems. The full `pm4_a740_test` suite (A740/A750 unchanged) passes under ASan/UBSan.
+
+Diagnostics: the frontend forwards its error lines (`nm_v2_oslog_err`) to the kernel log through NativeAdreno's text stream (open types `0x41477fff` and `0x414770cc`). The first line goes at once, later ones at most every 16 s. The render server's line becomes `metal report2`, and other processes' lines become their `metal client` row.
+
+Not yet on A610: MSAA, depth/stencil LRZ, tiled/UBWC attachments, GMEM, indirect draws, the A6XX texture-descriptor differences and the border-colour buffer.
+
+**Hardware: `gpu15`** (BOOT `139694d1…`; bundle `4c3eb3d7…` with the 11.9 draw path; addon with `NativeAdrenoMetal.a610-3d`; clients: `backboardd`, `RecentsAvocado`). The tablet left TWRP at 3 s and returned at 667 s `[H]`.
+- **Self test:** 4/4 rounds. The addon wrote 5 changed files (7 unchanged), and the mount reached stage 5 with status 0.
+- **backboardd:** the render server opened the device and kept the connection (`o1 c0`). Its frontend made 73 tunnel calls by t=8 and 88 by t=15. RecentsAvocado then opened too, and the tunnel calls rose steadily to 211 by t=37.
+- **Faults:** none. No VM or SMMU fault, no submission rejection, no panic.
+- **Gap:** the monitor line did not show whether these calls submitted GPU work. gpu16 adds a `metal gpu` line (submissions, IBs, VM faults, rejections, ring fences, CP rptr/wptr, RBBM and SMMU state) and the frontend's error lines.
+
+**Hardware: `gpu16`** (BOOT `ca0b4f6f…`; bundle `a1de0a9b…`). The tablet returned to TWRP at 87 s and never enumerated over USB `[H]`. The log stops right after the first metal monitor tick (51.5 s), where the new `metal gpu` line read CP and SMMU registers from the monitor thread. The cause was found in gpu26: the session kept a pointer to a stack-local I/O struct, so register access after bring-up used a reused stack slot. The line reported only NativeAdreno's counters from gpu17 on.
+
+**Hardware: `gpu17`** (BOOT `bf1ef418…`; bundle `a1de0a9b…`, the gpu16 bundle; monitor reads counters only). The tablet left TWRP at 3 s, enumerated at 193 s and returned at 666 s `[H]`.
+- **Self test:** 4/4 rounds. `metal gpu t=0 sub7 ibs10 max2 vmf0/0 rej0 r0=11/11`: the self test's submissions, all retired.
+- **backboardd builds real frames:** its NativeMetal frontend recorded and emitted command buffers with draws, and the kernel log got its error lines through the text stream (`metal report2`).
+  - `driver error -5: MTLBinaryArchive is unsupported` (harmless; CoreAnimation falls back to compiling).
+  - `submit #1 rc=-4 draws=66`, then `#5 draws=14` and `#6`–`#9 draws=9` every few seconds.
+  - Every batch stopped in the A610 PM4 emitter before any GPU submission (`sub` stayed at 7, no faults). `rc=-4` is the frontend's `NM_V2_ERR_EMIT`, its code for any emitter failure. The line was cut before the emitter's detail.
+- **Next:** every error return in the emitter now records its file:line (`NM_EMIT_FAIL`). The detail starts with that site, and the kernel line carries `rcN` plus the bracketed detail (gpu18).
+
+**Hardware: `gpu18`** (BOOT `b93b1fd3…`; bundle `88f0c322…` addon, `NM_EMIT_FAIL` sites). The tablet left TWRP at 2 s, enumerated at 194 s and returned at 669 s `[H]`.
+- **Self test:** 4/4 rounds, no faults.
+- **Report:** `metal report2 rc-4 at=ib_writer.cpp:506 ci=0 op=1 tag=begin_pass rp=1200x2000`, on backboardd's line, at 292 s, just as RecentsAvocado opened the device. Earlier, backboardd logged only the binary-archive line.
+- **Reading:** `ib_writer.cpp:506` is the unmapped-event branch of `emit_a6xx_event7`. `rc-4` is the frontend's generic `NM_V2_ERR_EMIT`, not the emitter's `BOUNDS_OVERFLOW`, so this site was the real failure (gpu19 named the event). The 63-character kernel line stopped before the event and the attachment fields.
+- **Host:** the TILE6_3 layout and its validation agree for every colour and depth format at 1200x2000, 2000x1200 and smaller sizes, at 1x/2x/4x. A 1200x2000 pass lowers on the A610 path for eight linear colour formats, with every load action, with and without a TILE6_3 D32F depth attachment (new cases in `test_a610_sysmem_draw`).
+- **Next (gpu19):** the record now keeps the last failure, so a handled probe failure cannot hide the real one. `ubwc_a740.cpp` and `gmem_a740.cpp` returns also record their site, and the event number an A6XX translation lacks is kept apart (`eN`). The detail starts `at=file:line [eN] cN=format/layout/load/store/stride dsN=format/layout/load`, so the kernel line names the site and the attachment.
+
+**Hardware: `gpu19`** (BOOT `d6f93749…`; bundle `c16acc8f…`, last-failure sites). The tablet left TWRP at 2 s, enumerated at 190 s and returned at 665 s `[H]`.
+- **Self test:** 4/4 rounds, no faults.
+- **Report:** `metal report2 rc-4 at=ib_writer.cpp:507 e26 c1=80/0/2/1/4864 ds0=0/0/0`, then the same with load action 1. The pass has one BGRA8 linear colour target (stride 4864 = 1216 × 4), clear or load, store, no depth. Event 26 is A7XX `CCU_RESOLVE_CLEAN`, the blit-cache clean that the shared barrier code emits after a 2D blit. It had no A6XX form.
+- **Fix:** `CCU_RESOLVE_CLEAN` becomes `PC_CCU_RESOLVE_TS` with a timestamp write (Mesa `FD_CCU_CLEAN_BLIT_CACHE` on A6XX). `DEBUG_LABEL` emits nothing. Every event the shared code sends now has an A6XX form, emits nothing, or is GMEM- or query-only (`CCU_RESOLVE`, `ZPASS_DONE`, `VSC_BINNING_*`; still refused). `test_a610_event_translation` checks the mapping (gpu20).
+
+**Hardware: `gpu20`** (BOOT `6f548f96…`; bundle `b651a279…`). The tablet left TWRP at 2 s, enumerated at 193 s and returned at 664 s `[H]`.
+- **Self test:** 4/4 rounds, no faults.
+- **Report:** `rc-4 at=ib_writer.cpp:510 e30 c1=80/0/2/1/4864` (then load action 1). Event 30 is A7XX `CCU_RESOLVE`, the GMEM resolve. The frontend planned the pass for GMEM, and the A740 GMEM path ran on A610.
+- **Fix:** a pass planned for GMEM renders as sysmem on A610 until the A6XX binning and resolve path exists. The 1200x2000 cases in `test_a610_sysmem_draw` now also run with `NM_RENDER_MODE_GMEM`. Without the fix they fail at the same site as the hardware (gpu21).
+
+**Hardware: `gpu21`** (BOOT `15fe836e…`; bundle `c11c0cb4…`, GMEM passes rendered as sysmem). The tablet left TWRP at 2 s, enumerated at 194 s, and was back in TWRP at 312 s instead of about 665 s `[H]`.
+- The persistent log stops at 283.7 s with no panic or GPU line after the 231 s monitor tick. That is when earlier runs emitted the first render pass, so the batch now passed the emitter and the tablet reset soon after. The last buffered seconds were lost.
+
+**Hardware: `gpu22`** (BOOT `61bdd326…`; same bundle). NativeAdreno now calls a board hook before a client submission's ring words reach the CP, while `native_adreno_submit_note_budget` lasts. gta4l sets 16 after the self test and writes one flushed line per call (Adreno740 patch). Back in TWRP at 324 s `[H]`.
+- `metal submit n=12 r0 ibs1 ib0=100c00000/47528` at 289.31 s: the first client submission, one 47,528-byte IB. Its head words read back as zero, since the CPU view of that BO was not readable. The log ends at 290.4 s, about 1 s later, and the tablet reset.
+- **Reading:** the first A610 3D batch, or what the GPU does with it, resets the tablet within a second. Presentation is not involved: gta4l links only the refusing `native_gop_handoff_call` stub. NativeAdreno's `recover()` does not run, because gta4l sets no restart hook. SMMU context faults continue rather than stall.
+- **Next (gpu23):** a watcher polls memory-only state every 10 ms for 3 s after each noted submission: the fence, the GPU interrupt count and status bits, stall stages, the recover trace and VM faults. Each change is a flushed line.
+
+**Hardware: `gpu23`** (BOOT `7f5c7ab3…`; watcher). Back in TWRP at 322 s `[H]`. `submit n=12` at 286.30 s, then `watch +9ms n=12 done=11 irq=9/100000 kick=0 drain=0 vmf=0/0` and no further change before the reset. No new GPU interrupt, no stall stage, no VM fault.
+
+**Hardware: `gpu24`** (BOOT `2edf35ab…`; `gta4l-gpu-xo=1`, a new diagnostic that runs gfx3d from the 19.2 MHz XO: `g2 gfx3d xo spins=1`, `gfx3d-cfg=00000000`). Same reset, with the log ending 33 ms after `submit n=12`. A 17× lower clock changes nothing, so GPU load on the unvoted CX rail is not the cause.
+
+**Hardware: `gpu25`** (BOOT `4257a7cb…`). gta4l now installs NativeAdreno's DRAM reader (`ml_phys_read_word`; a client BO's pages, physical alias included, are write-combined). Before, `headWords` had no way to read a client BO and returned zeros. The tablet did not reset and returned through R1 at 636 s `[H]`.
+- `submit n=12 … 70460004 0000001d 00302e00 00000000`: the IB in DRAM is the emitter's, starting with `CP_EVENT_WRITE PC_CCU_FLUSH_COLOR_TS` to the scratch page.
+- `[gpu submit rejected] stage=6 status=0xe00002ca` for that same submission: `NativeAdrenoRing::readRptr` read `CP_RB_RPTR` out of range and poisoned the ring before any ring word was written. Every later submission got `kIOReturnNotReady` (`rej16`, frontend `rc=-2`).
+- **Reading:** about 240 s after the self test, the GPU's registers no longer answer. gpu16's monitor read at 51 s hung the bus for the same reason. In gpu22–gpu24 the RPTR read passed by chance, then the WPTR write and the CP's fetch went to an ungated GPU and the tablet reset. In gpu25 the garbage RPTR stopped the submission first. Neither GDSC is under HW control, so something outside the GPU removes its power or clocks while it idles. Candidates are the RPM sleep set (nothing votes XO or CX for the APPS master once every CPU power-collapses, which the Wi-Fi stack does vote) and the gcc branches.
+- **Next (gpu26):** the monitor and each submit note log the gpucc/gcc state: CX and GX GDSC, PLL1, the gfx3d/AHB/CXO branches, and gcc's GPU AHB, MEMNOC and BIMC branches. These are read from the clock controllers, never from the GPU.
+
+**Hardware: `gpu26`** (BOOT `3e303a1e…`). Never enumerated, back in TWRP at 131 s `[H]`. The first `metal power` line read `cx=0000dead … gcc=fffffff5/fffffff4/00000000`: the gpucc pointer was null and the gcc one pointed at garbage. The log ends at 99 s.
+- **Root cause (gpu16 to gpu26):** `gta4l_gpu_native_start` kept the caller's `gta4l_gpu_native_io *`, a local of `gb_native` in `Gta4lGpuBringup.c`. Once bring-up returned, its frame was reused. From then on every GPU register access (NativeAdreno's `naRead`/`naWrite` hooks, the GPU interrupt handler, the monitor) took its window address from a reused stack slot. The self test passed only because it ran inside that frame. This one bug explains gpu16's bus hang at 51 s, the resets at the first client submission in gpu21–gpu24 (the WPTR write went to a random address), gpu25's out-of-range `CP_RB_RPTR`, and gpu26's garbage clock reads. The GPU was never losing power: the RPM sleep-set and gated-clock readings above (gpu16, gpu25) were wrong. The session now keeps its own copy of the struct (gpu27).
+
+**Hardware: `gpu27`** (BOOT `a54a0499…`; the I/O copy; bundle `f54e1d3e…`, full path). No reset: the tablet ran to the R1 return at 663 s `[H]`. `metal power` reads `cx=80001fe0 gx=f8282000 pll1=c0000007` and running branches, both at the 51 s tick and at the submission.
+- backboardd's first command buffer (`n=12`, 47,528 bytes) ran on the GPU and hung. `watch +40ms irq=10/900000 last=800000`: RBBM `HANG_DETECT`. NativeAdreno's hang check repeated every 0.5 s, and with no restart hook it cannot recover. The frontend then reported `nm_v2_wait_fence failed` (-10).
+- Hang state: `RBBM_STATUS=f70525` (HLSQ, VSC, SP, UCHE, VPC, LRZ, CCU and TSE busy), `CP_IB1_BASE=0x100c00000`, `CP_IB1_REM_SIZE=0x2b6a` of 0x2e6a (about 768 dwords fetched), RPTR/WPTR `0xb9/0xc0`, `CP_PROTECT_STATUS=0`, `CP_HW_FAULT=0`, no VM fault.
+
+**Hardware: `gpu28`** (BOOT `de690c47…`; bisection `--a610-3d 2`: everything but the draw packets). Every submission retired within milliseconds (`n=12` to `n=23`; `done=N` 1–48 ms after each), no hang `[H]`. The static init, the pass setup, the clears and the barriers are right on hardware. The draws hang.
+- **Fix:** the sysmem pass programmed `GRAS_SC_BIN_CNTL`/`RB_CNTL` with `LRZ_FEEDBACK_EARLY_Z_OR_EARLY_Z_LATE_Z` (`0x03c00000`). LRZ feedback exists only where Mesa sets `has_lrz_feedback` (A6XX gen3+, A7XX), and no LRZ buffer is programmed. This matches the busy LRZ/VSC in gpu27. Adreno 610 now takes Turnip's `tu6_sysmem_render_begin` form: `FORCE_LRZ_WRITE_DIS`, `LRZ_FEEDBACK_NONE` (`0x00e00000`), checked in `test_a610_sysmem_draw` (gpu29).
+
+**Hardware: `gpu29`** (BOOT `910ee3c9…`; bundle `05770e49…`, no LRZ feedback). The same hang, at the same CP position (`CP_IB1_REM_SIZE=0x2b6a`), with the same busy units `[H]`. The LRZ change stays: it is Turnip's value for gen1.
+
+**Hardware: `gpu30`** (BOOT `bcd9e301…`). NativeAdreno now passes the first noted submission's first 2048 IB words, read from DRAM, to a board hook. gta4l logs them, eight a line (256 lines), and they decode on the host.
+- Up to the first draw, the device stream is the A610 sysmem path: the same events, the 2D clear, `CP_SET_MARKER RM6_BYPASS`, `CP_SET_VISIBILITY_OVERRIDE 1`, the bin control, the MRT/depth/viewport state, VFD fetch, then `CP_DRAW_INDX_OFFSET` (16-bit indexed list).
+- What differs from the host test: the shader and VPC state is not inline. It arrives in `CP_SET_DRAW_STATE 007100cf 1fff70000`, the PSO's immutable draw-state group. The frontend bakes it at pipeline creation with `nm_pm4_a740_compile_pso_draw_state`, which takes no chip and emits A7XX register forms. So every A610 draw executed A7XX shader state.
+- **Fix:** the frontend no longer bakes that group on an Adreno 6xx, and the emitter ignores one passed to an A610 pipeline bind. The pipeline state is emitted inline, the path `test_a610_sysmem_draw` covers. A new case binds a pipeline that names a group and checks that both preloads are inline and no `CP_SET_DRAW_STATE` points at the group; without the emitter guard it fails (gpu31).
+
+**Hardware: `gpu31`** (BOOT `7c4bfca6…`; bundle `8ffd741e…`, pipeline state inline on A610). **backboardd's 3D command buffers execute and complete on the A610** `[H]`. Ten submissions (`n=12` to `n=21`, IBs of 13–88 KB) retired 26–86 ms after submission, with no hang, VM fault or frontend error, and the tablet ran to the R1 return at 667 s. After the boot burst, backboardd submits about once a minute (likely the status-bar clock on a static screen).
+
+**Hardware: `gpu32`** (BOOT `4325802…`; screen thumbnails). The monitor now logs a 24×40 sample of the GOP framebuffer the panel scans out (one pixel per 50×50 block, Device-nGnRE reads). The host rebuilds it as a PNG.
+- t=12 (232 s, before backboardd's first GPU frame): black with the white boot logo in the centre.
+- t=20, 30, 38 (352–622 s): every sample `ff000000`, opaque black. backboardd took the display over, and what reaches the panel is black.
+- **Reading:** the legacy framebuffer's CPU copy cleans and invalidates the source mapping before reading, so stale CPU lines are not the cause. `ff000000` is Core Animation's clear colour, the value the pass's 2D-engine clear writes. The clears land, the draws add nothing visible. backboardd composites every layer as a textured quad, so texture sampling (A6XX descriptors, bindless sets, border colour) is the first suspect.
+- **Next (gpu33):** NativeAdreno's dump hook also passes a reader of the submission's address space. gta4l follows the first two draws' references (VS/PS programs, bindless sets and the textures their descriptors name, vertex data, MRT0) and logs them for decoding on the host with Mesa's `ir3-disasm` and `fd6_layout`, now built in `.cache/gpu-native/mesa-host`.
+
+**Hardware: `gpu33`** (BOOT `3654f34b…`; reference dump). backboardd's first submission (`n=12`) logged its first two draws' references, decoded on the host `[H]`:
+- **Programs:** both VS and PS disassemble cleanly with `ir3-disasm` (A6XX encoding): a preamble with `shps`/`ldc.k` and, in the PS, a bindless `saml.base1` texture fetch. The PS output register (`SP_PS_OUTPUT_REG` `0xa98e` = `0x104`) matches the shader. (Earlier, `0xa996` was misread as the output; it is `SP_PS_MRT`.)
+- **Texture descriptor:** a valid A6XX 2D descriptor, 1200×2000 linear 8888, base `0x100000000`. That base is the first draw's own MRT0, so the second draw samples what the first one rendered.
+- **Draw 1:** zero vertex colours, so a black first pass is expected.
+
+**Hardware: `gpu34`** (BOOT `b6824ee3…`; render-target readback). After `n=12` retired, MRT0 read back from DRAM is `ff000000` at every sample. That is consistent with draw 1 above, so it does not yet separate missing content from dropped draws.
+- **Next (gpu35):** for backboardd's first four submissions, every draw's MRT0 and every 2D texture its bindless sets name are queued (up to 16 per submission). Each is read back as a 24×40 thumbnail once its fence retires. Textures with content but black targets point at the draws or sampling; black textures point at the surface import.
+
+**Hardware: `gpu35`** (BOOT `c5517842…`; surface readback). The tablet ran to the R1 return at 666 s with no GPU hang. The first log pull was short (9.2 of 16 MiB) and a second pull succeeded. Findings `[H]`:
+- **Textures carry real content.** A texture `n=12` samples reads back as an app icon (orange gradient on white). A 256×1 texture is a colour ramp. The CPU-drawn layer contents reach the GPU's address space intact, so the surface import is not the fault.
+- **Render targets.** `n=15` (14 draws): MRT0 (1200×2000 at `0x101000000`) is `ff000000` everywhere. Two offscreen targets (208×64, 281×135) are all `00000000`.
+- **`n=12`'s first two draws are correct.** Draw 1's vertex colour is half-float (0, 0, 0, 1), so its full-screen pass writes opaque black, which matches the readback. Draw 2 is a multi-tap blur (`bary.f` then `saml.base1`, offsets from UBO constants) that samples draw 1's target.
+- **State checked against `a6xx.xml`:**
+  - `RB_MRT[0].CONTROL` = `0x7e0` (all components, ROP copy).
+  - `SP_PS_OUTPUT_REG` = `0x104` (half `r1`).
+  - `SP_GFX_BINDLESS_BASE[1]`/`HLSQ_BINDLESS_BASE[1]` set, with `SP_UPDATE_CNTL` (`0xbb08`) refreshing set 1.
+  - Texture and sampler descriptors use the A6XX layout.
+  - UBOs are loaded directly per stage.
+- **Log loss:** the readback burst (14 surfaces × 41 lines, unpaced) overran the log ring between 286.083 and 286.108 s, which dropped most of the `n=12`–`n=14` surfaces.
+- **Next (gpu36):** dump all of `n=15`'s IB, plus every program and descriptor set it names. Flush the log every 64 lines and after each surface, so each draw's target and textures can be matched on the host.
+
+**Hardware: `gpu36`** (BOOT `f864e52b…`; paced dumps, full `n=15` IB, brightest-pixel screen view). The tablet ran to the R1 return at 667 s with no GPU hang. Every surface of `n=12`–`n=15` came through. **GPU-composited UI reaches the panel** `[H]`:
+- **Screen:**
+  - The brightest pixel of each 50×50 block shows a white bar centred at the bottom at t=20 and t=30 (352 s and 502 s). It is probably the home indicator.
+  - At t=38 (622 s) the screen shows a light-grey panel over the bottom fifth (likely the keyboard) and grey cards with a drop shadow at the top left.
+  - The background is black. One-pixel samples miss all of this, which is why gpu32–35 read the screen as uniformly black.
+- **Offscreen targets:** dark-grey rectangles (dark-mode material: the black backdrop, blurred and tinted). The textures they sample are intact: the Files icon, glyph atlases and a dither-noise tile.
+- **`n=15`'s 21 draws, decoded per draw:**
+  - three full-screen black quads;
+  - a gradient from a 256×1 `FMT6_16_16_16_16_FLOAT` ramp with a 32×32 noise tile;
+  - text from `FMT6_A8_UNORM` atlases into 208×64 and 279×135 targets;
+  - those targets composited onto MRT0 with premultiplied blending (`ONE`, `ONE_MINUS_SRC_ALPHA`).
+- **Next (gpu37):** a 240×400 RGB screenshot (every fifth pixel and row) at t=20 and t=38.
+
+**Hardware: `gpu37`** (BOOT `692ebdf4…`; 240×400 screenshots). The tablet ran to the R1 return at 665 s with no GPU hang. The panel at t=20 and t=38 (352 s, 622 s) shows black with the white home indicator centred at the bottom and a small grey mark at the top right. It shows no clock, status-bar text, icons or wallpaper `[H]`.
+- **Reading:** only untextured layers reach the screen: solid fills, plus materials that tint a blurred black backdrop. Every textured layer is missing.
+- **The textured shaders load their constants in the preamble** through `isam` from an `FMT6_16_UINT` buffer descriptor (slot `t#2`/`t#3`). That includes the vertex shader's transform. Zeros there collapse the quad. The flat shaders load theirs with `ldc.k` from UBOs.
+- **Checked against Mesa:**
+  - Turnip allows cat5 in preambles on gen 6 (`has_preamble`; early preamble is off: `SP_xS_CNTL_0.EARLYPREAMBLE` = 0).
+  - The buffer and A8 descriptors match `fdl6_buffer_view_init` and `fd6_format_table` (`FMT6_A8_UNORM`, identity swizzle).
+- **Suspect: CPU-cache coherency.** The A610 is not IO-coherent. NativeAdreno's scoped maintenance cleans an imported BO before a submission only when the submission's manifest names it, and only when its CPU tag moved since the last clean. Content the GPU reads through a stale line is zero in DRAM, while the earlier readbacks read through the BO's kernel mapping and saw the CPU's copy.
+- **Next (gpu38):** each readback sample through both views (`native_adreno_peek_dram`: DRAM via `sampleWord`), with the count of samples that differ.
+
+**Hardware: `gpu38`** (BOOT `457cabc1…`; DRAM view of every readback). The tablet ran to the R1 return at 665 s with no GPU hang. Every sample of every surface in `n=12`–`n=15` reads the same through the BO's kernel mapping and from DRAM (`differ=0/960` throughout), and the DRAM thumbnails still show the Files icon `[H]`. The app content is in DRAM where the GPU reads it, so **cache coherency is not the fault**.
+
+**Cause: storage-buffer descriptors in the A740 format.** NativeMetal's chip-aware packer, `nm_a740_pack_buffer_descriptor_for_chip`, gives an Adreno 6xx a `FMT6_32_UINT` buffer (4-byte elements, `storage_16bit=false`), which is what the A610-compiled shaders index. The compute path uses it. Two paths call the A740 packer instead (`FMT6_16_UINT`, 2-byte elements): the graphics bindless buffer slots and the argument-buffer storage buffers. Each preamble `isam` that loads element *i* therefore returns 16 bits from byte 2*i* rather than the 32-bit word at 4*i*. The vertex transforms the textured shaders load this way are garbage, and those layers never reach the screen. The flat shaders take their constants from UBOs and draw correctly. **Fix:** both paths use the chip-aware packer. On an Adreno 6xx, an argument-buffer storage buffer needs a 4-byte-aligned VA (as before, an unaligned one gets a null descriptor and a warning).
+
+**Hardware: `gpu39`** (BOOT `86282dc9…`; bundle `f4c42b0f…`, chip-aware storage-buffer descriptors; addon `32ca033e…`, clients backboardd and RecentsAvocado, mode 1). The tablet ran to the R1 return at 668 s with no GPU hang and no VM fault. **The GPU-composited lock screen reaches the panel** `[H]`: the 240×400 screenshot at t=20 (352 s) shows the date line, the large clock (1:44, then 1:48 at t=38), the status-bar icons and the home indicator, all over black.
+- **The black background is correct:** no wallpaper is set on this tablet. This is the complete lock screen.
+- **Refused clients:** the accelerator's client log shows SpringBoard and cameracaptured asking for the Metal device. Both were refused by the staged allowlist and kept the software renderer.
+- **Next (gpu40):** SpringBoard and PosterBoard on the allowlist, as the next step toward allowing every client.
+
+**Hardware: `gpu40`** (BOOT `5bfdb355…`; addon `6e7a1458…`, clients backboardd, RecentsAvocado, SpringBoard and PosterBoard). The tablet ran to the R1 return at 665 s with no GPU hang. SpringBoard opened the Metal device (`open=SpringBoard`), and the lock screen renders as in gpu39 `[H]`.
+- **Next (gpu41):** every process allowed (`*`).
+
+**Hardware: `gpu41`** (BOOT `f04cf31e…`; addon `ca9e2b07…`, every process allowed). The tablet ran to the R1 return with no GPU hang and no VM fault, and the lock screen renders as in gpu39 `[H]`. Processes that opened the device: backboardd, SpringBoard, RecentsAvocado and cameracaptured.
+- **Regression:** cameracaptured's memory limit is 27 MB. With the device it crossed its high watermark and was killed (`EXC_RESOURCE`) 78 times, with 79 PIDs. With the software renderer (gpu39, gpu40) it ran once.
+- **Next (gpu42):** the frontend reports the process footprint (`phys_footprint`) to the kernel log at device open, after device setup, and after the 1st–3rd and 10th AIR compiles, to show which stage crosses the limit.
+
+**Hardware: `gpu42`** (BOOT `143e7df6…`; bundle `14ed26c5…` with footprint lines). The tablet ran to the R1 return at 666 s with no GPU hang. cameracaptured was still killed at its high watermark (66 times).
+- **Footprint:** every sampled cameracaptured line is `mem dev fp=13905K`: 13.6 MB after device setup, with no compile reached. backboardd shows `dev fp=6359K`.
+- **Reading:** the other ~13 MB comes from what cameracaptured does with the device after setup and before compiling a shader.
+- **Next (gpu43):** the backend's resource allocations are counted (owned, imported, last kind:size). A watcher logs the footprint at every 2 MB step for a minute after setup.
+
+**Hardware: `gpu43`** (BOOT `72996b23…`; allocation counters and footprint watcher). The tablet ran to the R1 return at 667 s with no GPU hang. cameracaptured's footprint climbs past its limit to 42 MB (`mem fp=42815K`) with **no** backend resource allocation (`o=0K i=0K`), so the growth is CPU memory `[H]`.
+- **Reading:** the frontend's library loads are the likely growth.
+  - `newLibraryWithURL:`/`newLibraryWithFile:` take `NSDataReadingMappedIfSafe`, which reads a file into memory on volumes Foundation does not consider safe.
+  - `nm_v2_mmap_read_file` maps only on a read-only mount.
+  - `nm_v2_extract_air_mtlb_data` copies the AIR slice of a fat or wrapped metallib.
+  - Each of those copies is private dirty memory charged to the process.
+- **Fix:**
+  - Metallibs under `/System`, `/usr`, `/Applications` and `/private/preboot` are always mapped.
+  - The AIR slice of an immutable backing is a no-copy view that keeps the mapping alive.
+  - The first three library loads log the footprint.
+
+**Hardware: `gpu44`** (BOOT `4f16a44d…`; system metallibs mapped, AIR slices without copies). The tablet ran to the R1 return with no GPU hang. The lock screen renders, and backboardd and other clients log library loads of 516 KB and 33 KB at 3.0–3.4 MB footprint `[H]`.
+- **cameracaptured:** it loads no Metal library and makes no backend allocation, yet it still grows from 14.3 MB after device setup to 44 MB, and it was still killed 78 times.
+- **Reading:** the growth is in cameracaptured's own work once a Metal device exists, not in the frontend's library or resource paths.
+- **Next (gpu45):** the watcher splits the footprint into anonymous memory, the malloc zones' bytes in use, compressed memory and the remainder (IOKit mappings and other ledgers).
+
+**Hardware: `gpu45`** (BOOT `2d229e25…`; footprint split). The tablet ran to the R1 return at 668 s with no GPU hang. cameracaptured reaches `fp=43967K in=43532K ma=30263K cm=0K rest=435K` `[H]`. The growth is private anonymous memory, 30 MB of it malloc in use, and less than 1 MB is IOKit or other ledgers.
+- **gpu44 retraction:** the claim that cameracaptured loads no library does not hold. The kernel keeps a process's latest text line, and the watcher's lines overwrite the library lines before the 15 s sampler reads them.
+- **Fix:** `newLibraryWithData:` maps the dispatch data and then passed no backing to the AIR extractor, which then copied the whole metallib to the heap. It now passes a no-copy view that retains the dispatch data.
+- **Next (gpu46):** the watcher line carries cumulative counters: libraries (count and AIR KiB), compiles and owned backend bytes.
+
+**Hardware: `gpu46`** (BOOT `2e4462c0…`; no-copy `newLibraryWithData:`, cumulative counters). The tablet ran to the R1 return with no GPU hang. cameracaptured reaches `fp=44058K in=43676K ma=30623K L=0/0K C=0 o=0K` `[H]`. It loads no library, compiles nothing and allocates nothing through the frontend, yet its malloc heap grows to 30 MB. Clients that render (libraries, 14 compiles, up to 25 MB of backend buffers) keep 1–7 MB of malloc.
+- **Reading:** the growth is cameracaptured's own work once a Metal device exists. It sets up GPU-backed capture paths that the 27 MB limit on this tablet does not accommodate, and this port has no camera.
+- **Fix (policy):** the client list accepts `!name` exclusions. The addon lists `*` and `!cameracaptured`, so every other process has the device and cameracaptured keeps the software renderer.
+
+**Hardware: `gpu47`** (BOOT `8dd8a81c…`; addon with `*` and `!cameracaptured`). The tablet ran to the R1 return with no GPU hang and no VM fault, and the lock screen renders as in gpu39 `[H]`.
+- **Clients:** backboardd, SpringBoard and RecentsAvocado opened the device.
+- **cameracaptured:** it kept the software renderer and ran once (one PID, no high-watermark kills).
+- **Other memory kills:** the only one in the log is `biomed` crossing 12 MB, once. It does that on every boot since before the GPU work (gpu39–gpu46, same PID 43) and never opens the device.
+- **This is the stable baseline:** the A610 3D path is on, every process except cameracaptured has the device, and the system stays up through the 600 s test window.
+
+**Idle clock scaling (host-verified, gpu48 pending).** gpu47's power lines show the A610 held at 320 MHz with GX powered throughout. Hardware clock gating (the Linux `a612_hwcg` table) has been on since G2. Raising the clock above 320 MHz would need RPM VDDCX corner votes, which this port does not make. Lowering the frequency at a fixed voltage is always safe, so mode 6 now scales the clock while idle:
+- **Hook:** NativeAdreno calls the weak `native_adreno_submit_will_kick` before every submission reaches the CP, including the recovery replay.
+- **Raise:** gta4l's hook restores the gfx3d RCG to 320 MHz under a spin lock.
+- **Drop:** an idle thread moves the RCG to XO (19.2 MHz) 100 ms after the last kick, once both rings have retired. PLL1, the GDSCs and the voltage are unchanged.
+- **Logging:** a `metal clock` monitor line counts drops, raises and failures.
+- **Off switch:** `gta4l-gpu-idle-clock=0` keeps 320 MHz.
+- **Also fixed:** the monitor printed a client's text line from the text-table slot with the same index instead of the slot with the same name, which put other processes' lines under `kernel_task`.
+- **Host:** `test-gta4l-gpu.py --require` and `test-gta4l-boot-args.py --require` pass.
+
+**Hardware: `gpu48`** (BOOT `02aab03b…`; idle clock scaling, client text paired by name). The tablet ran to the R1 return at 663 s with no GPU hang and no VM fault, and the lock screen renders as in gpu39 `[H]`.
+- **Idle clock:** the monitor shows `metal clock low=1 drops=19 raises=18 fails=0`. The GPU drops to XO between frames and returns to 320 MHz for every submission. The rings retired all 150 submissions.
+- **Correction to gpu42–gpu46:** with text lines paired by process name, the lines with `fp`≈44 MB, `ma`≈30 MB and no frontend work (`L=0 C=0 o=0`) are SpringBoard's (a large process with a high limit, which does not render). They are not cameracaptured's. The old slot pairing had put them under whichever client sat in the same slot. So the cause of cameracaptured's growth is not measured.
+- **What still holds:** cameracaptured crash-loops with the device (gpu41–gpu46) and runs once without it (gpu47, gpu48).
+- **Next (gpu49):** every process allowed again, with the corrected pairing, to read cameracaptured's own lines.
+
+**Hardware: `gpu49`** (BOOT `8ae45196…`; every process allowed, text paired by name). The tablet ran to the R1 return at 663 s with no GPU hang `[H]`.
+- **cameracaptured:** it was killed 81 times. Its own lines show where it dies: `fp≈28.9 MB` = `in≈3.4 MB` (malloc 1.9 MB) + 5 libraries (2.4 MB of AIR, mapped) + **25 MB of backend buffers it allocated** (`o=25088K`: two 12 MiB buffers, kind 1).
+- **Cause:** backend buffer memory is charged to the owning process's footprint, as GPU memory is on iOS. With a Metal device, cameracaptured asks for 24 MiB of buffers its 27 MB limit cannot hold. This port has no camera, so the `!cameracaptured` exclusion (gpu47) stays.
+- **Retraction:** gpu45's malloc reading (30 MB, SpringBoard's lines) does not apply to cameracaptured. The library-mapping fixes stand on their own, as private memory saved per client.
+- **Idle clock under the heavier load:** `drops=88 raises=87 fails=0`.
+
+**Shipping configuration (gpu50 pending).**
+- **Kernel:** the bring-up diagnostics are behind `gta4l-gpu-trace` (default 0). Bit 1 covers submission notes, dumps and surface readbacks; bit 2 covers screen thumbnails and screenshots. Idle clock scaling and the 15 s monitor counters stay on.
+- **Frontend:** the footprint instrumentation (forced kernel text, the allocation counters and the watcher) is removed. These stay: chip-aware storage-buffer descriptors, mapped system metallibs, no-copy AIR slices, and `!name` client exclusions.
+- **Addon:** `--clients '*,!cameracaptured' --a610-3d 1`.
+
+**Hardware: `gpu50`** (BOOT `e5ceb643…`; shipping configuration, `gta4l-gpu-trace=2` for the screenshots only). The tablet ran to the R1 return at 670 s `[H]`:
+- no GPU hang, no VM fault and no IB dump lines;
+- no high-watermark kill except `biomed`'s usual one;
+- backboardd, SpringBoard and RecentsAvocado on the device, and the lock screen renders as in gpu39;
+- idle clock `drops=8 raises=7 fails=0`, so the A610 sits at XO between the clock's once-a-minute redraws, and the rings retired all 19 submissions.
+
+**GPU hang recovery (host-verified, hardware pending).** Before this change gta4l registered no restart hook, so NativeAdreno's hang check could only log a hang (`hook=0`) and the GPU stayed stopped until reboot. gta4l now registers `gpuRestart` through `native_adreno_set_restart`. It follows the GMU-less `a6xx_recover` order:
+1. Halt the SQE (`CP_SQE_CNTL=3`).
+2. `NativeAdrenoRing::busHalt(gx_off)`.
+3. Pulse `RBBM_SW_RESET_CMD`, asserted for 100 µs.
+4. Run the verified `hw_init` program, then the UCHE GMEM window and `CP_SQE_INSTR_BASE`.
+5. `NativeAdrenoRing::restart(completed)`, then `CP_SQE_CNTL=1`.
+6. Send the a6xx `CP_ME_INIT` unfenced and wait for idle.
+7. Resume the ZAP through TZ: `SET_REMOTE_STATE(0, 0)`, the call `adreno_zap_shader_load` makes after the first load.
+8. Send `CP_SET_SECURE_MODE(0)`.
+
+NativeAdrenoSubmit then drops the guilty job and replays the rest. `gta4l-gpu-hangtest=1` exercises this path at boot.
+
+**Hardware: `gpu51`** (BOOT `75b57241…`; 30-minute soak, `gta4l-usb-return=1800`, shipping configuration with screenshots; the monitor continues at 60 s after its first ten minutes). The tablet ran to the R1 return at 1867 s `[H]`:
+- no GPU hang, VM fault or GPU-related memory kill;
+- all 258 submissions retired, about one a minute from backboardd's clock redraw;
+- idle clock `drops=43 raises=42 fails=0`;
+- the screenshot at about 27 minutes shows the clock at 2:04, against 1:44 at t=20, so the GPU still composites fresh frames.
+
+**Hardware: `gpu52`** (BOOT `3b6da109…`, kernel `f73f4b14…`; shipping configuration with `gta4l-gpu-hangtest=1` and screenshots). The tablet ran to the R1 return `[H]`:
+- **Hang recovery:** the hang-test IB stalled the CP on its `CP_WAIT_REG_MEM`. NativeAdreno detected the hang at 38.46 s (`hang #1 fence=12 hook=1`, SMMU `fsr=0`). gta4l's `gpuRestart` recovered in about 15 ms (`restart #1 completed=12 halt=0x0 zap=0`). NativeAdrenoSubmit dropped the guilty job (`guilty=1 replay=0`).
+- **After the restart:** the round's normal IB completed (`hangtest round matched=4/4 steps=20/20 ok=1`), and the ZAP resume through TZ returned 0.
+- **Rest of the run:** exactly one hang, the induced one, and no VM fault (`vmf0/0`); the rings retired every submission (`r0=24/24`); idle clock `drops=10 raises=9 fails=0`; no memory kill except `biomed`'s usual one. The screenshots at t=20 and t=38 show the lock screen rendered after the recovery.
+- **Unchanged from gpu51:** `cb0-fsr=00000400` in the self-test CP line, so it is not new.
+- **Interrupted first attempt:** it stopped during the image push, before any write; the pre-write checks show BOOT still held gpu51 (`8e75fca9…`).
+
+**Owner interactive image: `gpu53`** (BOOT `15e1dfe6…`, kernel `f73f4b14…`, payload `210dbafa…`; addon `metal-addon-a3d18` with `--clients '*,!cameracaptured' --a610-3d 1`). Built for an owner-present session with no automatic return: `gta4l-usb-return=0`, no `gta4l-gpu-hangtest`, `gta4l-gpu-trace` off. The 17 preflight gates pass. Written to BOOT and read back (post full p69 `608ab307…`; all 21 protected-region, manifest, vroot, EFS and RECOVERY checks match). Not booted; the tablet stays in TWRP for the owner.
+
+**Owner session on `gpu53`** (about 14.5 minutes of interactive use, log pulled from TWRP after the owner's own return). Owner report `[H]`: app and popup backgrounds are sometimes black, animations jitter, the UI is slower than on the software renderer, frequent tearing, some Photos thumbnails render red (a photo shows a legible thumbnail tinted red), and Safari's "can't open the page" message now renders. Log:
+- no GPU hang, no VM fault, no memory kill except `biomed`'s usual one; the rings retired all 3,880 submissions;
+- submissions peaked at about 22 a second (averaged over a minute) while in use, so frames stay well below the panel's 60;
+- one frontend refusal, in SpringBoard: `rc-4 at=emitter.cpp:1339 ... no_rp`, a state command outside a render pass in the A610 pre-scan; backboardd reported none.
+
+**Causes and changes for `gpu54`.**
+- **Tearing and black regions:** the 22H390 display (`scripts/build-gta4l-legacy-display-22H390.py`, `kickOnce`) copied a swapped surface into the GOP scanout as soon as the swap arrived. Its contract assumes a finished surface, which held for the software renderer, but the compositor swaps before its GPU work retires. The reference Adreno 740 port saw the ring busy in 98% of its flips, with flicker and black flashes, until its display waited for completion. The copy now first calls `gta4l_gpu_swap_wait` (`package/Gta4lGpuNative.cpp`). That waits, on the GPU interrupt and for at most 100 ms, until both rings have retired every fence submitted before the swap. `gta4l-gpu-swap-wait=0` restores the immediate copy. A `metal swap` monitor line counts swaps, swaps that found GPU work running, total and maximum wait, and timeouts.
+- **GPU load:** the `metal clock` line adds `load=busy/samples`: of the idle thread's 20 ms samples, those with unretired ring work.
+- **Red thumbnails, data:** backboardd sends a `tx` text line listing each distinct texture format it samples (`MTLPixelFormat:IOSurface fourcc[:swizzle][:2p]`), leaving out plain BGRA8.
+- **Frontend refusals:** the A610 pre-scan now records the refused command's index and opcode (`ci`/`op`, tag `a610_pre`/`a610_pre_in`).
+- **Host:** `test-gta4l-gpu.py --require` and `test-gta4l-boot-args.py --require` pass. The NativeMetal pm4 test binary passes under clang++ ASan/UBSan; the g++ runner lacks `libasan` on this host.
+
+**`gpu54`** (BOOT `d64b1791…`, kernel `c73e4291…` with one call site of `gta4l_gpu_swap_wait` in the display, payload `e0497146…`, bundle CDHash `2fbff7d5…`, addon `ea5bee45…` with `--clients '*,!cameracaptured' --a610-3d 1`; `gta4l-usb-return=0`). The 17 preflight gates pass. Written to BOOT and read back (post full p69 `6780749d…`, all 21 protected checks match). Not booted; the tablet waits in TWRP for an owner session.
+
+**`gpu55`: `gpu54` with Wi-Fi, at the owner's request** (BOOT `4591c66b…`, the `gpu54` kernel `c73e4291…`, payload `184f4ff9…`, the same addon; adds `gta4l-wifi=5`, the kernel-broker WPA2/WPA3 path verified in `w5rsn`). The payload checker allowed one diagnostic argument per image, so it now has a named pair, `--expect-diagnostic gpu-g6-wifi-w5`. That pair passes only with exactly `gta4l-gpu=6` and `gta4l-wifi=5` and none of the block-mode tokens. A single `gpu-g6` or `wifi-w5` expectation still refuses a payload that carries both. `test-gta4l-diagnostic-payload.py --require` passes, and the 17 preflight gates pass with the pair. Written to BOOT and read back (post full p69 `cf50aa37…`, all 21 protected checks match). Not booted. GPU and Wi-Fi have not run together in one boot before.
+
+**Owner boot of `gpu55`: reset into TWRP before the lock screen** (log generation 288, 518 blocks, none missing or torn, ending at 165.55 s; TWRP records `Power-off reason: PS_HOLD` and `Power-on reason: Hard Reset`) `[H]`.
+- **Cause:** `gta4l-wifi-supplicant-mount.patch` runs for any `gta4l-wifi >= 5` with a GpuAddon present. It mounted `/private/var/ngpu/xpc` over `/System/Library/xpc` and `/private/var/ngpu/wifi-bin` over `/usr/libexec` (`GTA4L-WIFI-SUPP ... xpc=5/0 bin=5/0` at 39.7 s). The GPU addon has no supplicant files, but the persistent Data volume still held the `w5sup2` supplicant addon's merged `launchd.plist`. That signature is outside the `gpu55` trust cache, so at 162.75 s `launchd_cache_loader` was refused (`isCdhashInTrustCache` `0xe00002f0`, cdhash `edd27bc4…`). On `gpu53` the same check returned `0x0`. launchd cannot finish early boot without it, and the tablet reset.
+- **GPU and Wi-Fi themselves:** the GPU self-test passed 4/4 rounds, and Wi-Fi came up and scanned 49 networks at 71 s. The compositor had not started.
+- **Fix:** both versions of the patch (`xnu-11417` and `xnu-10063`) now mount only when the GpuAddon being booted contains `xpc/launchd.plist`. The GPU addon does not, so it logs `addon has no xpc/launchd.plist; no mounts` and leaves `/System/Library/xpc` and `/usr/libexec` alone. `test-gta4l-wifi.py --require` passes.
+
+**`gpu56`: `gpu55` with the supplicant-mount fix** (BOOT `6e2cc0b9…`, kernel `64cd5a01…` (carries both the swap wait and the `addon has no xpc/launchd.plist; no mounts` path), payload `b1a7896f…`, addon `metal-addon-a3d19`; `gta4l-wifi=5`, `gta4l-usb-return=0`). The 17 preflight gates pass with `gpu-g6-wifi-w5`. Written to BOOT and read back (post full p69 `513e5f59…`, all 21 protected checks match). Before the write, the host's adb server had lost the tablet's ADB interface while it was in TWRP; it was restarted (`adb kill-server`), which does not touch the tablet. Not booted.
+
+**Owner session on `gpu56`** (974 s, log generation 289 or later, GPU and Wi-Fi together; photos and two videos from the owner) `[H]`.
+- **Owner report:** animations still jitter, and frames jump; parts of the screen show an earlier frame's content after a newer frame has drawn. Smoother than `gpu53`, but not 60 fps. Safari's top bar is black for some frames. Video ads have a teal/pink cast (green before). Photos thumbnails are still red. The home-screen widget shows hard horizontal bands instead of a smooth blur. Keyboard key shadows are drawn as hard black stair-steps. Plain JPEG images in Safari render correctly.
+- **Wi-Fi with the GPU:** the supplicant mount stays off (`addon has no xpc/launchd.plist; no mounts`); the owner browsed in Safari.
+- **GPU:** no hang, no VM fault; the rings retired 5,016 of 5,016 submissions. The idle-thread load was `1452/42991` samples, about 3.4%.
+- **Display swaps:** `swaps=5095 busy=3 wait=31ms max=22069us timeouts=0`. Almost no swap found GPU work in flight, though the frames are GPU-rendered. The kernel wait cannot cover work that is not yet submitted. For the compositor, NativeMetal waits until scheduled only for a command buffer that writes an external IOSurface outside the async path, and it offloads the rest to the real-time submit executor. On macOS, `finishExternalUpdate` drains that executor before scanout; iOS has no such drain. So backboardd's swap reaches the display before part of the frame's GPU work has reached the kernel, and the display copies a surface still holding an older frame. That matches the jumping frames and stale regions.
+- **Refusals:** SpringBoard `rc-4 at=emitter.cpp:1343 ci=2 op=47 tag=a610_pre`. Opcode 47 is `SET_GRAPHICS_CONSTANTS`, here with stage 5 (compute). The emitter accepts stage-5 constants outside a pass; the A610 pre-scan refused the whole compute batch.
+- **Census:** backboardd sent no `tx` line; the census skipped plain BGRA8, and it covered backboardd only. The other GPU clients included `mediaplaybackd`.
+
+**Changes for `gpu57`** (NativeMetal patch; kernel unchanged from `gpu56`):
+- **Swap order:** on iOS the compositor waits until scheduled after `-commit` for every command buffer with GPU work, except shadow-backed ones, whose surface updates only after completion. Every command buffer is then in the kernel, in commit order, before backboardd swaps, and the kernel swap wait covers the frame.
+- **Compute in the A610 pre-scan:** stage-5 `SET_GRAPHICS_CONSTANTS`/`SET_SHADER_UBO` outside a pass mark the batch as compute instead of refusing it.
+- **Census:** every GPU process reports. The line starts `tx<packed descriptors>` and names plain BGRA8 once. Once a process has sent error text, the census no longer replaces it.
+- **Host:** the pm4 test binary passes under clang++ ASan/UBSan.
+
+**`gpu57`** (BOOT `801cbdc9…`, kernel `64cd5a01…`, payload `379de708…`, bundle CDHash `a5204443…`, addon `metal-addon-a3d20`; `gta4l-wifi=5`, `gta4l-usb-return=0`). The 17 preflight gates pass with `gpu-g6-wifi-w5`. Written to BOOT and read back (post full p69 `8c9936b8…`, all 21 protected checks match). Not booted.
+
+**Owner session on `gpu57`** (1,134 s) `[H]`. Owner report: frames still flicker the same way, less often; some home-screen text looks blurry (not known whether this is new). Log:
+- no hang or VM fault; the rings retired 2,738 of 2,738 submissions; load `784/51613`;
+- `swaps=2652 busy=2 wait=3ms`, so the frames' GPU work had retired at almost every swap, even with the compositor now waiting until scheduled;
+- SpringBoard's compute batch now passes the pre-scan and stops at the A610 compute resource rule (`tag=a610_compute`, emitter.cpp:1394; compute that samples textures is not implemented on A610). SpringBoard's census: `tx6 80:BGRA 123:BGRA`;
+- backboardd has never sent a text line in any run, so its census is missing too: its kernel text channel does not deliver.
+- **Next hypothesis:** stale content with retired GPU work points at the CPU-to-GPU side. Apps draw their layer IOSurfaces with the CPU through cacheable mappings, and the A610 is not IO-coherent. NativeAdreno cleans an imported range before the GPU reads it, but `gpu-impw-seed-skip` (default 2) skips the clean when the range's IOSurface seed tag matches the last clean. A write that leaves the seed alone would then reach the GPU stale.
+
+**`gpu58`: `gpu57` with `gpu-impw-seed-skip=0`** (BOOT `519ac502…`, kernel `64cd5a01…`, payload `da26c1d3…`, addon `metal-addon-a3d20`), so every imported range is cleaned on every submission. The 17 preflight gates pass with `gpu-g6-wifi-w5`. Written to BOOT and read back (post full p69 `a77b333e…`, all 21 protected checks match). Not booted.
+
+**`gpu58` session** (627 s, log generation 291): no hang or VM fault; `swaps=2398 busy=2`. The owner gave no observation, so the effect of `gpu-impw-seed-skip=0` is not known from this run.
+
+**Change of method: automatic flicker runs.** The flicker had been judged by eye, a summary counter at a time. Two instruments replace that, so a run needs nobody at the tablet:
+- **`gta4l-frame-audit=1`:** the display hashes each copied frame as an 8x10 tile grid and logs `GTA4L-FA flip` for tiles that return to the frame-before-last's content, naming the frames' surfaces.
+- **`gta4l-touch-script=1`:** a kernel thread swipes through the touch driver's contact ring: unlock, the widget page and back, search, the home gesture; ten loops from 260 s, no taps.
+
+`gpu59` (default seed skip) and `gpu60` (`gpu-impw-seed-skip=0`) run the same script with the R1 return at 600 s and screenshots (`gta4l-gpu-trace=2`). The flip counts then compare the cache-maintenance hypothesis directly. Kernel `3921af4e…`; `test-gta4l-gpu.py --require` and `test-gta4l-boot-args.py --require` pass.
+
+**Hardware: `gpu59`** (automatic run, default seed skip; touch script ran 10 loops and finished at 398 s; R1 return at 667 s) `[H]`:
+- **Frame audit:** `frames=512 flip_frames=91 flip_tiles=301 same_surface=91`, with 138 `GTA4L-FA flip` lines in the log.
+- **Every flip comes from a reused buffer.** In all 91 frames with a flip, frame N used the same surface as frame N-2. The compositor alternates two surfaces, and the flipped tiles still hold that surface's frame N-2 content. So the region that changed in frame N-1 was neither redrawn nor copied back into the reused surface. The GPU is not reading stale data from a fresh surface: the cache-maintenance hypothesis that `gpu58`/`gpu60` test is unlikely to be the cause.
+- **Display swaps:** `swaps=716 busy=0`.
+- **Next suspect:** backboardd command buffers refused by the A610 pre-scan. That would explain the missing copy-back and blur passes, and why no GPU work is in flight at the swap. Nobody has seen such refusals because backboardd's kernel text channel delivers nothing (a delegated host task is on it).
+
+**Host work delegated, 2026-12-24,** each to an agent in its own scratch copy, host only, results as `REPORT.md` and patches:
+- YCbCr and video colours;
+- blur and sampling;
+- A610 compute with textures;
+- backboardd's kernel text channel.
+
+**Hardware: `gpu60`** (automatic run, `gpu-impw-seed-skip=0`; R1 return at 667 s) `[H]`:
+- **Frame audit:** `frames=768 flip_frames=178 flip_tiles=339 same_surface=178`, 116 flip frames by frame 512 against `gpu59`'s 91. All flips again come from a reused surface.
+- **Cache skip ruled out:** always cleaning imported ranges does not reduce the flicker. The cache-maintenance hypothesis is ruled out by measurement.
+- **Display swaps:** `swaps=879 busy=0`.
+- **The touch script works without anyone at the tablet:** the screenshot at about 345 s shows the App Library list (blurred backdrop), and at about 615 s the home screen with the banded widget the owner reported.
+
+**backboardd's text channel (delegated host task, integrated).**
+- **Correction to `gpu56`–`gpu59`:** backboardd's lines did reach the kernel. NativeAdreno filed the render server's text in `report2`, not in a client row (`NativeAdrenoPublish.cpp`, `kRenderServer`), so its `metal client` row was always empty, and the entries saying it "never sent a line" were wrong.
+- **What `report2` shows:**
+  - `gpu56`: backboardd's census `tx 70:- 115:- 1:- 30:- 30:LA08 500:420v:b456:2p`;
+  - **`gpu56` and `gpu57`: repeated refusals `rc-4 at=emitter.cpp:1370/1378 ci=9..1237 op=26 tag=a610_pre`.** Op 26 is `NM_CMD_BLIT_GENERATE_MIPMAPS`, refused by the A610 pre-scan's `default:` case, so whole compositor batches of up to about 1,200 commands were dropped. That fits the audit's reused-surface flicker, which is a frame never drawn, and the missing or black blur materials.
+- **Also:** from `gpu57`, the census flag that never cleared kept backboardd's census out, because its first line is the harmless `MTLBinaryArchive is unsupported`.
+- **Changes:**
+  - `gta4l-a6xx-gen6.patch`: every process, the render server included, gets its own text row, written per sender under `gTextLock`, so two senders no longer mix characters. Both tables grow to 16 rows, with `native_adreno_client_rows` and overflow counters `native_adreno_client_full`.
+  - The monitor reads 16 rows, prints 63 characters and logs `metal clients ... full`.
+  - The census now waits 90 s after an error line instead of stopping for good.
+- **Host:** `test-gta4l-gpu.py --require` and `test-gta4l-boot-args.py --require` pass.
+- **Build:** kernel `90c603f1…`, bundle CDHash `92861040…`, addon `metal-addon-a3d21`. `gpu61` runs it automatically.
+- **Follow-ups:** the blur agent now has A610 mip generation as its first deliverable, and the YCbCr agent has the census leads (`420v` sampled as format 500 with an invalid swizzle nibble `0xb`, and `LA08` as RG8).
+
+**A610 compute with textures (delegated host task, integrated; not yet on hardware).**
+- **Pre-scan:** compute batches accept linear, TILE6_3 and scanout-linear textures, views, heaps and IOSurfaces; UBWC and GMEM layouts are still refused (`tag=a610_cs_res`). Compute may share a batch with CP blits, 2D blits and render passes.
+- **Emission:**
+  - Turnip's A6XX static init runs once per compute batch;
+  - `emit_a610_engine_barrier` puts a full CCU/UCHE flush-invalidate plus a bindless-descriptor invalidate at every switch between CP, 2D, 3D and compute work;
+  - a dispatch after a draw pass must rebind its pipeline (`tag=a610_cs_rebind`);
+  - Turnip's instruction-cache workaround for compute shaders over 64 instruction units is emitted;
+  - a leading `BARRIER` with the 3D gate set no longer fails without a site.
+- **Tests:** `test_a610_compute_texture` and `test_a610_compute_after_blit` (chip 0x06010000, plus 0x06010001). The full pm4 suite passes under clang++ ASan/UBSan, and the A740 output and the hardware-run A610 draw stream are byte-identical to before.
+- **Open risks:**
+  - compute writes to swapped formats (BGRA8) through the sampling descriptor;
+  - `dispatchThreads` with a partial last threadgroup;
+  - indirect dispatch.
+
+**A610 YCbCr colours and 2D copies (delegated host task, integrated; not yet on hardware).**
+- **Colours:** for a bi-planar YCbCr texture (backboardd samples `420v` as MTLPixelFormat 500), the A610 hands the shader (Y, Cb, Cr) where Metal expects (Cr, Y, Cb, 1), the order NativeMetal already used for GBGR422/BGRG422. Luma read as Cr gives teal shadows, pink highlights and legible red detail, the owner's video ads and Photos thumbnails. The fix is `nm_a740_pack_texture_descriptor_for_chip` and the frontend's two descriptor call sites; A740 descriptors are unchanged.
+- **Census `0xb`:** the census stored `:2p` in bit 47, the top bit of the red swizzle nibble. `b456:2p` is the identity swizzle, and the flag moves to bit 63.
+- **A610 2D copies:** `GRAS_A2D_SRC_*` is 24.8 fixed point, and the source window was written in whole texels. Every A610 buffer-to-texture and texture-to-texture copy read a window 1/256 the size and stretched it; G3b had verified only clears on hardware. The 2D source info also gets `UNK20|UNK22`, as Mesa sets them.
+- **Host:** two new tests check golden words from Mesa's own `fdl6_view_init<A6XX>` and Turnip 2D-copy registers, built from the pinned Mesa. Both fail on the old code. With the compute and text-channel changes merged, the full pm4 suite passes under clang++ ASan/UBSan.
+- **Open:**
+  - whether CoreAnimation converts YCbCr in its own shader (then the fix is complete) or expects sampler conversion; the descriptor's `colorSpaceConversionMatrix` for format-500 textures would show which;
+  - `gpu53`'s green tint is not explained.
+
+**Hardware: `gpu61`** (automatic run; text-channel fix: kernel `90c603f1…`, addon `metal-addon-a3d21`; R1 return at 668 s) `[H]`:
+- **backboardd's own row now carries its lines:**
+  - `driver error -5: MTLBinaryArchive is unsupported` at 172 s;
+  - its census, `tx285 30:LA08 1:- 70:- 80:BGRA 80:- 115:- 30:-`;
+  - during the swipes, `rc-4 at=emitter.cpp:1378 ci=680|685 op=26 tag=a610_pre` at 352 s and 382 s. Whole compositor batches are refused at `NM_CMD_BLIT_GENERATE_MIPMAPS`.
+- **Frame audit:** `frames=768 flip_frames=336 flip_tiles=1526 same_surface=336`. The swipes now reach blur-heavy views (App Library, search), and 44% of frames have a reused-surface flip.
+- **Display swaps:** `swaps=855 busy=0`.
+- **Conclusion:** the dropped compositor frames come from the A610 refusing mip generation. The next build adds A610 mip generation (blur task), compute with textures, and the YCbCr and 2D-copy fixes.
+
+**A610 mip generation and frame-safe pre-scan (delegated host task, integrated; not yet on hardware).**
+- **Mipmaps:** `NM_CMD_BLIT_GENERATE_MIPMAPS` on A610 is one filtered, scaled 2D-engine blit per level, with a CCU/UCHE flush and invalidate around each level, for RGBA8, RGBA16F, A8, RG8, BGRA8 and BGRA8 sRGB.
+- **Sync commands:** fences, events and timestamps now emit on A610.
+- **Skipped, not fatal:** indirect draws and dispatches and visibility results are left out instead of refusing the frame; `NATIVE_METAL_A610_STRICT=1` refuses them again, with their site.
+- **2D copies:** the source window is fixed independently, with the same 24.8 finding as the YCbCr task.
+- **Ruled out:** sampler packing, inline samplers, bindless state, texture descriptors, A6XX static init and the viewport registers all match Turnip.
+- **Merge:** the change was merged three-way against the shared baseline together with the compute, YCbCr and text-channel changes. There were three conflicts: the copy window (the general `src_w`/`src_h` form kept), the pre-scan declarations (both kept) and one test assertion (both kept).
+- **Host:**
+  - the merged pm4 suite passes under clang++ ASan/UBSan, including `test_a610_generate_mipmaps`, `test_a610_compute_texture`, `test_a610_compute_after_blit`, `test_a610_ycbcr_descriptors_match_mesa` and `test_a610_a2d_copy_formats_match_mesa`;
+  - the bundle builds on the build Mac (CDHash `306e9d85…`), which compiles the frontend edits the tasks could not.
+- **`gpu62`** (kernel `90c603f1…` unchanged, addon `metal-addon-a3d22`) runs the swipe script and frame audit automatically.
+
+**Hardware: `gpu62`** (automatic run; all four delegated fixes merged; kernel `90c603f1…`, addon `metal-addon-a3d22`; R1 return at 664 s) `[H]`:
+- **Stability:** no hang, no VM fault; the rings retired 877 of 877 submissions.
+- **Refusals:** backboardd sent no refusal, only `MTLBinaryArchive is unsupported` and its census `tx167 80:BGRA 70:- 115:- 80:- 1:- 30:- 30:LA08`. The `op=26` refusals are gone.
+- **Frame audit:** `frames=768 flip_frames=163 flip_tiles=333 same_surface=163`, so 21% of frames still flip, against `gpu61`'s 44%. Every flip is again on a reused surface.
+- **The remaining pattern:** during the unlock animation, tile 76 (bottom centre, home indicator) flips back on every frame while about 22 tiles change normally. Each of the two surfaces keeps its own stale version of a region, and the compositor redraws only what changed since the previous frame.
+- **Conclusion:** backboardd behaves as if the surface it reuses already holds the frame it last showed. On Apple hardware something else keeps that true (presumably a copy outside the Metal path this port does not have).
+
+**Display copy-back (`gta4l-fb-copyback`, default 1).** After the copy to the scanout, `kickOnce` also writes the shown frame into the previous swap's surface through a writable Copyback mapping (two cached), cleans it to PoC, and only then retires the swap. That is before the compositor gets the surface back. If the compositor redraws the surface fully, the copy is overwritten. The audit summary adds `copybacks=`. `gpu63` runs it automatically with `gpu62`'s addon.
+
+**Hardware: `gpu63`** (automatic run; display copy-back, kernel `762402d9…`; addon `metal-addon-a3d22`; R1 return at 666 s) `[H]`:
+- **Stability:** no hang, no VM fault; the rings retired 768 of 768 submissions.
+- **Copy-back:** `copy-back on, 1200x2000 stride 4864`, and 510 copy-backs in 512 frames.
+- **Frame audit:** `flip_frames=56` by frame 512, against `gpu62`'s 98 and `gpu61`'s 246.
+- **The remaining flips are isolated:** 1–5 tiles during animations (16–48 tiles changing), or frames up to a second apart where the script returns to a screen. A moving element crossing a tile and a return to an earlier screen both read as a flip.
+- **Sustained flips are gone.** Counting the same tile flipping on three or more consecutive frames (the owner's flicker; `gpu62`'s unlock had tile 76 flipping for 25 frames):
+
+  | Run | Sustained runs | Longest |
+  |---|---|---|
+  | `gpu59` | 6 | 22 |
+  | `gpu60` | 5 | 52 |
+  | `gpu61` | 75 | 76 |
+  | `gpu62` | 6 | 55 |
+  | `gpu63` | **0** | — |
+
+**`gpu64`: owner interactive image** (`gpu63`'s kernel and addon, `gta4l-wifi=5`, `gta4l-frame-audit=1`, `gta4l-usb-return=0`, no touch script). The 17 gates pass with `gpu-g6-wifi-w5`. Written to BOOT and read back (post full p69 `ac8c2a3a…`, all 21 protected checks match). Not booted.
+
+**Owner session on `gpu64`** (photos from the owner) `[H]`:
+- **Fixed:** the flicker is gone, black backgrounds are gone, and the UI feels a little smoother. The keyboard was not tested.
+- **Colours changed but are still wrong:** Photos thumbnails are now bright green with legible detail (red before), and a Safari video ad is now purple (teal/pink before).
+- **Reading:** under the new (Cr, Y, Cb) order, green means correct luma with **Cb≈Cr≈0**. Zero chroma under the old order gives exactly the old red. The video's purple means chroma reads high or garbage. So the swizzle fix was right, and the bi-planar texture's second plane (CbCr) does not reach the GPU: zero for a fresh surface, stale for a recycled one.
+- **Candidates:** the plane-1 shadow path in `newTextureWithDescriptor:iosurface:plane:`, used when plane 1's row or offset is not 64-byte aligned and refilled from the IOSurface on CPU writes; cache cleaning of plane 1's range; or the plane-1 address and stride in the descriptor. Delegated to a host task (agent-chroma).
+
+**Owner session on `gpu64`, log** (856 s; no hang or VM fault; the rings retired 6,210 of 6,210 submissions):
+- **Frame audit:** `frames=6656 flip_frames=209` (3%), isolated flips only.
+- **Display swaps:** `swaps=6686 busy=1`; GPU load `2377/37275` (6.4%).
+- **Refusals:** backboardd refused three batches with `rc-4 at=emitter.cpp:9960 ... op=22`. `rc-4` is `NM_EMIT_ERR_BOUNDS_OVERFLOW`, from the A610 buffer↔texture copy's `covered()` check.
+- **Census:** `500:420v:2p`, now with the identity swizzle.
+
+**Second audit (another agent, audit only, 2026-12-24; the findings below were rechecked before acting):**
+- **B2T/T2B refusal, confirmed:** metal-plan emits `BlitCopyBufferToTexture`/`TextureToBuffer` with `resource_start: 0, resource_count: 0` and names both resources only through relocations (`batch_builder.rs`). The A610 `covered()` searched `cmd.resource_count` alone, so every staged upload refused its whole batch. `test_a610_buffer_texture_copy` had set `resource_count = 2` by hand.
+  - **Fix:** `covered()` also searches `cmd_relocs`, as the A610 buffer path's `a610_buffer_covers` already did, and accepts `NM_LAYOUT_SCANOUT_LINEAR`.
+  - **Test:** a planner-shaped case (empty range, two relocations) passes, and fails against the old check; a relocation set that does not cover the copy is still refused.
+- **YCbCr, corrected reading:** format 500 on AGX converts YCbCr to RGB in the sampler (`colorSpaceConversionMatrix`), and the A610 does not. The shader therefore reads raw (Y, Cb, Cr) as RGB: (0.9,0.5,0.5) red, then (0.5,0.9,0.5) green under the (Cr,Y,Cb) swizzle for bright content, and teal, then purple for dark. The chroma data is valid; the conversion is missing. This replaces the "empty chroma plane" reading, and the agent-chroma task was stopped. Delegated as agent-ycbcr2.
+- **CPU scheduling:** a single homogeneous 8-CPU Clutch cluster (`NO_ECORE`, `MAX_CPU_CLUSTERS 1`, no `config_sched_edge`). `gta4l-pcore-preference.patch` is an Edge-only hint and has no effect. The cpufreq readout masks a vote with `0x3ff`, and the A73 clock is never measured after the write. Delegated as agent-sched.
+- **Presentation cost:** about 3 × 9.6 MB of CPU traffic and two PoC passes per frame was an estimate. `gpu65` measures it: `GTA4L-FA cost` gives per-frame microseconds for the GPU wait, source invalidate, scanout copy, audit hash and copy-back, plus the frame rate.
+- **Not changed yet:** narrowing the compositor's commit wait. On iOS nothing orders the real-time executor's offscreen command buffers before an inline final one, so narrowing waits on measurements.
+
+**Hardware: `gpu65`** (automatic run; the B2T/T2B relocation fix, addon `metal-addon-a3d23`, bundle CDHash `36a31658…`; presentation timers, kernel `15ed6549…`; R1 return at 670 s) `[H]`:
+- **Stability:** no hang or VM fault; the rings retired 630 of 630 submissions.
+- **Refusals:** backboardd sent no refusal, only its startup line and census.
+- **Frame audit:** 24 flip frames by frame 256, isolated.
+- **First measured presentation cost per frame,** from `GTA4L-FA cost`:
+
+  | Step | µs per frame |
+  |---|---|
+  | GPU wait | 3 |
+  | Source invalidate | 2,494–2,654 |
+  | Scanout copy | 5,514–5,638 |
+  | Audit hash (diagnostic) | 1,560–1,625 |
+  | Copy-back | 7,306–7,990 |
+  | Worst frame | 25,586–39,039 |
+
+  Without the audit, presentation is about 15.5 ms of CPU per frame, and the compositor waits for it before its next frame.
+
+**Changes after `gpu65`:**
+- **Fused scanout copy and copy-back** (`gta4lCopyPixelsNcBack`): each source row is copied to the scanout and then to the copy-back surface while it is still in L1, so the frame is read from memory once. `copyBackTarget` and `copyBackFinish` replace `copyBack`, with one clean of the copy-back surface after the copy. `gpu66` measures it.
+- **GPU-side presentation** (A2D scanout copy and copy-back from the kernel, CPU fallback, behind a boot argument) is delegated as agent-gpupresent.
+
+**Hardware: `gpu66`** (automatic run; fused scanout copy and copy-back, kernel built after `gpu65`; addon `metal-addon-a3d23`) `[H]`:
+- **Stability:** no hang or VM fault; the rings retired 633 of 633 submissions.
+- **Frame audit:** 55 flip frames by frame 512, as in `gpu63`.
+- **Cost per frame:** `inval=2388–2505 copy=7936–8097` (scanout and copy-back writes in one pass) `back=2374–2407` (the copy-back clean only). That is about 12.8 ms without the audit hash, against `gpu65`'s 15.5 ms.
+
+**YCbCr format 500 on A610 (delegated host task agent-ycbcr2, integrated).** From the 22H390 dyld cache:
+- **When CoreAnimation uses format 500:** whenever the device answers yes to `supportsFamily:Apple1`, for `420v`/`420f`; it never asks `supportsYCBCRFormats`.
+- **What it expects back:** RGB from the sampler; CA's shader does no conversion.
+- **Apple's rule:** the driver uses the descriptor's `colorSpaceConversionMatrix` when one is set (CA never sets one). Otherwise it takes BT.709 or BT.601 from the IOSurface's matrix tag, and video or full range from the fourcc.
+- **The A610 fix:** a read-only format-500 import samples an RGBA8 shadow through the existing IOSurface shadow machinery. At submit, when the surface's seed changed, the CPU converts both planes into it with Apple's rules (new `ycbcr_convert.h`, with an 8-pixel vector path). The shadow is never written back. A740 is unchanged.
+- **Rollback:** a `NativeAdrenoMetal.ycbcr-raw` file beside the bundle restores the old behaviour.
+- **Census marks:** `:cv1` (BT.601), `:cv2` (BT.709) and `:cv3` (full range).
+- **Host and build:** the pm4 suite passes with the new conversion test, and the bundle builds on the build Mac (CDHash `f53c94b2…`, addon `metal-addon-a3d24`).
+- **Expected cost:** about 7–10 ms per new 1080p frame on the committing thread (estimated, not measured).
+
+**`gta4l-touch-script=2`** unlocks and taps Photos in the dock once (kernel `793f6303…`). `gpu67` runs it with the YCbCr addon, so the screenshots show the library thumbnails.
+
+**`gpu67`** (YCbCr shadow addon `metal-addon-a3d24`; touch mode 2) `[H]`: no hang or VM fault, 82 submissions. The single unlock swipe did not take, and both screenshots show the lock screen, so Photos never opened and the YCbCr path was not exercised. Mode 2 now repeats the home gesture twice before the tap.
+
+**AMP + Edge scheduling (delegated host task agent-sched, integrated; not yet booted with it active):**
+- **`gta4l-amp-topology.patch`:** `__ARM_AMP__`, `MAX_CPU_CLUSTERS 2`, no `NO_ECORE`. xnu-11417 has no `config_sched_edge`; Edge follows `__AMP__`. CPU cluster types come from the ADT, as `AppleARMSMP` does, overriding ArmCpu's boot-cluster type. `ml_cpu_init_completed()` is called from a thread after every CPU is up (it waits at most 10 s; a second call is ignored).
+- **`gta4l-edge-policy.patch`:** P is preferred for FIXPRI/FG/IN/DF and E for UT/BG. Fixed-priority, FG and IN never move P→E; E→P is steal-only. Realtime threads avoid cpu0.
+- **`dts/gta4l-amp.dts`:** cluster tags, used only for 22H390 through a `device_tree` override in `board.toml`; the 17.7.11 kernel shares `gta4l.dts` and stays one cluster.
+- **Rollback and tuning:** `gta4l-amp=0` gives one cluster with no rebuild; tuning arguments `gta4l-edge-*`.
+- **cpufreq:** the `2995` MHz readout is the LMh thermal cap in register 0x704 (156 × 19.2 MHz), not the clock. The line now reports the written row, the readback, the raw vote and per-CPU measured clocks. A73 row 8 (2016 MHz) is the top non-turbo step.
+- **Side effect on the panic cave:** the patches grew the kernel text before the 22H390 panic-screen cave, so `entry_probe_panic_cave` moved from `0xfffffff0074ce04c` to `0xfffffff0074d504c` (the same 0xfb5-byte zero run, measured in both kernels). Until then the payload step refused the image.
+
+**GPU presentation (delegated host task agent-gpupresent, integrated; not yet on hardware).**
+- **Path:** `gta4l-fb-gpu=1|2`, default 0. After the swap wait, `kickOnce` calls `gta4l_gpu_present()`. It submits one A610 2D job (141 words, `package/Gta4lGpuPresent.h`, matching NativeMetal's `emit_a610_a2d_copy` plus a leading `CACHE_INVALIDATE` 0x31 and a trailing wait) that copies the frame to the GOP scanout and into the copy-back surface, then sleeps on its fence.
+- **NativeAdreno change** (folded into `gta4l-a6xx-gen6.patch`): the kernel connection may import a kernel `IOMemoryDescriptor` directly, because the existing import pins pages of the calling task, and `kickOnce` can run on a backboardd thread. The scanout is imported once as a physical range; surfaces are cached in 4 slots.
+- **Fallback rules:**
+  - any mapping or submit failure presents that frame with the CPU;
+  - a job past its 50 ms deadline is waited for up to 2 s more before the swap retires;
+  - a job still unfinished after that, or a GPU recovery during a job, disables the path for the boot.
+- **Counters:** the monitor's `metal present` line; `GTA4L-FA cost` adds `gpu=` and `fallback=`.
+- **Host:** `test-gta4l-gpu.py` (with the new `test-gta4l-gpu-present.c` emitter test) and `test-gta4l-boot-args.py` pass.
+
+**Hardware: `gpu68`** (YCbCr shadow addon `metal-addon-a3d24`; kernel `bcbad371…` + touch-mode-2 retry, with the AMP/Edge patches compiled in and turned off with `gta4l-amp=0`; touch mode 2; R1 return at 666 s) `[H]`:
+- **Stability:** no hang or VM fault; the rings retired 162 of 162 submissions.
+- **Scheduler, off:** `Scheduler: Default of edge`, `gta4l amp: cluster 0 type E cpus 0xff`, `8 cpus in 1 clusters`, as intended for `gta4l-amp=0`.
+- **cpufreq readout:** `7/1804 8/2016 ... mhz=1804/1804/1804/1804/2015/2015/2015/2015 cap=2995/2995`. The A53s run at 1804 MHz and the A73s at 2015 MHz; 2995 is the LMh cap.
+- **Photos opened** (a `Photos` client row), and backboardd's census shows `500:420f:cv…`: the format-500 conversion path runs.
+- **Colours fixed:** in both screenshots (about 345 s and 615 s), the Photos library thumbnail, the "Recent Days" card and the pinned collection previews render neutral grey and white, matching their source screenshot, where `gpu64` showed them bright green and `gpu56` red. The video ads are not checked yet (an owner check: Safari with a video).
+
+**Hardware: `gpu69`** (GPU presentation `gta4l-fb-gpu=1`, kernel `f4988718…`; YCbCr addon; `gta4l-amp=0`; swipe script; R1 return at 663 s) `[H]`:
+- **Stability:** no hang or VM fault; the rings retired 2,028 of 2,028 submissions.
+- **Presentation:** `metal present frames=1008 backs=1007 cpu=0 timeouts=0 recovered=0 dead=0 imports=3/0 call=10986us max=21747us`. Every frame went to the scanout through the A610 2D engine, with no CPU fallback.
+- **Cost per frame:** `inval=0 back=2`, and `copy=10703–11960` µs is now the GPU job's wall time with the display thread asleep (two 9.6 MB copies at about 1.7 GB/s). The CPU no longer spends about 12.8 ms a frame; the swap still waits about 11 ms for the job.
+- **Frame rate:** `fps_x10=67–76` over the script's spans, against `gpu66`'s 43–64 for the same script (spans include idle time, so this is indicative only).
+- **Frame audit:** 22 isolated flip frames by frame 768.
+- **Screenshots:** at about 615 s the widget page (battery and data widgets) is drawn correctly into the GPU-written scanout.
+- **Next for speed:** the swap need not wait for the copy-back half before retiring (only the scanout copy must precede a possible reuse), and the two copies could overlap the compositor's next frame.
+
+**Hardware: `gpu70`** (AMP/Edge on by default; GPU presentation; YCbCr addon; swipe script; R1 return at 667 s) `[H]`:
+- **Scheduler:** `Scheduler: Default of edge`; `gta4l edge: policy=1 preferred FIXPRI-DF=1 UT-BG=0 (E=0 P=1)`; cpu4–7 corrected from the driver's cluster 1 type 1 to topology type 2 (P); `cluster 0 type E cpus 0xf`, `cluster 1 type P cpus 0xf0`; `cpu init completed, 8 cpus in 2 clusters`.
+- **cpufreq:** `mhz=1804/1804/1804/1805/2015/2016/2016/2016`.
+- **Stability:** no hang or VM fault; the rings retired 2,150 of 2,150 submissions.
+- **Presentation:** `metal present frames=1069 cpu=0 timeouts=0 dead=0`.
+- **Frame audit:** 19 isolated flip frames by frame 1024.
+- **Throughput, same script as `gpu69`:** 1,069 frames presented against 1,008, and `fps_x10=88/67/91` against 76/67/74.
+
+**`gpu71`: owner morning image.**
+- **Contents:** kernel `f4988718…` (AMP/Edge on), addon `metal-addon-a3d24` (YCbCr shadow), `gta4l-fb-gpu=1`, `gta4l-wifi=5`, `gta4l-usb-return=0`, frame audit off (its hash costs about 2.3 ms a frame).
+- **Checks:** the 17 gates pass with `gpu-g6-wifi-w5`. Written to BOOT and read back (post full p69 `fc807e36…`, all 21 protected checks match).
+
+**Hardware: `gpu72`** (touch mode 3, with the AMP/Edge and GPU presentation stack of `gpu71`) `[H]`: no hang; `metal present frames=163 cpu=0 dead=0`. After the reboot, unlocking returned to Photos and the search swipe only scrolled the library, so the keyboard was not shown and the key shadows remain an owner check. The Photos thumbnails are neutral again in both screenshots. Afterwards `gpu71` was written back to BOOT and read back (post full p69 `fc807e36…`, as before). The first retry was refused before writing because its tag (`gpu71b`) did not match the preflight record.
+
+**Owner run: `gpu71o`** (the `gpu71` image, booted and used by the owner) `[H]`:
+- **Stability:** no hang or VM fault; `metal present frames=8806 backs=8805 cpu=0 timeouts=0 dead=0`; `metal gpu ... r0=17928/17928`.
+- **Owner report:** video colours in Safari correct; no flicker; tearing remains; still laggy. Control Center draws its module glyphs as opaque black squares, keyboard key shadows show black stair-steps, and the home-screen widget is banded.
+- **Lag:** each swap spends `call≈11 ms` in the presentation job (two 9.6 MB 2D-engine copies) on the compositor's thread.
+- **Census:** backboardd samples `80:BGRA 70 115 80 1 30 30:LA08 500:420v:cv2`, so A8, RG8, LA08 and RGBA16F textures are in use.
+
+**Hardware: `gpu73`** (diagnostic phases `gta4l-nm-phases=4`, touch mode 4, addon `metal-addon-a3d25`; R1 return at 907 s) `[H]`:
+- **Method:** one boot, five 80 s windows. In each window the touch script opens Control Center, the search keyboard and the widget page, logs black-pixel counts per 250-row band (`metal measure`) and a 240×400 screenshot. Phase 1 put a full A610 barrier before every draw, 2 sampled LA08/L008 surfaces as luminance, 3 sampled A8 as R8 with `(0,0,0,R)`, 4 combined all three.
+- **Result:** with the per-draw barrier (phases 1 and 4) Control Center draws every glyph and no black square (`cc black` band 0 = 0); without it (phases 2 and 3) the squares remain (`1485`). The texture-format changes have no effect. The black squares are a missing cache barrier inside an A610 batch, not a format bug.
+- **Unchanged:** the widget's banding is the same in every phase, so it has another cause. The keyboard was dark-themed and the 240×400 screenshots cannot resolve key shadows.
+- **Phase 0** caught the tablet on its boot logo at 276 s, so it gave no baseline; later windows start at 320 s (`gta4l-nm-phase-start`).
+- **Stats line:** backboardd binds framebuffer-fetch pipelines often (`fb13169` binds, `fbb12851` framebuffer-fetch barriers, `d61839` draws, `ps11428` passes in `b838` batches) and leaves no command out (`sk0`).
+- **Reading of the code:** an A610 batch with draws is one IB segment (`max_segments = 1`). The A740 path gets a CCU flush and UCHE invalidate at every segment boundary (`close_current_segment`, `ensure_a740_3d_static_init`); on A610 a pass end only flushes the CCUs, and nothing invalidates UCHE before a later pass or 2D-engine copy reads what an earlier one wrote. Only batches with compute get the engine-transition barrier.
+
+**Hardware: `gpu74`** (barrier phases, `gta4l-fb-gpu-async=1`, `gta4l-mdp-probe=1`, `gta4l-dp-class-d=0`; addon `metal-addon-a3d26`; R1 return at 965 s) `[H]`:
+- **No phase data:** a system alert (a long left and a short right button) covered the home screen from before 332 s and took every gesture; Control Center never opened, and every measurement is the same screen. The next run records the alert at full resolution and taps its right button.
+- **Asynchronous presentation:** `metal present frames=224 cpu=0 timeouts=0 dead=0 call=187us retire=12us/24us`. The swap now spends about 0.2 ms in presentation instead of about 11 ms, and the previous job had always finished by the next frame. No hang or VM fault.
+- **MDP probe:** skipped, because GCC's display AHB branch read `0x8000000b` (CLK_OFF set, but enabled and hardware-gated). The gate now accepts a hardware-gated branch.
+
+**Hardware: `gpu75`** (phases 0–5 from 320 s, touch mode 4 with full-resolution crops, async presentation, `gta4l-mdp-probe=1`, `gta4l-dp-class-d=0`; addon `metal-addon-a3d27`; R1 return at 1027 s) `[H]`:
+- **Phases:** 1 a full A610 barrier at every pass and blit boundary, 2 one before every framebuffer-fetch draw, 3 a UCHE invalidate at every pass and blit boundary, 4 one before every draw, 5 linear filtering where a sampler asked for nearest. The log ring kept phases 1–5; phase 0 and the alert crops were overwritten by the screenshots.
+- **Control Center:** band-0 black pixels `1485 / 0 / 1485 / 0 / 1485` for phases 1–5. Only the framebuffer-fetch barrier (2) and the per-draw barrier (4) draw the module platters and glyphs; with the boundary barriers or linear filtering, the platters are missing and the glyphs are black squares.
+- **Keyboard:** the full-resolution crop of the top key rows shows the black stair-step shadow strip in phases 1 and 5 and clean key shadows in phases 2, 3 and 4 (band-7 black pixels 895 against 403).
+- **Widget page:** unchanged in every phase; the home-screen widget's banding has another cause.
+- **Fix:** every draw of a framebuffer-fetch pipeline on A610 now takes the full A610 barrier (`IbWriter::a610_draw_barrier_` mode 2, the emitter's default); phase 2 now means the old behaviour.
+- **MDP probe:** INTF_1 runs (`en=1`), `HSYNC_CTL` period 1252 pixels, `VSYNC_PERIOD_F0` 2,649,232 = 2116 lines, active lines 46–2045 (`DISPLAY_V_START/END_F0`); the line counter runs 0–2115 at 7.86 µs a line and the frame counter steps at the wrap. This is the timing `gta4l-fb-vsync` uses.
+- **Presentation:** `frames=1280 cpu=0 timeouts=0 dead=0 call=136us retire=15us/878us`; no hang or VM fault.
+
+**Hardware: `gpu76`** (the framebuffer-fetch barrier by default, `gta4l-fb-gpu-async=1`, `gta4l-fb-vsync=1`, `gta4l-dp-class-d` on, frame audit; touch mode 4, one round; addon `metal-addon-a3d28`, kernel `eec7b013…`; R1 return at 667 s) `[H]`:
+- **Stability:** no hang or VM fault; `metal present frames=456 cpu=0 timeouts=0 dead=0`.
+- **Tear-free start:** `present vsync total=2116 active=46..2045 line=7876ns row=1340 ready=1`; `vsync=286/170/6060us/11794us`: 286 jobs waited for the safe window (6.1 ms on average, 11.8 ms at most), 170 started at once. `call=3961us` per swap now includes that wait.
+- **Frame audit:** `frames=256 flip_frames=11` (isolated), `fps_x10=58` over the script's span.
+- **Control Center** (opened over Safari, which the unlock restored): light material, every module glyph drawn, `cc black` band 0 = 0.
+- **Wallpaper:** still black at about 340 s. PosterBoard (pid 168) and its poster extensions' containers appear in the kernel log; whether its data store now opens needs the unified log or the owner.
+
+**`gpu77`: owner image, not written.**
+- **Contents:** kernel `eec7b013…`, addon `metal-addon-a3d28`, `gta4l-fb-gpu=1 gta4l-fb-gpu-async=1 gta4l-fb-vsync=1 gta4l-wifi=5 gta4l-usb-return=0`, the protection-class patch on by default. The 17 gates pass with `gpu-g6-wifi-w5`.
+- **Refused before writing:** the flash tool's protected-partition check found EFS changed since the `gpu76` write (it matched before and after that write). BOOT still holds `gpu76`.
+- **What changed (read only, compared with the verified EFS backup, which still matches the recorded hash):** one 4 KiB block, and in it one byte: the ext4 journal (JBD2) superblock's `s_feature_compat` went from `0x1` (`JBD2_FEATURE_COMPAT_CHECKSUM`, the obsolete v1 journal checksum) to `0`. The journal sequence is unchanged and its start is 0 (clean); no file data, inode or bitmap block changed. TWRP's fstab mounts `/efs` read-write at every boot (`EXT4-fs (mmcblk0p64): mounted filesystem with ordered data mode` at about 5 s, later shown `ro`), and only a Linux ext4/JBD2 driver writes that field; XNU has no ext4 driver. So TWRP's own mount cleared the flag during the TWRP session after `gpu76`.
+- **Owner decision:** accept the new EFS state. EFS and SEC_EFS were read again first (unchanged since the diff); the flash tool now expects the new EFS hash, and the backup and the changed image are both kept outside the tree.
+- **Written:** `gpu77` to BOOT and read back (post full p69 `af1b62b6…`, all 21 protected checks match), not booted.
+
+**Owner run: `gpu77o`** (the `gpu77` image) `[H]`: Control Center draws correctly. Tearing is not reduced, it is still laggy, Settings > Wallpaper still shows "Wallpaper Limit Reached", and the home-screen widget is still banded. `metal present frames=643 vsync=394/249/5397us/11701us`; no hang.
+
+**USB pairing prompt.** gpu74 and gpu79 lost their touch scripts to an alert. The owner identified it as iPadOS's "Trust This Computer?" prompt, raised by the bridge PC's usbmuxd. With the owner's approval, usbmuxd is masked on the bridge (`systemctl mask usbmuxd.service`; undo with `unmask`); gpu80 showed no prompt. The touch scripts never tap it.
+
+**465 MHz** (`gta4l-gpu-fast`, owner-approved first step) `[H]`: the Wi-Fi stack's RPM vote holds VDDCX at level 416 (acknowledged in every Wi-Fi run). With that vote present the idle thread retunes GPUCC PLL1 to 930 MHz while gfx3d is parked on XO: `metal clock fast 930 MHz (gfx3d 465 MHz): pll1 mode=c0000007 l=30 alpha_u=70 cx=416` (gpu78–gpu81, about 33 s after boot), with no hang or recovery.
+
+**Frame pacing** (`gpu80`, touch mode 5, 465 MHz) `[H]`: during the swipe loops about 100–116 frames a loop in every presentation mode. Most frame gaps are 25–50 ms (about 20–30 fps). GPU load is about 27% during the loops, the job submission takes about 0.1 ms, and the tear-free wait costs about 0.4 s a loop. The frame rate is limited on the CPU side (backboardd and NativeMetal), not by the GPU or presentation. `gpu82` profiles that CPU time (`gta4l-nm-cpuprof`).
+
+**Wallpaper** `[H]`: the first `gta4l-dp-class-d` patch never fired. apfs.kext always reports `va_dataprotect_class` as supported and returns the inode's stored class, 0 on this volume (it drops class changes). The revised patch also maps class 0 to D on writable non-content-protected mounts and logs once; gpu80 shows `gta4l-dp-class-d: apfs class 0, reporting D` at 158 s. The background was still black during that run. In gpu77o, PosterBoard had crashed on its nil data store when the wallpaper screen opened.
+
+**Hardware: `gpu81`** (tearing trace and strip copy, banding phases; addon `metal-addon-a3d29`) `[H]`:
+- **Tearing cause confirmed:** `metal scan pipe=1 flip_ud=1`. The DPU pipe fetches the GOP framebuffer bottom to top, so a top-to-bottom copy crossed the scan wherever it started.
+- **Fix:** `gta4l-fb-vsync` now copies the frame in 16 strips in fetch order, inside a start window computed from measured copy times (`metal vsync bands=16 flip=1 win=1534..2043`). Copies take 3.7–7.0 ms (about 5.1 ms on average); the job starts 35–85 µs after the kick.
+- **Trace verdict:** with the GPU's always-on counter stamped at each copy's start and end, `metal scan tear torn=0/0/0 clean=754`.
+- **Banding:** the widget's four flat levels (0x77/0x83/0x90/0x9d) turn green-free only in the phase that tints "other" textures (not IOSurface-backed, not mipmapped, not 8 texels or smaller). The bands are already in an offscreen render target that the compositor samples. Turnip's `ij_linear_pixel` rule (phase 5) does not change them; there is no Tier-2 descriptor use.
+
+**`gpu82`/`gpu83`** (touch mode 5 with the driver's CPU profiler, `gta4l-nm-cpuprof`) `[H]`: no profile. In gpu82 the home gesture started in iPadOS's bottom-left corner (x 150), the screenshot gesture, and the loops stopped drawing after loop 1; the gestures now start at x 250. In gpu83 the profiler crashed backboardd as soon as it started, and every restart started it again (`metal client backboardd o17 c16`). The screen froze until the owner forced the reset. The profiler is not used on this board; `gta4l-nm-timing=1` measures commit timing with plain atomics instead. The strip copy's trace again showed `torn=0` (clean=339).
+
+**Owner run: `gpu84`** (only the finished fixes: framebuffer-fetch barrier, asynchronous strip-copied tear-free presentation, 465 MHz, protection class D, Wi-Fi; addon `metal-addon-a3d30`, kernel `8820795f…`; no diagnostic arguments) `[H]`:
+- **Tearing:** no longer noticeable.
+- **Keyboard key shadows:** correct.
+- **Control Center:** correct.
+- **Wallpaper:** a gradient wallpaper can be chosen and is drawn; an image wallpaper cannot yet (left for later).
+- **Still laggy.**
+- **Home-screen widget:** still banded, now tinted by the blue wallpaper behind it. This fits a blurred-backdrop base with a separate stepped gradient on top.
+
+**`gpu85`/`gpu86` and stopping** `[H]`:
+- **gpu85 (banding round 2):** the touch script's unlock started at x 250 and did not unlock. Every window measured the lock screen, so the draw behind the widget's steps is still unidentified.
+- **gpu86 (`gta4l-nm-timing=1`, timing in `commitAndWaitUntilSubmitted`):** backboardd crashed and restarted from its first frame (`o13 c12`) and presented nothing. The CPU profiler crash in gpu83 and this crash both read `CLOCK_THREAD_CPUTIME_ID` on the compositor thread. Neither instrument is used on this board.
+- **Decision:** at the owner's request no further diagnostic runs were made. The planned gpu87 (passive band recorder) was stopped before flashing, and `gpu84` was written back to BOOT (post full p69 `3ecf1c3d…`, identical to its first write, 21 protected checks match).
+- **Open:** the widget banding (cosmetic; a passive recorder, `gta4l-nm-band-record=1`, is built but untested on hardware) and CPU-bound lag (backboardd frames at about 20–30 fps with the GPU about 27% busy). The lag needs a CPU breakdown that does not use thread CPU clocks.
+
+**`gpu87`** (presentation worker thread A/B, `gta4l-fb-present-thread`; commit timing, `gta4l-nm-timing`, wall clock only) `[H]`:
+- **Frames per loop:** 82 and 95 with the display thread presenting (`thread=0`); 110–113 with the worker presenting (`thread=1`, one loop 153). The worker's strip copies tore.
+- **Commit timing:** backboardd's commit took about 24.8 ms. Of that, 2.4 ms was the emit and submission and 22.4 ms was the wait until the submission was scheduled. 15.5 ms passed between commits.
+
+**`gpu88`** (fence waiters woken by the GPU interrupt, `gta4l-gpu-irq-wake`, default 1; the worker runs only when frames are queued) `[H]`:
+- **`thread=0`:** 123 and 121 frames a loop, torn 1 and 0. The average fence wait per loop was 7.5–7.7 ms. This is the fastest tear-free setting so far.
+- **`thread=1`:** 102–111 frames a loop, torn 21–40 a loop.
+
+**`gpu89`** (CPU-scheduler audit steps 1 and 2, [cpu-scheduling-audit.md](cpu-scheduling-audit.md)) `[H]`:
+- **Changes:** slim A610 barriers on by default. The `hasDirectCaptureWrite` wait in the commit is dropped. The display swap wait sleeps on the GPU interrupt. The kernel polling threads are soft-bound to the E cluster, Wi-Fi polls less often, and the monitor reads EPSS.
+- **Result:** 80–88 frames a loop with tear-free on; with it off, 117 and then 59.
+- **Where the wait went:** it moved out of the commit (4.6 ms) into the display swap. 1072 of 1088 swaps waited, about 20 ms each, and 39.9 ms passed between commits. Fence waits averaged 8.5–17 ms a loop.
+
+**`gpu90`** (`gpu89` + `gta4l-nm-cap-sync=1`) `[H]`:
+- **Result:** 83–91 frames a loop. Loop 0 had only 33, because the compositor's first frames came late.
+- **Where the wait went:** back into the commit (24.1 ms). One swap waited, and 19.8 ms passed between commits. Fence waits averaged 11.5–13.3 ms a loop.
+
+**Reading of gpu88–gpu90** (gpu92 below shows the difference between runs was noise):
+- **Not the cause:** neither the capture wait nor the swap wait made gpu89 slower. gpu90 puts the wait back in the commit and runs at the same rate.
+- **The GPU jobs got longer:**
+  - **Jobs over 8 ms:** 36% of all jobs in gpu88 (a count that includes the worker's strip jobs), 90–93% in gpu89/gpu90.
+  - **GPU-busy samples per frame:** about 1.15 in gpu88's `thread=0` loops, about 1.6 in gpu89/gpu90. Every run has about 140 busy samples a loop, spread over fewer frames.
+- **First suspect:** of the gpu89 changes, only the slim barriers change what the GPU executes. `gpu91` ruled them out.
+- **Tearing:** every loop with tear-free on and the display thread presenting shows torn 0–1. The totals of about 230 torn come from the loops that turn tear-free off or present from the worker.
+- **CPU clocks:** both clusters read their top EPSS state (`st=7/8`). The cap field decodes as 2995 MHz on the E cluster, which the Cortex-A53 cluster cannot reach, so that decode is wrong.
+
+**`gpu91`** (`gpu90` + `gta4l-nm-slim-fbf=0`: the full A610 barriers again; same kernel and NativeMetal build) `[H]`:
+- **Result:** 77–90 frames a loop (loop 0: 35). Fence waits averaged 11.9–13.3 ms a loop, and 93% of jobs were over 8 ms. This is the same as gpu90.
+- **Verdict:** the slim barriers did not cause the drop and stay on.
+- **Remaining candidates:** the kernel-side gpu89 changes, and whether gpu88's two loops repeat at all. `gpu92` reflashes gpu88's exact boot image (`f24fcde0…`) to check.
+
+**`gpu92`** (gpu88's boot image again, byte for byte: `f24fcde0…`, post full p69 `ec5705bb…`) `[H]`:
+- **Result:** the display-thread loops gave 43 and 77 frames; gpu88 gave 123 and 121 with the same image. The worker loops gave 81–139.
+- **Verdict:** the gpu88-to-gpu89 drop was variance between runs; no gpu89 change cost frames.
+- **What predicts a fast loop:** loops that repeat the same gestures differ by up to 1.8× between runs and within one run. The fast loop has the short fence waits: 139 frames with 6.1 ms, against 77–97 frames with 8.0–12.6 ms. Something below the GPU changes speed while the content stays the same.
+- **Method:** frame counts from a single run cannot rank small changes. A comparison needs repeated loops in both settings, or a direct measure of what varies. `gpu93` reads the DDR clock (memory controller, read only) after every swipe and the GPU bus clocks once a loop (`gta4l-clk-measure=1`); nothing on this board votes DDR or bus bandwidth.
+
+**`gpu93`** (`gpu90` + DDR clock readout + `gta4l-clk-measure=1`) `[H]`:
+- **DDR and bus clocks are steady:**
+  - **DDR:** 1555 MHz at every sample (memory-controller clock period at `0x0447d220`, read only), whether idle or animating.
+  - **GPU bus branches:** `bimc_gpu_axi` and `memnoc_gfx` at 384 MHz in every loop.
+  - **NoC clocks:** snoc 136–197 MHz, cnoc 57–73 MHz.
+- **Verdict:** the board's missing DDR and bus votes do not limit the GPU. The loops still vary from 76 to 117 frames with these clocks unchanged.
+- **Present job:** `metal scan ... copy=5421/3702/7297us back=5220us`. The scanout copy and the copy-back together take about 10.6 ms of GPU time per frame.
+- **Copy rate:** one BGRA8 pixel per GPU clock (2.4 Mpx at 465 MHz = 5.16 ms), so the 2D engine's texel rate limits the copy, not DDR.
+- **Next:** `gta4l-fb-wide` copies the same bytes as 8- or 16-byte integer texels, as NativeMetal widens its linear copies. `gpu94` alternates the formats loop by loop.
+
+**`gpu96`** (Phase 0 baseline: touch mode 5 measures only the motion windows, a gesture and the 900 ms after it; GPU job time by submitter; the shadow census; the display/SMMU preflight; `gpu-timeline=1`; addon `metal-addon-a3d37`, kernel `f5971cb5…`) `[H]`:
+- **Frame pacing in motion:**
+  - **Intervals:** p50 46–55 ms and p95 67–96 ms in all eight loops.
+  - **Share over 34 ms:** 74–80%.
+  - The compositor presents about every third 60 Hz refresh.
+- **GPU work per frame:**
+  - **backboardd:** each job takes 19.8–26.1 ms, from the later of its submission and the previous retirement to its own retirement.
+  - **Present job:** about 11 ms by the same measure, which matches its CP-stamped copies (5.1–5.6 ms scanout + 5.1–5.6 ms copy-back).
+  - **Total:** about 34 ms of GPU time per presented frame, on one ring. The GPU is the limit, and the two copies are a third of it.
+- **The GPU timestamps were not written:** `cp=0`. gta4l attaches its own ring (Gta4lGpuNative.cpp) and never enabled the stamps; fixed for the next run.
+- **Clocks:** gfx3d measured at 465.0 MHz, `bimc_gpu_axi` at 384 MHz.
+- **Shadow census (`sh`):**
+  - **Imports:** one shadowed import, a 900×150 surface with a 1824-byte row pitch.
+  - **Commits:** 707 retired synchronously with read-only shadows only (none for writes or shadowed presents).
+  - **Wait:** those synchronous waits averaged 0 µs, so the shadow path costs nothing measurable here.
+- **Display preflight:**
+  - **MDSS / interrupts:** MDSS hardware `0x60030000`. MDP `INTR_EN` is 0 and `INTR_STATUS` shows INTF_1 VSYNC (bit 27) pending, so a hardware vsync interrupt is available.
+  - **SMMU path:** the display's stream match (SMR4, `0x80020420`: SID 0x420, mask 2) goes to context bank 3. Its `CBAR` is `0x1f000` (stage 1, stage 2 bypass) and its `SCTLR` is `0xe0` (translation off): the DPU fetches physical addresses.
+  - **Free SMMU resources:** 44 of 50 stream-match entries and 43 of 48 context banks are free.
+
+**`gpu97`** (the GPU timestamps on gta4l's own ring; the copy-back off in alternate loops, `gta4l-fb-noback-ab=1`) `[H]`:
+- **Timestamps:** every job is timed by the CP now (`ring timeline stamps on`). backboardd's job runs 19.7–24.5 ms of GPU time, the present job 10.2–11.0 ms with the copy-back and 5.3–5.6 ms without.
+- **Pacing:** the p50 interval is 41–54 ms without the copy-back and 50–55 ms with it. The copy runs while backboardd works on the CPU, so it does not hold frames back.
+
+**`gpu98`** (the deferred swap, `gta4l-fb-defer=1`, alternating with the old wait; NativeMetal's capture wait off) `[H]`:
+- **What changes:** the swap call returns while backboardd's GPU work runs, and a worker sleeps on the GPU interrupt and kicks the display queue.
+- **Pacing:** p50 45.5–51.6 ms with the deferred swap, 47.7–59.8 ms without, so the overlap gains about 10%. The scan model also shows 10–21 torn refreshes a loop in the deferred loops: the worker's kick lands outside the tear-free window. It stays off by default.
+- **The telling loop:** loop 0 had a lighter backboardd job (15.8 ms) and reached a p50 of 26.6 ms, every second refresh. The frame interval follows backboardd's GPU job.
+
+**`gpu99`** (465 and 600 MHz alternating loop by loop, the owner's approved A/B; gfx3d measured through the debug mux) `[H]`:
+- **Clock:** 465.0 and 600.0 MHz measured mid-gesture, as selected.
+- **backboardd's job:** 18.2–21.5 ms at 465 MHz, 17.9–21.6 ms at 600 MHz. The copies are unchanged too (about 5.4 + 5.3 ms).
+- **Pacing:** p50 47.5–52.1 ms at both clocks.
+- **Verdict:** a 29% faster core leaves the job's length unchanged, so the job is limited by memory traffic, not by shaders. On A610 NativeMetal renders every pass in system memory, so each blended layer, blur level and translucent surface is a DRAM read-modify-write. The remaining lever for the job itself is tiled (GMEM) rendering, which keeps the blending on chip. The 600 MHz clock stays off by default.
+
+**`gpu100`–`gpu103`: tiled (GMEM) rendering on the A610** (`gta4l-nm-gmem=1`, default off) `[H]`:
+- **gpu100 pass census:** backboardd draws about 12 passes a frame, about 3 of them full screen with 18 draws each. 98% of those load their colour first. GMEM candidates (>= 4 draws over >= 256 Kpx) are 77% of all pixels rendered.
+- **Implementation (NativeMetal, host-verified):**
+  - **Planner:** an A610 profile (Mesa GPUId(610): 128 KiB of tile GMEM below the 4 KiB colour CCU, tiles aligned to 32×16, at most 1024×1024).
+  - **Register sequences:** the A740 GMEM sequences now emit the A6XX register variants, with the A610 sysmem path's register choices, and Mesa's A6XX events.
+  - **CCU and LRZ:** RB_CCU_CNTL in its GMEM layout and back to sysmem after the pass, LRZ writes forced off, and a blit-cache clean (`PC_CCU_RESOLVE_TS`) at the end of the pass.
+  - **Draw body:** outlined to an IB2 (the Rust layer already supports it), so each tile calls the body once.
+  - **Framebuffer fetch:** reads GMEM (`TILE6_2` at `0x100000`) behind an on-chip barrier.
+  - **Gate and tests:** the A740-tuned sysmem demotions do not apply to the A610. The pm4 suite gains four A610 GMEM cases: load, clear, full screen and full screen with framebuffer fetch.
+- **gpu101 (GMEM without framebuffer-fetch passes):**
+  - **Rendering and stability:** correct (screenshots of Control Center, search with the keyboard, dock, widgets), and stable (no fault, all jobs retired).
+  - **Coverage:** only 130 of 2,701 candidates qualified.
+  - **gpu102's reason census:** 95% (2,715) were excluded for framebuffer fetch.
+- **gpu103 (with framebuffer fetch):** all 1,890 candidates render in GMEM.
+  - **Slower:** backboardd's GPU job takes 39–61 ms (22 ms in sysmem, gpu100), and the motion p50 is 80–97 ms (one loop: 22 ms and 35 ms).
+  - **Faults:** 44 GPU VM faults (no recovery). The log keeps no addresses; framebuffer-fetch reads beyond the GMEM window in later tiles are the first suspect.
+- **Verdict:** without hardware binning each tile replays the whole pass: 18 draws in each of 76 tiles, each fetching draw behind a WFI barrier in every tile. GMEM stays off by default. To pay off, it needs VSC binning (draws culled per tile), and the faults need their addresses logged.
+
+**`gpu104`: GMEM with VSC hardware binning** (`gta4l-nm-gmem=1`, default off) `[H]`:
+- **Implementation (NativeMetal, host-verified):**
+  - **Binning pass:** one RM6_BIN_VISIBILITY pass per GMEM pass, run between `VSC_BINNING_START` and `VSC_BINNING_END` events.
+  - **VSC setup:** the A6XX VSC registers (`VSC_SIZE_BASE`, `VSC_PIPE_DATA_PRIM_BASE` and `VSC_PIPE_DATA_DRAW_BASE` through PKT4; no A7XX pseudo registers) and 16 pipe configs.
+  - **Per-tile culling:** `CP_SET_BIN_DATA5` per tile, so the body skips draws that miss the tile.
+  - **Tests:** the pm4 suite adds a full-screen + framebuffer fetch + VSC case (76 tiles, 77 body calls).
+- **Fault logging:** the kernel now logs the Adreno context bank's FSR/FAR/FSYNR (`metal cbfault`).
+- **Coverage:** all candidates render in GMEM (`ps`: 2,038 of 2,038 emitted, no rejections). Rendering faults are 46 in total, as in gpu103, so binning did not cause them.
+- **Fault address:** `fsr=80000002 far=0x113000 fsynr=3`, a translation fault on a read at GMEM offset `0x13000`. The UCHE GMEM range is programmed, so the read came from a unit that skips UCHE (CP or VSC), not from a framebuffer-fetch texture read. It is not yet attributed.
+- **Still slower:**
+  - **backboardd's GPU job:** 34.5–50.1 ms (39–61 ms without binning; 22 ms in sysmem, gpu100).
+  - **Motion pacing:** p50 70–93 ms, p95 115–154 ms.
+- **Verdict:** binning removes the replay cost, but the A610's 128 KiB GMEM still loses to sysmem on this UI.
+  - **Tile count:** a 1200×2000 RGBA8 pass needs 76 tiles of 64×512.
+  - **Memory traffic:** 98% of the passes load their colour, so each tile reads and writes its whole area through GMEM. That is the same traffic as sysmem blending, plus per-tile restore, resolve and state cost. Blending over a few layers does not save enough DRAM traffic to cover it.
+  - **Decision:** GMEM stays off by default. The remaining levers are fewer and smaller passes (blur and translucency) and the display path, not the tiling mode.
+
+**`gpu105`: display page flip** (`gta4l-fb-flip=1`, default off; sysmem rendering, `gta4l-nm-cap-sync=1`) `[H]`:
+- **Bring-up:** the display's stream reaches context bank 3 (one stream, `cbar=0001f000`, `cba2r=1`, so the AArch64 format). The bank took the table (`present flip on: va64=1 sctlr=00000027 fsr=0`), and the identity map kept the GOP framebuffer on screen with no fault.
+- **Flips:**
+  - **Count:** 1,027 frames, all flipped, from two surface windows (`maps=2/0`), each latched at a frame start.
+  - **Latch wait:** 8.3 ms on average (17.1 ms at most), half a refresh as expected.
+  - **Failures:** no latch timeout, no SMMU fault and no fallback. The screenshots (read from the surface on screen) show the home screen, search and the keyboard correctly.
+- **GPU time:** the present job is the copy-back alone, 5.3–5.8 ms (10.3–11.3 ms with the scanout copy, gpu104). backboardd's job is 17.4–26.5 ms. Zero GPU VM faults.
+- **Pacing unchanged:** the motion p50 is 46–61 ms (gpu100: 50–58 ms).
+- **Why:** backboardd's commit is 27.6 ms. 3.9 ms of it is emit and submission, and 23.7 ms is the capture wait (`gta4l-nm-cap-sync=1`) for its own GPU work. The compositor stays serialised on its GPU job, so less presentation work does not shorten the frame. gpu106 runs the flip without the capture wait and with the deferred swap, alternating loop by loop (a flip cannot tear, so the deferred swap's gpu98 tearing no longer applies).
+
+**`gpu106`: flip without the capture wait, deferred swap A/B** (`gta4l-fb-flip=1 gta4l-nm-cap-sync=0 gta4l-fb-defer=1 gta4l-fb-defer-ab=1`) `[H]`:
+- **Stability:** 1,146 frames flipped (three surface windows), no latch timeout, no SMMU fault and zero GPU VM faults. Nothing went to the CPU.
+- **Commit timing:** backboardd's commit falls to 9.3–10.0 ms (1.2–1.6 ms to submission, then 8 ms to scheduled), and 26–34 ms pass between commits. Of 1,140 swaps, 1,131 found the GPU busy and waited 17.8 ms on average.
+- **Pacing:** loops with the deferred swap (0, 2, 4, 6) have a p50 of 38.5, 44.2, 49.9 and 52.0 ms; loops without it (1, 3, 5, 7) 60.2, 51.5, 45.7 and 44.7 ms. 43–78 frames a loop (gpu105: 54–72), 1,146 frames in all (gpu105: 1,027). The flip removed the deferred swap's tearing, and the gain is small.
+- **What bounds the frame now:**
+  - **The chain:** backboardd's CPU work (about 10 ms), its GPU job (19–26 ms), the wait for the next frame start (8.6 ms on average) and the copy-back (5.3–6.1 ms) run one after another.
+  - **Why it cannot overlap:** with two surfaces, the compositor cannot start a frame until the other surface is off screen and copied back.
+  - **The sum:** about 45 ms, three refreshes, which matches the p50.
+  - **Remaining levers:** the copy-back (Phase 1.4) and backboardd's own GPU job.
+
+**Phase 1.4: why the compositor needs the copy-back, and a damage-limited copy-back** (host only; static analysis of the 22H390 dyld cache's QuartzCore and IOMobileFramebuffer and of the kernel's `IOMobileFramebufferLegacy`; no hardware run yet) `[S]`:
+- **How QuartzCore picks what to redraw** (`CA::WindowServer::IOMFBDisplay`, cache addresses):
+  - **Buffers:** a list at display `+0x65c0` of 0x88-byte buffers: `+0x08` pin count, `+0x10` damage shape, `+0x20` surface (`create_buffer` 0x1843db578). A page (`+0x64c8`, 0x30 bytes each; current index `+0x6478`, shown `+0x647c`, count `+0x6480`) pins one buffer while its swap is in flight. `can_update_` (0x18435f8c0) unpins it once `IOMobileFramebufferSwapWait` reports that swap complete.
+  - **Damage:** `Update::added_all_contexts` (0x18438777c) clips the frame's new damage to the display and keeps a copy in `Update+0x18`. `begin_update` (0x184396884) unions the damage into every buffer's shape. `allocate_buffer` (0x184394bbc) takes the unpinned buffer with the smallest damage, and `begin_update` (0x184396bd8) makes that buffer's accumulated damage the redraw shape.
+  - **Reset:** `finish_update` (0x1843c6e78) empties the rendered buffer's shape, keeping this frame's damage only when `needs_overdrive`. A null shape means a full redraw, which is what a new or reallocated surface gets (`current_page_surface` 0x184397f34).
+  - **Fast path:** reusing the shown buffer in place (0x1843966f8) happens only for empty damage (heap shape `+4 == 6` or tagged `1`).
+- **What this rules out:** the redraw is the buffer's own age, whatever the retire timing, the swap queue depth or the number of surfaces. Synchronous retirement in `kickOnce` only changes which buffer is free. The only display property in the path is `Display::full_frame_required` (vtable `+0x50`, returns 0). So the §1.4 hypotheses (queue depth 1, a missing IOMFB property) are not the cause, and VSync-paced retirement alone will not remove the copy-back.
+- **What can still leave a region stale** (open; a hardware run has to decide):
+  1. **Flag `0x100000`:** an update with this flag in `Update+0x10c` adds its damage only to the buffer being drawn (0x184396880/0x1843968c8). That leaves one surface stale in exactly the gpu62 pattern (tile 76 kept a separate version in each surface for 25 frames). No setter of the flag was found statically.
+  2. **Unfinished GPU work:** QuartzCore fences each layer's GPU work for the display with `IOMobileFramebufferSwapSetEventWait` (`swap_set_layer` 0x1843c4678; user request `+0x2a8 + 4·layer` event, `+0x50 + 8·layer` value). The gta4l display ignores it and uses `gta4l_gpu_swap_wait` over the work already submitted, so a frame whose command buffer reaches the ring after the swap is copied before it is drawn.
+- **The dirty rectangle:** after `swap_set_layer`, `finish_update` passes the bounds of `Update+0x18` (the frame's own damage, scaled to the framebuffer) to `IOMobileFramebufferSwapDirtyRegion` (0x1843c7c4c; string `CADisplayIOMFB: swap_dirty_region returned error`).
+  - **Userspace:** the library (0x1b7059d4c) writes x, y, w, h as int32 at user request `+0x298` and a 1 at `+0x2cc`. `SwapEnd` sends the 0x514-byte request `fb+0x18` as selector 5.
+  - **Kernel:** `swap_submit` (0xfffffff004c20588) copies the rectangle to the kernel request at `+0x1a1` (packed) and the byte to `+0x228`. This is the same object `kickOnce` reads (`+0x318` updated, `+0xa48` surfaces).
+- **The fallback, behind `gta4l-fb-damage` (default 0):**
+  - **Why the cut is exact:** the copy-back target is the previous swap's source, so it holds exactly the previous frame, and so does the GOP framebuffer. QuartzCore's rectangle bounds the change since its previous frame. So copying the union of this swap's and the previous swap's rectangles is exact for consecutive swaps, and the previous rectangle gives one frame of slack.
+  - **When the whole frame is copied:** every swap `validateSwap` sees takes a sequence number. A gap (a rejected or cancelled swap), a blank or scaled swap, a swap without a rectangle and `gta4l-fb-damage-full=N` copy the whole frame.
+  - **The CPU path:** `gta4lCopyRect` writes the rectangle, and `copyBackFinish` cleans only its rows.
+  - **The A610 path:** `gta4l_gpu_present_rects` and `presentCut` cut `copies[1]` in `presentLocked` (plain, present-thread and synchronous flip paths) and `a.back` in `flipAsyncLocked` with `gta4l_present_copy_rect` (16-pixel columns, 64-byte bases). `gta4l-fb-damage=2` also cuts the scanout copy in the plain job without scan timing.
+  - **Diagnostics:** `gta4l-fb-damage-log=N` logs the raw request fields (also with the mode off). `gta4l-fb-damage-check=1` checks the rectangle's premise before the copy-back: outside it the frame must equal the previous one.
+- **Host:** `test-gta4l-gpu-present.c` covers the cut (alignment, clipping, wide texels, refusals) and passes with 66,637 checks. `test-gta4l-gpu.py` and `test-gta4l-boot-args.py` pass. The generated `LegacyDisplay.cpp` compiles `-fsyntax-only` with the kernel's IOKit flags.
+- **Next hardware run:**
+  1. **Logs:** run with `gta4l-fb-damage-log=300 gta4l-frame-audit=1` to see whether the rectangles are framebuffer pixels and cover the motion.
+  2. **CPU path:** run `gta4l-fb-damage=1 gta4l-fb-damage-check=1` without `gta4l-fb-gpu`. `bad=0` confirms the premise and `flip_frames` should stay at the copy-back's level.
+  3. **A610 path:** run `gta4l-fb-damage=1` with `gta4l-fb-gpu` and compare the present job's time.
+  4. **If the check fails:** a non-zero `bad` with stale tiles inside the old rectangles points to cause 2 (unfinished GPU work), not to the rectangle.
+
+**`gpu107`: the display stack together** (`gpu106` + `gta4l-dpu-vsync=1 gta4l-fb-flip-async=1 gta4l-fb-damage=1 gta4l-fb-damage-log=300 gta4l-irq-affinity=1`) `[H]`:
+- **Interrupts:**
+  - **GPU SPI 177:** routed to cpu4 (`router=100`).
+  - **MDSS SPI 186:** attached with only INTF_1's VSYNC enabled (`en=08000000`), also routed to cpu4. It gave 28,833 interrupts with gaps of 16.7–18 ms, one other interrupt and one DSI one, and no storm.
+- **Asynchronous flip:** 1,383 frames, no fault, timeout, failure or fallback.
+  - **Who armed the flips:** 1,248 from the GPU interrupt, 126 immediately, 5 at vsync, 4 by the worker.
+  - **Superseded swaps:** 576.
+  - **Swap to on-screen:** 20.6 ms on average, 91.7 ms at most.
+  - **Swap call:** `metal present call=94us`, against 8.6–12.5 ms before.
+- **Damage-limited copy-back:** 1,279 of 1,280 swaps cut to the dirty rectangles (65–87% of the frame copied, one full copy). The present job is 3.0–5.3 ms.
+- **Commit timing:** 7.5–8.6 ms.
+- **Pacing:**
+  - **p50:** 24–34 ms, about two refreshes (gpu106: 38–60 ms; gpu100: 50–58 ms).
+  - **Frames a loop:** 74–97 after the first (gpu106: 43–78).
+  - **GPU busy:** about 55% of samples.
+  - **Tail:** p95 and the maximum grew (115–165 ms, up to 0.8 s), because the faster gesture animations end inside the 900 ms window, so the idle gaps that follow count as frame gaps.
+- **Screenshots:** Control Center, search with the keyboard and the App Library render correctly. Zero GPU VM faults.
+
+**`gpu108`–`gpu110`: shadow-async, UBWC and run-to-run spread** (`gpu107`'s display stack in all three) `[H]`:
+- **gpu108** (bundle `a3d43`, `gta4l-nm-shadow-async=1 gta4l-nm-ubwc=1`):
+  - **Pacing:** p50 36–52 ms, commit 11.6–12.4 ms.
+  - **Shadow counters:** `sa s693 a0 i0 k91 u7 f594 w0/0`. No commit qualified for the asynchronous shadow retire. 594 commits re-uploaded a shadow because the same surface also has a direct alias (`hasDirectAlias`), which is a per-frame CPU copy still to look at.
+  - **UBWC:** applied (`ubwc1 n68 376x124 f80`), no refusal, no fault.
+- **gpu109** (UBWC alone):
+  - **Pacing:** p50 34–48 ms.
+  - **backboardd's job:** 16.6–25.5 ms, the same as without UBWC.
+  - **UBWC coverage:** only small private targets qualified (`ubwc1 n39 124x204`).
+- **gpu110** (gpu107 repeated, bundle `a3d42`): p50 31–47 ms, commit 11.1–13.1 ms.
+- **Reading:**
+  - **gpu107 was a lucky run:** its script ended on the App Library, a lighter screen. With the display stack, the motion p50 is 31–48 ms against 50–58 ms in gpu100.
+  - **The NativeMetal switches:** neither changed backboardd's GPU job measurably.
+  - **The remaining serialisation:** the GPU is busy in about 55% of samples. backboardd's commit spends 9–12 ms waiting to be scheduled. Every frame alternates between the render server and the kernel's copy-back client, and each switch is a CPU drain of the GPU in table mode 1, so the next commit cannot reach the ring while the previous frame runs. gpu111 tests the CP table switch (`gta4l-gpu-ttbr-cp=1`).
+
+**`gpu111`: CP page-table switch** (`gpu110` + `gta4l-gpu-ttbr-cp=1`) `[H]`:
+- **Bring-up:** TrustZone granted the SMMU aperture (`tz smmu-aperture … ok=1`, `ttbr-cp aperture=1 x0=0x0`), and Publish's proof switch passed (`ttbr-cp mode=2 check=0x0`, FSR unchanged).
+- **During the run:** `metal ksub … tbl=2650/1/2`, so 2,650 switches by the CP and one by the CPU. Zero VM faults and no restart.
+- **Pacing:** 79–115 frames a loop (gpu110: 70–86). The p50 over loops 1–7 averages 39.4 ms (gpu110: 42.4 ms), and the time between commits fell to 17.5 ms. On by default from here.
+
+**`gpu112`: Phase 5 on hardware** (`gpu111` + `gta4l-emmc-irq=1 gta4l-log=1 gta4l-gpu-idle-ondemand=1 gta4l-gpu-thermal=1`) `[H]`:
+- **eMMC interrupts:** attached to INTID 380. 648,023 interrupts for 649,831 waits, 10 lost slices, interrupt mode never switched off, and nothing polled. The boot, Data and the run were normal; the error-line count is the same as gpu110/gpu111.
+- **Idle thread:** parks on demand (79 parks).
+- **GPU temperature:** read from TSENS sensor 15, 48–57 °C during the swipes (465 MHz, so log only).
+- **Pacing:** p50 37–47 ms, 77–92 frames a loop, GPU busy in about 57% of samples, as in gpu111.
+- **Where the frame time is now:** backboardd's own GPU job (19–28 ms a frame), plus the refresh it waits for. The presentation path adds about 0.1 ms on the swap and a 3–4 ms dirty-rectangle copy-back.
+
+**`gpu116`** (kernel `50cba012…`, bundle `a3d45`; gpu115's arguments with `gta4l-fb-damage-hist=2 gta4l-fb-flip-back-wait=2 gta4l-nm-shadow-alias=2 gta4l-nm-pb=1 gta4l-nm-batch=2`, damage check and frame audit on; started by a second agent session) `[H]`:
+- **NativeMetal submission:**
+  - **Commit:** 5.1–5.5 ms (gpu115: 9.5 ms), 83–92 µs after the queue call.
+  - **Shadow preparation:** `p2 r15/50/5030`, so 50 µs, down from 3.1 ms.
+  - **Forced uploads:** `sa … f1`, down from 321–379, so the cached host-import identity (`alias=2`) removes them.
+  - **Remaining submit time:** 5.0 ms, of which `bs`: emission 1.86 ms, cache clean 1.58 ms, preparation 1.39 ms, kernel submit 0.45 ms.
+- **Diagnostics cost:** the post-latch verify takes 16.0 ms on average (63 ms at most): 13.8 ms for the damage check and 2.7 ms for the frame audit. It delays the swap retire and the compositor's next frame. gpu113–gpu115 ran with both on, so their pacing included this cost.
+- **Early copy-back release:** `bw=2 early=113 late=0 ordered=111`.
+- **Damage check:** still 35/761 mismatches with `hist=2` (no `dmg-dbg` detail in this run).
+- **GPU hang at fence 241:** after 115 async flips, `[adreno recovery] hang #1 … reason=0`, no SMMU fault. Restart #1 completed, but the zap resume failed (`status=-3145801`). The present path saw the recovery during its copy-back job and turned GPU presentation off (`dead=1`), so the rest of the run was CPU-presented and its pacing numbers do not count. New in this run, and the suspects for the hang: the early copy-back release, the verify outside the presentation lock, the batched preparation, the clean merge and the damage history.
+
+**`gpu117`** (gpu116's build; `gta4l-fb-damage-hist=2 gta4l-nm-shadow-alias=2 gta4l-nm-pb=1 gta4l-nm-batch=2`, copy-back wait 1, damage check and frame audit off) `[H]`:
+- **Stability:** 1,262 async flips, no GPU hang, zero VM faults, no fallback. `exact=1262/0`.
+- **Latch intervals over loops 1–7:** 17 at one refresh, 70 at two, 87 at three, 20 at four, 5 at five or more (gpu115: 0/49/117/27). The loop p50 is 50 ms in six loops and 33 ms in one.
+- **GPU per frame during motion:** backboardd's job 22.6–30.4 ms plus a 3.2–4.9 ms copy-back, about 31 ms in all, close to two refreshes.
+- **Copy-back wait:** the swap retires 10.5 ms after the copy-back is submitted (`sr` mean, 58 ms at most), because the copy waits in the ring behind the compositor's job. That is serial time before the compositor's next frame.
+- **Commit timing:** 6.6 ms. `bs`: emission 2.66 ms, clean 1.63 ms, preparation 1.25 ms. `sa … f1`.
+- gpu118 repeats this with the early copy-back release (`gta4l-fb-flip-back-wait=2`), to see whether gpu116's hang reproduces without the verify hook.
+
+**`gpu118`** (gpu117 + `gta4l-fb-flip-back-wait=2`, the early copy-back release; no damage check or frame audit) `[H]`:
+- **Stability:** 1,653 async flips, no GPU hang, zero VM faults, no fallback. `bw=2 early=1652 late=0 ordered=1650`. So gpu116's hang does not reproduce with the early release alone.
+- **Swap retire:** 165 µs after the copy-back submit (gpu117: 10.5 ms).
+- **Latch intervals over loops 1–7:** 36 at one refresh, 165 at two, 64 at three, 4 at four or five, 1 longer. **The p50 is 33.3 ms in every loop** (gpu117: 50 ms), with 86–112 new frames a loop (gpu117: 68–80).
+- **GPU per frame during motion:** backboardd's job 23.8–29.3 ms plus a 3.7–4.7 ms copy-back, about 31 ms. The display path is now bounded by GPU time. Beating two refreshes needs a cheaper compositor job or no copy-back.
+- **Commit:** 6.6 ms. `bs` emission 0.77 ms, clean 1.63 ms, `j1` (one merged clean span).
+
+**`gpu119`** (gpu118 + `gta4l-fb-damage-check=1 gta4l-frame-audit=1 gta4l-fb-dmg-dbg=1`, without `gta4l-nm-pt2`, 681-byte line) `[H]`:
+- **Stability:** 1,197 async flips, no GPU hang with the verify hook and the early release together, zero VM faults. gpu116's hang has not reproduced in gpu117–gpu119.
+- **Damage check:** `dmgdbg sum checks=1024 bad=40 rgb=40 alpha_only=0 same=22`, and the frame audit has `flip_frames=76`. Stale pixels outside the copied rectangle are real RGB differences.
+- **Where they recur** (`dmgdbg` RGB tile masks, printed as the 16 bits of tiles 64–79 then tiles 0–63, bit `ty * 8 + tx` on the 8x10 grid; the same spots as gpu113–gpu116, and on gpu119's home-screen screenshots they are app icons):
+  - `10000000000000000000` (18 lines): tile 76, bottom row, column 4, the dock's Settings icon (first pixels (614,1896), (652,1912); gpu115 also (462,1928), the dock's Safari icon);
+  - `…0050` (10 lines): tiles 4 and 6, top row, the Settings and App Store icons (first pixels (685,160), (916,176));
+  - `…4040404040` (10 lines): column 6, rows 0–4, the right-hand icon column with its labels, persisting for 10+ checks (f=333–343) with a constant row count;
+  - every failing line has RGB tiles; the all-zero masks are the alpha field (`atiles=`).
+- **Surfaces:** three rotate, and 876 swaps were superseded..
+
+**gpu119 analysis and fixes** (host only: `gpu113`–`gpu119` logs, the display generator and Gta4lGpuNative.cpp; no hardware run) `[S]`:
+- **The checker compares the right pair at the right moment.**
+  - `src` is the latched surface: its fences retired before the flip was armed, and `r0` confirms the write has finished. `dst` is the previous swap's surface, which the display holds until `done()`. The previous copy-back retired before the hook ran.
+  - `w1` on both surfaces is expected: each one has been rendered after its last copy-back into it.
+  - In the stable phase the same pair of surfaces passes every time (df78 against edc1) while the other two pairs fail with an identical row count (26). A race would not repeat that exactly.
+- **The history is not the cause.**
+  - The same pixels fail with `hist=1` (gpu113–gpu115) and `hist=2` (gpu116, gpu119), with the back wait at 1 (gpu113–gpu115) and at 2 (gpu119).
+  - Superseded swaps are still flipped and committed in order (`gap=1`).
+  - A cell model (QuartzCore's buffer-age redraw, three surfaces, async pinning, the hist=2 history, copy-back and the check) gives zero failures with complete damage, over 40 runs of 600 frames.
+  - If QuartzCore redrew only each frame's own damage, the model fails about every second check, against gpu119's 40/1024. So QuartzCore redraws by buffer age, as Phase 1.4 found statically.
+- **Cause: pixel changes no reported rectangle covers.**
+  - Under buffer-age redraw the copy-back is redundant wherever the damage is complete. A surface can only diverge when a region changes without damage and one surface redraws it (from older pending damage) while the others keep the old pixels.
+  - After that, no rectangle ever names the region, so no copy-back based on rectangles reaches it. The model reproduces gpu119's pattern: one surface odd, the other two equal, the failures persisting until the region is damaged again.
+  - Whether QuartzCore omits the damage or NativeMetal renders the icon differently on a redraw (for example a stale texture read) cannot be told from the display side.
+  - The spots are home-screen icons, not the status bar or home indicator, so no fixed band applies.
+- **Mitigation: none in the default path; `gta4l-fb-damage-full=N` as a run argument.** In the model a whole copy every N swaps makes the three surfaces agree: every run with N=8, with the last failure about 19 frames after the change on average (12 with N=4, 59 with N=30). In about 58% of runs they settle on the old pixels, because a copy-back can make surfaces agree but cannot recover pixels that were never reported. Estimated cost at `copied_pct=80`: one extra fifth of a whole copy every N frames, about 0.1 ms a frame at N=8.
+- **gpu116's hang was not the copy-back's, but the present path blamed itself.**
+  - Copy fence 240 had retired (`r0=240/240` at 336.669 s) before fence 241 hung (336.775 s, no SMMU fault).
+  - With `gta4l-fb-flip-back-wait=2` the copy stays pending until the next flip's finish. That retire compared the recovery count and turned GPU presentation off for good. The GPU itself carried on (`r0=335/335` at t=20).
+  - Nothing links the hang to the verify hook running without the lock: the flip stays latched, every other slot user drains first, the hook only reads write-combined CPU mappings and nothing submits meanwhile.
+  - The WidgetRenderer open and close just before the hang also happens in gpu117–gpu119. Those runs made 4,112 flips without a hang, gpu119 with the hook and the early release together.
+- **Fix (Gta4lGpuNative.cpp):**
+  - The GPU and vsync interrupts note when the pending copy-back retired on ring 0 with no recovery since it was submitted (`presentBackSettle`; the count is read after the fences, so a fence forced past by a restart never counts as clean).
+  - A recovery found after that keeps the path on and counts `fr=` in `metal flip post`. The flip that finds it reports ok 2, so the display copies whole frames until its damage history is rebuilt.
+  - A hang in the copy itself still turns the path off.
+- **Fix (display):** after `cancelSwapsAfterTimeout`, `kickOnce` no longer takes the next swap while a flip is still in flight. Taking it would run `damageRects` and overwrite `damageNow`, which that flip's `finishAsyncFlip` then commits against the earlier surface.
+- **Diagnostic (display, `gta4l-fb-dmg-dbg=1`):** each failing check also logs its own rectangle, both surfaces' redraw shapes from the reported rectangles, and the failing tiles inside each shape (`in=`) or outside both (`out=`); `dmgdbg sum` adds `redrawn_src=`, `redrawn_dst=`, `unreached=`. At the onset of a divergence (`same=0`), tiles in `in=` show a redraw with unreported new pixels; tiles only in `out=` would point back at the history.
+- **Host:**
+  - `test-gta4l-gpu.py` (new static rules for the above, ASan/UBSan) and `test-gta4l-boot-args.py` pass. `test-gta4l-gpu-present.c` passes, plain and with ASan/UBSan (66,676 checks).
+  - Gta4lGpuNative.cpp compiles `-fsyntax-only -Werror` with the recorded kernel C++ flags and the NativeAdreno includes.
+  - The generated `LegacyDisplay.cpp` compiles `-fsyntax-only` with the IOKit flags and `-Werror=format`.
+- **Next hardware run:** gpu118's arguments plus `gta4l-fb-damage-check=1 gta4l-fb-dmg-dbg=1 gta4l-frame-audit=1`, then the same plus `gta4l-fb-damage-full=8`.
+  - Expect `fr=0` and no `dead=1` unless a recovery hits the copy itself.
+  - The first failing check of each episode (`same=0`) should carry the icon tiles in `in=`.
+  - With `damage-full=8`, `dmgdbg` episodes and `GTA4L-FA flip` runs on the icon tiles should end within a few dozen frames.
+
+**`gpu120`–`gpu121`: no copy-back** (gpu118's arguments + `gta4l-fb-copyback=0`; gpu120 also `gta4l-frame-audit=1`) `[H]`:
+- **Stability:** gpu120 made 1,560 flips and gpu121 1,893, with no hang, VM fault or fallback in either.
+- **Correctness (gpu120 against gpu119, frame audit):**
+  - **Flip rate:** about the same: 86 flip lines by frame 1024 (gpu119: 76) and 120 by frame 1536.
+  - **Sustained flips** (the same tile on three or more consecutive frames): 7 runs, the longest 9 frames, against 2 runs of at most 3 frames with the damage-limited copy-back. Five of the seven are in the first 90 frames (unlock), and the others come at frames 636 and 1422.
+  - **Host analysis of gpu113–gpu119:** some icon pixels change with no dirty rectangle covering them. CoreAnimation either leaves out that damage, or NativeMetal renders the same icon differently on a redraw. Without a copy-back, each of the three surfaces can keep its own version of such a region until it is redrawn.
+- **Speed:**
+  - **gpu121 against gpu118** (neither with diagnostics):
+    - **Latch intervals over loops 1–7:** 144 at one refresh, 206 at two, 23 at three, 8 longer (gpu118: 36/165/64/5). The mean is 1.74 refreshes (gpu118: 2.16), 92% are within two refreshes (gpu118: 74%), and there were 854 new frames (gpu118: 685).
+    - **backboardd's job:** 24.9 ms (gpu118: 27.3 ms).
+  - **gpu120 with the audit:** mean 2.21 refreshes, backboardd's job 27.7 ms. The 3.3 ms audit runs before the swap retires.
+  - **Reading:** the copy-back costs 4.3 ms of GPU time a frame, about 14% of the ~31.5 ms total, and nothing else measurable (backboardd's job is not faster without it in gpu120). gpu121's larger gain is from one run and needs a repeat, given the spread seen between gpu107 and gpu110.
+- **Screenshots:** gpu121's Control Center screenshot shows one dark row across the connectivity module. A screenshot reads the shown surface over several seconds while frames keep flipping, so this may be the screenshot, not the panel.
