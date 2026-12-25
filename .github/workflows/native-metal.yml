@@ -57,7 +57,9 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-version
           command -v ninja >/dev/null || brew install ninja
           python3 -m venv "$HOME/venvs/nativemetal"
-          "$HOME/venvs/nativemetal/bin/pip" -q install meson
+          # Mesa configure needs mako, packaging and PyYAML besides meson (the host
+          # mesa-venv set).
+          "$HOME/venvs/nativemetal/bin/pip" -q install meson mako packaging pyyaml ply
           rustup target add aarch64-apple-ios
           rustc --version
 
