@@ -2240,3 +2240,17 @@ NativeAdrenoSubmit then drops the guilty job and replays the rest. `gta4l-gpu-ha
   - **What followed:** the tablet either reset into TWRP or froze (gpu128, where the owner forced the return). No panic screen or panic text appeared, even with the new eMMC panic capture (gpu127).
 - **Cause:** the refactor that moved touch mode 5's loop into a shared `TouchLoop` helper for modes 6/7. gpu129 rebuilt the kernel from the source just before that refactor, with the damage-history fixes and panic capture kept. It ran all eight touch-mode-5 loops with bundle `a3d46` (p50 33.3 ms, 96–117 new frames a loop).
 - **Branch:** the refactor is kept on the local branch `wip/touch-mode6` until it is fixed.
+
+**`gpu130`–`gpu132`: pass profiler and the framebuffer-fetch barrier test** (gpu129's kernel and configuration, bundle `a3d46`) `[H]`:
+- **Profiler (gpu130, gpu131; `gta4l-nm-pass-prof=2 gta4l-nm-ac=1`):**
+  - **Top group:** a full-screen system-memory composite pass (class `M`) with framebuffer fetch, at about 15–16 ms per profiled instance (`pp#1 … SM2441ms n156 1200x2000 s100 f9.0 w10.8 c11.8`).
+  - **What printed:** only that one group line, because NativeMetal sends profiler lines only while backboardd commits. The class and chain lines never printed, so blur is not attributed.
+  - **Caveat:** the profiler inserts idle-waits around what it times.
+  - **Shader cache:** no compile activity in the window (`ac … c0/0ms`).
+- **gpu132 (`gta4l-nm-fbf-rect=1` alone, profiler off), against gpu129:**
+  - **backboardd's job:** 23.8 ms (loops 2–7: 21.3–23.6 ms) against 22.8 ms (20.9–23.2 ms).
+  - **New frames:** 759 against 760, a mean of 2.07 refreshes against 2.03.
+  - **Stability:** no hang, zero VM faults.
+  - **Rendering:** Control Center and the keyboard screenshots match gpu129.
+  - **Reading:** no gain beyond run-to-run spread. Whether the switch removed many barriers in this workload is not measured (no `pp sv` line without the profiler).
+- `metal measure` reports an all-black frame in gpu129 and gpu132 alike: it reads the GOP framebuffer, which page flip no longer updates.
