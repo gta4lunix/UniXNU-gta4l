@@ -243,9 +243,12 @@ def main():
         if args.remote is None:
             if sys.platform != 'darwin':
                 raise SystemExit('needs macOS with Xcode, or --remote')
-            out = run(['bash', work / 'build.sh'], capture_output=True, text=True).stdout
-            if 'BUILD-OK' not in out:
-                raise SystemExit('build failed')
+            result = subprocess.run(['bash', str(work / 'build.sh')], capture_output=True, text=True)
+            sys.stdout.write(result.stdout[-6000:])
+            sys.stderr.write(result.stderr[-6000:])
+            if result.returncode or 'BUILD-OK' not in result.stdout:
+                raise SystemExit(f'build failed ({result.returncode})')
+            out = result.stdout
             bundle_tgz = work / 'bundle.tgz'
         else:
             ssh = ['ssh', '-o', 'BatchMode=yes', args.remote]
