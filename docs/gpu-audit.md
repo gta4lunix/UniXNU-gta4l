@@ -2293,3 +2293,23 @@ NativeAdrenoSubmit then drops the guilty job and replays the rest. `gta4l-gpu-ha
   - **What the cost is:** four full-screen textured quads. A full-screen pass without texture work takes 0.27 ms (gpu133 `37a1`), so the time goes into sampling the textures: about 3.3 ms for each of the first three quads and 6.8 ms for the fourth.
   - **Likely causes (not yet measured):** the source textures' layout (linear IOSurfaces rather than tiled or UBWC), their size relative to the screen (minification without mipmaps), the format, or the rotation of the sampled image.
 - **Next measurement:** the texture behind each of these draws: size, format, layout and sampler.
+
+**`gpu136`: what the four slow quads draw** (kernel `cd2e1c3`, bundle `a3d50`, gpu135's arguments) `[H]`:
+- **Run:** all 30 loops (script 259–744 s), returned to TWRP on its own, no GPU hang, no submit error. 14 captures, 1,687 capture lines. 11 of the captures caught the same pass (9 draws, 15.4–18.1 ms with the per-draw waits, mean 16.6 ms).
+- **Per draw, mean of the 11 captures:** draws 0–2 take 3.08, 3.10 and 3.10 ms, draw 3 takes 6.83 ms (6.79–7.16), and draws 4–8 take 0.43 ms together.
+- **What draws 0–3 are:**
+  - All four are opaque: blending is off (`ONE`/`ZERO`), all four channels are written, and the colour target is `MTLPixelFormatBGRA8Unorm` (80). The target is linear, neither UBWC nor tiled (pass flags bits 3 and 4 clear).
+  - The vertices come from one interleaved buffer (stride 48). Vertex UBO 0 is the pixel-to-clip transform for 1200×2000: scale 1/600 and −1/1000, offset (−1, 1).
+  - **Draws 0–2 are solid colour fills of the whole screen,** with no texture. The four corners are (0,0)–(1200,2000) and the colour is a per-vertex half-float. The colours are black (draw 0), black (draw 1) and slate RGB (55, 69, 85) (draw 2). None of them has a fragment-shader texture prefetch, and their shaders are one register and one instruction long. **gpu135's reading that they sample a texture was wrong.**
+  - **Draw 3 is a full-screen textured quad:** white vertex colour, and texture coordinates that run 0→1 from top to bottom at a constant 0.5 across. That is a vertical gradient looked up from a gradient texture. It samples in the shader rather than through a prefetch, so no descriptor was captured. Its indirect fragment constants (16 dwords at vec4 4) were not found among the command's resources.
+- **Fill cost:** a full-screen fill (2.4 Mpx) takes about 3.1 ms, which is about 0.78 Gpx/s or 3.1 GB/s of BGRA8 writes into the linear target. In the one capture where the frame's damage was 960×384 (capture 10), the same three fills covered only that rectangle and took 0.40 ms each, the same rate per pixel. So the cost scales with the pixels covered. The gradient quad costs about twice a fill.
+- **Overdraw:** each of draws 1–3 covers the whole screen opaque, with blending off. Unless draw 3's shader discards pixels, draws 0–2 (about 9.3 ms, 56% of the pass) write pixels that draw 3 then overwrites. CoreAnimation sends them anyway; why it does not cull them is not known.
+- **The rest of the batch:** the captured batches have 12–33 passes and take 18.6–44.3 ms on the GPU in total. Besides the captured pass, they include a full-screen pass with about 30 draws (2.2 ms) and one with 28 draws (8.1 ms).
+- **Logging caveats:**
+  - Capture 0 printed no detail for its draw 6 (an 11.5 ms framebuffer-fetch draw). The sender in `NativeAdrenoMetalV2.mm` keeps its line index when a newer capture is published while it is still sending, so a slow send can splice two captures together.
+  - Textures sampled without a prefetch and indirect constants outside the command's resource list are not resolved yet.
+- **Reading:** about 16 ms of backboardd's 18 ms GPU frame is four opaque full-screen layers drawn on top of each other: black, black, slate, and a gradient. The gradient is the only one that stays visible, and it may be the fallback backdrop shown while the wallpaper is missing (see the black-wallpaper note). Speeding up the composite pass itself would not change much: the time is fill bandwidth into a linear target plus fully hidden overdraw.
+- **Possible directions, nothing changed yet:**
+  - Find out why CoreAnimation draws the three hidden layers (its occlusion culling, or the missing wallpaper scene).
+  - Drop draws that a later opaque full-coverage draw in the same pass hides completely.
+  - Render to a tiled or UBWC target instead of a linear one.
