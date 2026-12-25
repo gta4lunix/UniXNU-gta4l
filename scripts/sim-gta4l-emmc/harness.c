@@ -265,6 +265,24 @@ struct sim {
 	uint32_t adma_sys_addr;
 	uint32_t adma_error_status;
 	uint32_t adma_blocks_copied;
+	/* gta4l-emmc-irq model. A nonzero TC or error delay withholds that
+	 * event until the simulated clock reaches it, so the data loop has to
+	 * wait. irq_mode picks the interrupt behaviour: working, lost (never
+	 * fires) or refused (the caller may not sleep). The handler model
+	 * masks both signal enables and moves the sequence, like the board
+	 * handler; it never clears the status. */
+	uint32_t adma_tc_delay_us;
+	uint32_t adma_irq_error_delay_us;
+	uint64_t adma_tc_due_us;
+	uint64_t adma_irq_error_due_us;
+	int irq_mode;
+	uint32_t irq_sequence;
+	uint32_t irq_begin_calls;
+	uint32_t irq_wait_calls;
+	uint32_t irq_fired;
+	uint32_t irq_cc_rearmed;
+	uint32_t irq_bad_arm;
+	uint32_t irq_early;
 	uint32_t cmd_late_error_index;
 	int cmd_late_error_emitted;
 	int power_written;
@@ -1446,6 +1464,37 @@ sim_adma_fail(struct sim *sim, uint32_t status, uint32_t address)
 	sim->mb_active = 0;
 }
 
+/* Raise the withheld ADMA completion or error once its time is reached. */
+static void
+sim_apply_adma_events(struct sim *sim)
+{
+	if ((sim->adma_tc_due_us != 0u) &&
+	    (sim->time_us >= sim->adma_tc_due_us)) {
+		sim->adma_tc_due_us = 0u;
+		sim->normal_int |= GTA4L_EMMC_INT_TC;
+	}
+	if ((sim->adma_irq_error_due_us != 0u) &&
+	    (sim->time_us >= sim->adma_irq_error_due_us)) {
+		sim->adma_irq_error_due_us = 0u;
+		sim->error_int |= GTA4L_EMMC_INT_ERR_DATA_CRC;
+	}
+}
+
+/* Completion of a successful ADMA2 copy: TC now, after the programmed
+ * delay, or a delayed data CRC error in place of TC. */
+static void
+sim_adma_complete(struct sim *sim)
+{
+	if (sim->adma_irq_error_delay_us != 0u) {
+		sim->adma_irq_error_due_us = sim->time_us +
+		    sim->adma_irq_error_delay_us;
+	} else if (sim->adma_tc_delay_us != 0u) {
+		sim->adma_tc_due_us = sim->time_us + sim->adma_tc_delay_us;
+	} else {
+		sim->normal_int |= GTA4L_EMMC_INT_TC;
+	}
+}
+
 /* Copy the modeled card data into the descriptor destinations. The scenario
  * registers the table and destination as physical regions; an unmapped
  * address, a bad length or an injected descriptor fault sets the ADMA error
@@ -1538,7 +1587,7 @@ sim_adma_write_transfer(struct sim *sim, uint32_t argument)
 	sim->write_multi_words = total / 4u;
 	sim->write_active = 0;
 	if (sim->adma_no_tc == 0) {
-		sim->normal_int |= GTA4L_EMMC_INT_TC;
+		sim_adma_complete(sim);
 	}
 }
 
@@ -1637,7 +1686,7 @@ sim_adma_transfer(struct sim *sim, uint32_t argument)
 		sim->mb_stop_normal_reads = 0;
 	}
 	if (sim->adma_no_tc == 0) {
-		sim->normal_int |= GTA4L_EMMC_INT_TC;
+		sim_adma_complete(sim);
 	}
 }
 
@@ -2665,6 +2714,7 @@ sim_delay_us(void *context, uint32_t microseconds)
 
 	sim->time_us += microseconds;
 	sim_apply_mb_events(sim);
+	sim_apply_adma_events(sim);
 }
 
 static uint64_t
@@ -2688,6 +2738,82 @@ sim_log(void *context, uint32_t event, uint32_t a, uint32_t b)
 	}
 }
 
+#define SIM_IRQ_WORKING 1
+#define SIM_IRQ_LOST    2
+#define SIM_IRQ_REFUSED 3
+#define SIM_IRQ_EARLY   4
+
+static int
+sim_irq_line(const struct sim *sim)
+{
+	return ((sim->normal_int & sim->normal_signal) != 0u) ||
+	    ((sim->error_int & sim->error_signal) != 0u);
+}
+
+/* Board handler model: mask both signal enables, keep the status. */
+static void
+sim_irq_fire(struct sim *sim)
+{
+	sim->normal_signal = 0;
+	sim->error_signal = 0;
+	sim->irq_sequence++;
+	sim->irq_fired++;
+}
+
+static int
+sim_irq_begin(void *context, uint32_t *sequence)
+{
+	struct sim *sim = (struct sim *)context;
+
+	sim->irq_begin_calls++;
+	if (sim->irq_mode == SIM_IRQ_REFUSED) {
+		return 0;
+	}
+	*sequence = sim->irq_sequence;
+	return 1;
+}
+
+/* Sleep model in 10 us steps of simulated time. The line is level: a
+ * condition already latched when the enables are armed fires at once.
+ * SIM_IRQ_EARLY also moves the sequence between begin and the sleep, as an
+ * unrelated interrupt would, to show the core treats that as a wake and
+ * re-reads the status. */
+static int
+sim_irq_wait(void *context, uint32_t sequence, uint32_t timeout_us)
+{
+	struct sim *sim = (struct sim *)context;
+	uint32_t waited = 0;
+
+	sim->irq_wait_calls++;
+	if (((sim->normal_signal & ~(GTA4L_EMMC_INT_CC |
+	    GTA4L_EMMC_INT_TC)) != 0u) || ((sim->normal_signal &
+	    GTA4L_EMMC_INT_TC) == 0u) ||
+	    (sim->error_signal != GTA4L_EMMC_INT_ERR_MASK)) {
+		sim->irq_bad_arm++;
+	}
+	if (((sim->normal_signal & GTA4L_EMMC_INT_CC) != 0u) &&
+	    ((sim->normal_int & GTA4L_EMMC_INT_CC) != 0u)) {
+		sim->irq_cc_rearmed++;
+	}
+	if ((sim->irq_mode == SIM_IRQ_EARLY) && ((sim->irq_wait_calls & 1u)
+	    != 0u)) {
+		sim->irq_sequence++;
+		sim->irq_early++;
+	}
+	for (;;) {
+		if ((sim->irq_mode != SIM_IRQ_LOST) && sim_irq_line(sim)) {
+			sim_irq_fire(sim);
+			break;
+		}
+		if ((sim->irq_sequence != sequence) || (waited >= timeout_us)) {
+			break;
+		}
+		sim_delay_us(sim, GTA4L_EMMC_POLL_STEP_US);
+		waited += GTA4L_EMMC_POLL_STEP_US;
+	}
+	return sim->irq_sequence != sequence;
+}
+
 static const struct gta4l_emmc_ops sim_ops = {
 	.read8 = sim_read8,
 	.read16 = sim_read16,
@@ -2699,6 +2825,8 @@ static const struct gta4l_emmc_ops sim_ops = {
 	.delay_us = sim_delay_us,
 	.log = sim_log,
 	.counter = sim_counter,
+	.irq_begin = sim_irq_begin,
+	.irq_wait = sim_irq_wait,
 };
 
 static void
@@ -2977,6 +3105,208 @@ check_adma_blocks(const uint8_t *buffer, uint32_t start, uint32_t count,
 			}
 		}
 	}
+}
+
+/* One 64-block ADMA2 read for the gta4l-emmc-irq scenarios. */
+static int
+adma_irq_read(struct sim *sim, struct gta4l_emmc_host *host, uint8_t *table,
+    uint8_t *destination, uint32_t destination_bytes,
+    struct gta4l_emmc_adma_result *adma)
+{
+	sim_dma_region_count = 0;
+	memset(destination, 0xA5, destination_bytes);
+	sim_adma_build(table, 0x00200000u, 64u, 16384u, 2u);
+	sim_dma_register(0x00100000u, table, 4096u);
+	sim_dma_register(0x00200000u, destination, destination_bytes);
+	(void)sim;
+	return gta4l_emmc_read_multi_adma(host, 2u, 64u, 0x00100000u, 16u,
+	    adma);
+}
+
+/* gta4l-emmc-irq=1 data loops against the level-interrupt model. Every
+ * case must leave both signal enables masked and must reach the same
+ * verdict the polled loop reaches for the same controller behaviour. */
+static void
+adma_irq_scenario(struct sim *sim, struct gta4l_emmc_host *host,
+    const char *scenario, uint8_t *table, uint8_t *destination,
+    uint32_t destination_bytes, uint8_t *source)
+{
+	struct gta4l_emmc_adma_result adma;
+	uint64_t start;
+	uint64_t waits;
+	uint32_t pass;
+	uint32_t byte;
+	uint32_t index;
+	int result;
+	int off_logged = 0;
+
+	host->irq_enabled = 1;
+	sim->irq_mode = SIM_IRQ_WORKING;
+	if (scenario_is(scenario, "adma-irq-off")) {
+		host->irq_enabled = 0;
+	} else if (scenario_is(scenario, "adma-irq-lost")) {
+		sim->irq_mode = SIM_IRQ_LOST;
+	} else if (scenario_is(scenario, "adma-irq-refused")) {
+		sim->irq_mode = SIM_IRQ_REFUSED;
+	} else if (scenario_is(scenario, "adma-irq-early")) {
+		sim->irq_mode = SIM_IRQ_EARLY;
+	}
+	start = sim->time_us;
+	if (scenario_is(scenario, "adma-irq-off")) {
+		/* The default: a working line is present, but without
+		 * gta4l-emmc-irq=1 the loop polls in 10 us steps exactly as
+		 * before and never arms or consults the interrupt. */
+		sim->adma_tc_delay_us = 2500u;
+		result = adma_irq_read(sim, host, table, destination,
+		    destination_bytes, &adma);
+		check(result == GTA4L_EMMC_OK, "polled ADMA read failed");
+		check_adma_blocks(destination, 2u, 64u, "polled ADMA read");
+		check(sim->irq_begin_calls == 0u &&
+		    sim->irq_wait_calls == 0u && sim->irq_fired == 0u,
+		    "gta4l-emmc-irq absent but the hooks were consulted");
+		check(host->irq_waits == 0u && host->irq_polled == 0u,
+		    "gta4l-emmc-irq absent but the counters moved");
+		check(sim->time_us - start >= 2500u &&
+		    sim->time_us - start < 2500u + 100u,
+		    "polled ADMA read did not finish at TC");
+	} else if (scenario_is(scenario, "adma-irq-success") ||
+	    scenario_is(scenario, "adma-irq-early")) {
+		sim->adma_tc_delay_us = 2500u;
+		result = adma_irq_read(sim, host, table, destination,
+		    destination_bytes, &adma);
+		check(result == GTA4L_EMMC_OK, "IRQ ADMA read failed");
+		check_adma_blocks(destination, 2u, 64u, "IRQ ADMA read");
+		check(adma.completed_blocks == 64u,
+		    "IRQ ADMA completed block count mismatch");
+		check(sim->mb_stop_count == 1,
+		    "IRQ ADMA read did not issue one CMD12");
+		check(sim->irq_fired == 1u,
+		    "IRQ ADMA read did not take exactly one interrupt");
+		check(host->irq_wakes >= 1u,
+		    "IRQ ADMA read never woke on the interrupt");
+		check(host->irq_lost == 0u && host->irq_enabled == 1u,
+		    "IRQ ADMA read reported a lost interrupt");
+		check(sim->time_us - start < 2500u + 200u,
+		    "IRQ ADMA read did not end at the interrupt");
+		if (scenario_is(scenario, "adma-irq-early")) {
+			check(sim->irq_early != 0u,
+			    "early-sequence model did not run");
+		} else {
+			check(host->irq_timeouts == 2u &&
+			    host->irq_waits == 3u,
+			    "IRQ ADMA read slice accounting mismatch");
+		}
+	} else if (scenario_is(scenario, "adma-irq-error")) {
+		sim->adma_irq_error_delay_us = 1500u;
+		result = adma_irq_read(sim, host, table, destination,
+		    destination_bytes, &adma);
+		check(result == GTA4L_EMMC_ERR_DATA_CRC,
+		    "IRQ ADMA data CRC was not reported");
+		check(adma.completed_blocks == 0u,
+		    "IRQ ADMA CRC failure claimed completed blocks");
+		check(adma.reset_data_result == GTA4L_EMMC_OK,
+		    "IRQ ADMA CRC failure did not reset the data circuit");
+		check(sim->irq_fired >= 1u,
+		    "IRQ ADMA error did not interrupt");
+		check(sim->time_us - start < 1500u + 50000u,
+		    "IRQ ADMA error did not end at the interrupt");
+	} else if (scenario_is(scenario, "adma-irq-no-tc")) {
+		sim->adma_no_tc = 1;
+		result = adma_irq_read(sim, host, table, destination,
+		    destination_bytes, &adma);
+		check(result == GTA4L_EMMC_ERR_DATA_TIMEOUT,
+		    "IRQ ADMA missing TC did not time out");
+		check(adma.reset_data_result == GTA4L_EMMC_OK,
+		    "IRQ ADMA timeout did not reset the data circuit");
+		check(sim->time_us - start >= GTA4L_EMMC_DATA_TIMEOUT_US,
+		    "IRQ ADMA timeout ended before the data bound");
+		check(sim->time_us - start <
+		    GTA4L_EMMC_DATA_TIMEOUT_US + 2u * GTA4L_EMMC_IRQ_SLICE_US +
+		    100000u, "IRQ ADMA timeout overran the data bound");
+		check(host->irq_waits >= 990u && host->irq_waits <= 1001u,
+		    "IRQ ADMA timeout slice count out of bounds");
+		check(host->irq_lost == 0u,
+		    "IRQ ADMA timeout reported a lost interrupt");
+	} else if (scenario_is(scenario, "adma-irq-lost")) {
+		/* No interrupt ever arrives: every transfer still completes
+		 * one slice late, and the limit turns the path off. */
+		sim->adma_tc_delay_us = 300u;
+		for (pass = 0; pass < GTA4L_EMMC_IRQ_LOST_LIMIT + 1u;
+		    pass++) {
+			waits = host->irq_waits;
+			sim->mb_stop_count = 0;
+			result = adma_irq_read(sim, host, table, destination,
+			    destination_bytes, &adma);
+			check(result == GTA4L_EMMC_OK,
+			    "lost-interrupt ADMA read failed");
+			check_adma_blocks(destination, 2u, 64u,
+			    "lost-interrupt ADMA read");
+			if (pass == GTA4L_EMMC_IRQ_LOST_LIMIT) {
+				check(host->irq_waits == waits,
+				    "disabled interrupt path still waited");
+			}
+		}
+		check(sim->irq_fired == 0u, "lost model fired");
+		check(host->irq_lost == GTA4L_EMMC_IRQ_LOST_LIMIT,
+		    "lost interrupt count mismatch");
+		check(host->irq_enabled == 0u,
+		    "lost-interrupt limit did not disable the path");
+		for (index = 0; index < sim->log_count; index++) {
+			if (sim->log_event[index] == GTA4L_EMMC_LOG_IRQ_OFF) {
+				off_logged = 1;
+			}
+		}
+		check(off_logged != 0, "interrupt disable was not logged");
+	} else if (scenario_is(scenario, "adma-irq-refused")) {
+		sim->adma_tc_delay_us = 300u;
+		result = adma_irq_read(sim, host, table, destination,
+		    destination_bytes, &adma);
+		check(result == GTA4L_EMMC_OK,
+		    "refused-sleep ADMA read failed");
+		check_adma_blocks(destination, 2u, 64u,
+		    "refused-sleep ADMA read");
+		check(sim->irq_wait_calls == 0u && host->irq_waits == 0u,
+		    "refused-sleep ADMA read slept");
+		check(host->irq_polled >= 25u,
+		    "refused-sleep ADMA read did not poll");
+		check(host->irq_enabled == 1u,
+		    "refused sleep disabled the interrupt path");
+	} else if (scenario_is(scenario, "adma-write-irq-success")) {
+		memset(source, 0x3C, 8u * GTA4L_EMMC_BLOCK_BYTES);
+		sim_dma_region_count = 0;
+		sim_adma_build(table, 0x00200000u, 8u, 4096u, 1u);
+		sim_dma_register(0x00100000u, table, 4096u);
+		sim_dma_register(0x00200000u, source,
+		    8u * GTA4L_EMMC_BLOCK_BYTES);
+		sim->adma_tc_delay_us = 2500u;
+		result = gta4l_emmc_write_blocks_adma(host, 2u, 8u,
+		    0x00100000u, 8u, &adma);
+		check(result == GTA4L_EMMC_OK, "IRQ ADMA write failed");
+		check(adma.completed_blocks == 8u,
+		    "IRQ ADMA write completed block count mismatch");
+		check(sim->cmd25_count == 1,
+		    "IRQ ADMA write did not issue one CMD25");
+		for (byte = 0; byte < 8u * GTA4L_EMMC_BLOCK_BYTES; byte++) {
+			if (sim->write_multi[byte] != source[byte]) {
+				break;
+			}
+		}
+		check(byte == 8u * GTA4L_EMMC_BLOCK_BYTES,
+		    "IRQ ADMA write data does not match the source");
+		check(sim->irq_fired == 1u,
+		    "IRQ ADMA write did not take exactly one interrupt");
+		check(host->irq_lost == 0u,
+		    "IRQ ADMA write reported a lost interrupt");
+	}
+	check(sim->irq_bad_arm == 0u,
+	    "interrupt wait armed the wrong signal enables");
+	check(sim->irq_cc_rearmed == 0u,
+	    "latched CC was re-armed (level storm)");
+	check(sim->normal_signal == 0u && sim->error_signal == 0u,
+	    "interrupt signalling left enabled after the transfer");
+	check((sim_read8(sim, GTA4L_EMMC_SPACE_SDHCI,
+	    GTA4L_EMMC_REG_HOST_CONTROL) & SIM_HOST_DMA_MASK) == 0u,
+	    "IRQ ADMA select was not cleared on exit");
 }
 
 /* Direct DAT0 model checks: idle passes on the first sample, a busy card is
@@ -4644,6 +4974,14 @@ main(int argc, char **argv)
 			    "ADMA success did not issue one CMD12");
 			check(adma.adma_error == 0u,
 			    "ADMA success reported an error status");
+			/* gta4l-emmc-irq absent: the interrupt hooks exist
+			 * but are never consulted and nothing is signalled. */
+			check(sim.irq_begin_calls == 0u &&
+			    sim.irq_wait_calls == 0u,
+			    "polled ADMA consulted the interrupt hooks");
+			check(sim.normal_signal == 0u &&
+			    sim.error_signal == 0u,
+			    "polled ADMA enabled interrupt signalling");
 		} else if (scenario_is(scenario, "adma-error")) {
 			check(result == GTA4L_EMMC_ERR_ADMA,
 			    "descriptor fault did not map to ERR_ADMA");
@@ -4784,6 +5122,16 @@ main(int argc, char **argv)
 			check(sim.write_multi_words == 0u,
 			    "CMD23 refusal wrote data");
 		}
+	} else if (scenario_is(scenario, "adma-irq-off") ||
+	    scenario_is(scenario, "adma-irq-success") ||
+	    scenario_is(scenario, "adma-irq-early") ||
+	    scenario_is(scenario, "adma-irq-error") ||
+	    scenario_is(scenario, "adma-irq-no-tc") ||
+	    scenario_is(scenario, "adma-irq-lost") ||
+	    scenario_is(scenario, "adma-irq-refused") ||
+	    scenario_is(scenario, "adma-write-irq-success")) {
+		adma_irq_scenario(&sim, &host, scenario, adma_table,
+		    adma_dest, sizeof(adma_dest), adma_src);
 	} else if (scenario_is(scenario, "multi-success") ||
 	    scenario_is(scenario, "multi-repeat") ||
 	    scenario_is(scenario, "multi-timing-s21")) {

@@ -21,6 +21,9 @@ extern "C" {
 #define GTA4L_EMMC_PLATFORM_SMMU_BASE  0x0c600000u
 #define GTA4L_EMMC_PLATFORM_SMMU_WINDOW 0x00080000u
 #define GTA4L_EMMC_PLATFORM_WINDOW     0x00001000u
+/* SDHC hc_irq: GIC SPI 348 (0x15c), level high, in the live FDT and the
+ * mainline sm6115.dtsi, so INTID 380. Used only with gta4l-emmc-irq=1. */
+#define GTA4L_EMMC_PLATFORM_HC_INTID   380u
 
 struct gta4l_emmc_platform {
 	uintptr_t sdhci;
@@ -63,6 +66,21 @@ void gta4l_emmc_platform_write32(struct gta4l_emmc_platform *platform,
 void gta4l_emmc_platform_barrier(void);
 void gta4l_emmc_platform_delay_us(struct gta4l_emmc_platform *platform,
     uint32_t microseconds);
+
+/* gta4l-emmc-irq=1 interrupt path. attach masks both signal enables and
+ * attaches the hc_irq handler through ArmCpu; it returns 0 when the handler
+ * is attached (also on a repeat call) and the ArmCpu result otherwise, with
+ * the GIC readback and router for the log. begin/wait implement the core's
+ * irq_begin/irq_wait callbacks. stats reports the handler entries and the
+ * last status it latched. */
+int gta4l_emmc_platform_irq_attach(struct gta4l_emmc_platform *platform,
+    uint32_t *readback, uint64_t *router);
+int gta4l_emmc_platform_irq_begin(struct gta4l_emmc_platform *platform,
+    uint32_t *sequence);
+int gta4l_emmc_platform_irq_wait(struct gta4l_emmc_platform *platform,
+    uint32_t sequence, uint32_t timeout_us);
+void gta4l_emmc_platform_irq_stats(uint64_t *count, uint32_t *normal,
+    uint32_t *error);
 
 #ifdef __cplusplus
 }

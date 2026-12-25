@@ -375,6 +375,12 @@ r1_fire_recovery(void)
 	__atomic_store_n(&r1_armed, 0, __ATOMIC_RELEASE);
 }
 
+/* The panic screen's copy of the panic message (patch-gta4l-entry-probe.py PANIC_TEXT, filled only while it is empty), which
+ * gta4l_panic_recovery hands to the eMMC log (Gta4lEmmcBlock.cpp gta4l_log_panic_flush) before the reset: with the display
+ * scanning another surface the panic screen itself may not be visible. */
+char boot_progress_panic_text[2048];
+extern void gta4l_log_panic_flush(const char *text) __attribute__((weak));
+
 /* Panic-context recovery: reuse the R1 reset path with no locks, allocation,
  * logging or sync. The panic screen calls this after a short delay; when the
  * recovery cookie is readable it resets straight back into TWRP. */
@@ -386,6 +392,9 @@ gta4l_panic_recovery(void)
 	int rc;
 	int rb;
 
+	if (gta4l_log_panic_flush != NULL) {
+		gta4l_log_panic_flush(boot_progress_panic_text);
+	}
 	if (!__atomic_load_n(&r1_ready, __ATOMIC_ACQUIRE)) {
 		return;
 	}
