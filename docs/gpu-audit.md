@@ -2313,3 +2313,13 @@ NativeAdrenoSubmit then drops the guilty job and replays the rest. `gta4l-gpu-ha
   - Find out why CoreAnimation draws the three hidden layers (its occlusion culling, or the missing wallpaper scene).
   - Drop draws that a later opaque full-coverage draw in the same pass hides completely.
   - Render to a tiled or UBWC target instead of a linear one.
+
+**`gpu137`: gpu136 with `gta4l-nm-occlude=1`** (kernel `cd2e1c3`, bundle `a3d51` built by the `native-metal` workflow on a GitHub `macos-26` runner, CDHash `a61f81a6…`, NativeMetal patch `cf05a3d5…`) `[H]`:
+- **Run:** all 30 loops (script 261–784 s), returned to TWRP on its own at 923 s, no GPU hang, no submit error. 13 captures.
+- **What the eliminator did:** two `oc` lines arrived, covering 1,779 and 2,422 passes. All passes were eligible (one colour target, no depth). It analysed 11,398 and 15,075 draws, proved 684 and 920 occluders, and removed 69 and 73 draws (3 and 4 Mpx). Refusals by category (pipeline/blend/state/read/geometry): 1,994/3,254/4,102/0/1,364 and 2,311/3,384/6,691/0/1,769.
+- **The heavy pass was not touched:** 9 of the 13 captures caught a full-screen pass with 18 draws (16.9–18.3 ms, mean 17.0 ms; gpu136's pass had 9). Its draws 0–3 still take 3.31, 3.37, 3.31 and 6.80 ms, the same as gpu136. Their recorded geometry matches the case the host test models: four corners (0,0)–(1200,2000), indices 0,1,2,2,3,0, vertex UBO 0 with scale 1/600 and −1/1000 and offset (−1, 1). So one of the occluder checks refuses these draws on the device. The category counters do not say which one.
+- **Frame time unchanged:** `tot` 18.6–20.5 ms, settling to 18.7–18.8 ms (gpu136: 18.6–19.0 ms). The 1200×2000 target took 18.3 ms per sample (gpu136: 17.3–18.2 ms).
+- **Telemetry gap:** only 2 `oc` lines arrived instead of one per 10 s. `nm_v2_kernel_text` lets one line through every 16 s for all senders, so most `oc` lines were dropped. Each line covers everything since the previous one, so the two lines together still count the whole run.
+- **No screenshots:** this harness takes none. Picture correctness is not checked beyond the run finishing without errors.
+- **Reading:** the eliminator runs on hardware without errors and removes some draws. It does not yet remove the draws that matter, because one of its checks refuses those full-screen fills. The time is unchanged.
+- **Next:** the bundle now numbers each refusing check (`oq`, and `of` for full-target draws) and sends its lines straight to the text port, 150 ms apart, as the pass profiler does. The same run again will show which check refuses the fills.
