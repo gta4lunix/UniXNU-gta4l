@@ -3497,17 +3497,22 @@ void touchScript(void *, wait_result_t)
         PE_parse_boot_argn("gta4l-fb-defer-ab", &deferAb, sizeof deferAb);
         static const uint8_t kNoBack[8] = {0, 1, 0, 1, 1, 0, 1, 0}, kDefer[8] = {1, 0, 1, 0, 0, 1, 0, 1};
         static uint32_t sorted[1024];
-        for (unsigned k = 0; k < 8; ++k) {
-            gNoBack = gNoBackAb ? kNoBack[k] : 0u;
-            if (deferAb) gDeferOff = kDefer[k] ? 0u : 1u;
+        // gta4l-touch-loops=N (default 8, 1..200): more loops keep the compositor drawing for a longer profile (about 14 s
+        // each); the A/B patterns repeat every eight loops and only the first eight take screenshots.
+        uint32_t loops = 8;
+        PE_parse_boot_argn("gta4l-touch-loops", &loops, sizeof loops);
+        if (loops < 1 || loops > 200) loops = 8;
+        for (unsigned k = 0; k < loops; ++k) {
+            gNoBack = gNoBackAb ? kNoBack[k & 7] : 0u;
+            if (deferAb) gDeferOff = kDefer[k & 7] ? 0u : 1u;
             // gta4l-gpu-mhz=600 (the owner's approved 465/600 MHz A/B): alternate the clocks loop by loop.
             static const uint16_t kMhz[8] = {465, 600, 465, 600, 600, 465, 600, 465};
-            if (gGpuMhzState == 1) gpuMhzSelect(kMhz[k]);
+            if (gGpuMhzState == 1) gpuMhzSelect(kMhz[k & 7]);
             const uint32_t defer0 = gDeferCount, deferNow0 = gDeferNow;
             // gpu79: after the first loop the swipes drew nothing; start each loop from the home screen and record it.
             touchSwipe(500, 997, 500, 450, 300);
             IOSleep(1500);
-            if (!(k & 1)) screenShot(170 + k);
+            if (!(k & 1) && k < 8) screenShot(170 + k);
             gActivePhase = 0;
             gActiveN = 0;
             gActiveFrames = 0;
