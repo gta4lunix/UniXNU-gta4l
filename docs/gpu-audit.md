@@ -2232,3 +2232,11 @@ NativeAdrenoSubmit then drops the guilty job and replays the rest. `gta4l-gpu-ha
   - **gpu120 with the audit:** mean 2.21 refreshes, backboardd's job 27.7 ms. The 3.3 ms audit runs before the swap retires.
   - **Reading:** the copy-back costs 4.3 ms of GPU time a frame, about 14% of the ~31.5 ms total, and nothing else measurable (backboardd's job is not faster without it in gpu120). gpu121's larger gain is from one run and needs a repeat, given the spread seen between gpu107 and gpu110.
 - **Screenshots:** gpu121's Control Center screenshot shows one dark row across the connectivity module. A screenshot reads the shown surface over several seconds while frames keep flipping, so this may be the screenshot, not the panel.
+
+**`gpu122`–`gpu129`: a hang from the touch-mode-6 refactor** `[H]`:
+- **Symptom:** every run with the touch-mode-6/7 kernel stopped logging 1–3 s after the first touch loop's report.
+  - **The runs:** gpu122 (mode 6) and gpu123–gpu128 (mode 5).
+  - **Configurations ruled out:** with and without `gta4l-nm-pass-prof=2`, with and without `gta4l-nm-ac=1`, with page flip off (gpu126), and with the older bundle `a3d45` (gpu128).
+  - **What followed:** the tablet either reset into TWRP or froze (gpu128, where the owner forced the return). No panic screen or panic text appeared, even with the new eMMC panic capture (gpu127).
+- **Cause:** the refactor that moved touch mode 5's loop into a shared `TouchLoop` helper for modes 6/7. gpu129 rebuilt the kernel from the source just before that refactor, with the damage-history fixes and panic capture kept. It ran all eight touch-mode-5 loops with bundle `a3d46` (p50 33.3 ms, 96–117 new frames a loop).
+- **Branch:** the refactor is kept on the local branch `wip/touch-mode6` until it is fixed.
