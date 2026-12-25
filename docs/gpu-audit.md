@@ -2278,3 +2278,18 @@ NativeAdrenoSubmit then drops the guilty job and replays the rest. `gta4l-gpu-ha
 - **The dominant pass:** this boot's first 64 signatures happened to include it. `pp#1 b632 SM17153ms n1135 1200x2000 s100 f10.8 w12.7 c13.7` is one full-screen system-memory composite pass with about 11 framebuffer-fetch draws, 13 WFIs and 14 CCU flushes, at 15.1 ms per instance. It appeared in 1,135 of the roughly 1,750 batches that timed class `M` (about 65%). It is the same pass as gpu131's `pp#1` (15.6 ms, f9.0 w10.8 c11.8).
   - **Comparison:** the full-screen pass with six fetch draws (`2409`) takes 0.83 ms, and a full-screen pass without fetch takes 0.27 ms. So about 1.4 ms per fetch draw in this pass is not explained by the barriers (13 WFIs at most a few hundred µs). The likely cost is the draws themselves, if each one covers the whole 1200×2000 target and reads and writes it through system memory. That is not yet measured per draw.
 - **Reading:** backboardd's frame is about 15 ms of one fetch-heavy full-screen composite pass, plus about 3 ms for everything else. Blur shaders take 0.6 ms and downsampling 0.9 ms. What that pass draws (which layers, which blend modes, and whether its fetch draws really cover the full screen) is the next unknown.
+
+**`gpu135`: the heavy full-screen pass, draw by draw** (kernel `cd2e1c3`, bundle `a3d48`, gpu133's arguments with `gta4l-touch-loops=30` and `gta4l-nm-draw-prof=1`) `[H]`:
+- **Run:** all 30 loops (script 260–747 s), returned to TWRP on its own, no GPU hang, no submit error. 15 captures, one every 30 s.
+- **The pass:** in 10 of the 15 captures the slowest full-screen pass was the same one: 15 draws, 5 of them framebuffer fetch, 16.5–18.1 ms with the per-draw waits. The others were a 34-draw pass (13.3 ms), a 6-draw pass (2.5 ms, twice), a near-empty pass at the end of the script and an 11-draw first capture (31.8 ms, with one 11.3 ms fetch draw).
+- **Per draw, mean of the 10 captures:**
+  - draws 0–2: 3.24, 3.29 and 3.27 ms (2.6–3.7 ms);
+  - draw 3: 6.80 ms (6.795–6.801 ms in every capture);
+  - draws 4–14: 10–190 µs each, 0.59 ms together. The five framebuffer-fetch draws among them take 0.45 ms in all.
+  - **Total:** 17.2 ms, of which draws 0–3 are 16.6 ms (96%).
+- **What draws 0–3 are:** six-vertex quads (two triangles) with the full-screen scissor, no framebuffer fetch, and trivial fragment shaders. Draws 0–2 use one full register and an instruction length of 1, so all their work is a prefetched texture sample. Draw 3 uses two registers and length 4. All of the pass's shaders are specialisations of CoreAnimation's `fixed_frag_lph_cph`: different VAs and instruction lengths under one function name, so the name does not tell the variants apart. The pass reads six textures.
+- **Reading:**
+  - **gpu134's explanation was wrong.** Framebuffer fetch and its barriers are not the cost.
+  - **What the cost is:** four full-screen textured quads. A full-screen pass without texture work takes 0.27 ms (gpu133 `37a1`), so the time goes into sampling the textures: about 3.3 ms for each of the first three quads and 6.8 ms for the fourth.
+  - **Likely causes (not yet measured):** the source textures' layout (linear IOSurfaces rather than tiled or UBWC), their size relative to the screen (minification without mipmaps), the format, or the rotation of the sampled image.
+- **Next measurement:** the texture behind each of these draws: size, format, layout and sampler.
