@@ -2254,3 +2254,19 @@ NativeAdrenoSubmit then drops the guilty job and replays the rest. `gta4l-gpu-ha
   - **Rendering:** Control Center and the keyboard screenshots match gpu129.
   - **Reading:** no gain beyond run-to-run spread. Whether the switch removed many barriers in this workload is not measured (no `pp sv` line without the profiler).
 - `metal measure` reports an all-black frame in gpu129 and gpu132 alike: it reads the GOP framebuffer, which page flip no longer updates.
+
+**`gpu133`: the full pass-profiler rotation over 15 minutes of touch loops** (kernel `cd2e1c3`, bundle `a3d47`) `[H]`:
+- **Configuration:** gpu131's arguments without `gta4l-nm-ac=1` and `gta4l-nm-pt2=1`, plus `gta4l-nm-pp-fast=1` and `gta4l-touch-loops=60`. All 60 touch-mode-5 loops ran (script 260–1136 s), and the tablet returned to TWRP on its own at 1260 s. No GPU hang and no VM fault.
+- **What printed:** 27 bursts, one every 30 s, each the whole rotation (header, top groups, class, chain, savings and repeat lines), 445 lines in all. Some lines are glued to userland console text on the same log line, so the parser finds `GTA4L-NM` anywhere in a line.
+- **backboardd's GPU frame (steady from the second burst to the last, 12,639 sampled batches):**
+  - **Whole batch:** 18.4–18.9 ms on average (`tot`). Untimed baseline batches take 18.4 ms (`b0`), so the profiler's own idle-waits add little to this figure.
+  - **By effect class, per frame (averaged over every frame that timed the class):** composite `M` 18.3–18.9 ms, blur `B` 0.5–0.6 ms, downsample `D` 0.9–1.0 ms. Variable blur, upsample, shadow, path, image, colour, copy, clear and unclassified are all 0.0 ms.
+  - **Reading:** blur and its downsampling cost about 1.5 ms of an 18.5 ms frame (about 8%). Nearly the whole frame is composite-class passes: full-screen 1200×2000 system-memory passes that draw with framebuffer fetch.
+  - **Classification caveat:** classes come from shader function names (`prof_class_of_name`). Anything with `ca_`, `blend`, `composite`, `fixed_frag` or `_shading_frag` in its name counts as `M`. A blur built from such shaders without "blur" or "filter_" in the name would be counted as composite. Blur-named shaders do exist in this workload and are timed as `B`.
+- **Barriers:** 51.8 WFIs and 47.3 CCU flushes per emitted A610 batch (`pp sv … W51.8 C47.3`, `gta4l-nm-fbf-rect` off, so `fr0`).
+- **Groups (cumulative, last full burst):**
+  - **Same size, different cost:** a full-screen pass without framebuffer fetch (`37a1`, f0) takes 0.27 ms. Full-screen passes with about six fetch draws (`2409` f5.9, `52eb` f6.0) take 0.78–0.83 ms. A full-screen target scissored to 6% (`5d84`) takes 1.07 ms.
+  - **Rare heavy passes:** `7747` (f9, w10.8) takes 13.7 ms and appears 10 times.
+  - **Limit:** the group table keeps the first 64 pipeline signatures seen since boot. Later ones go to an uncounted "other" bucket, so the steady-state ranking is incomplete. The class and header figures do not have this limit.
+- **Frame timing (perturbed by the bursts):** 7,272 new frames over 60 loops, a mean of 1.92 refreshes (gpu129: 2.05 over 8 loops). backboardd's job averaged 20.2 ms over all loops and 22.6 ms over loops 2–7 (gpu129: 21.9 ms).
+- **Next measurement:** the same run with `gta4l-nm-fbf-rect=1`. Its `pp sv fr` count would show whether that switch actually removes per-draw barriers in this workload; gpu132 had no profiler to show it.
