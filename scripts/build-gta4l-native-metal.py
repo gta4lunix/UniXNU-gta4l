@@ -48,7 +48,8 @@ TRIPLE = 'arm64-apple-ios18.0'
 BISON = ('https://ftp.gnu.org/gnu/bison/bison-3.8.2.tar.xz',
          '9bba0214ccf7f1079c5d59210045227bcf619519840ebfa80cd3849cff5a5bf2')
 RUST_TRIPLE = 'aarch64-apple-ios'
-DEVELOPER = '/Applications/Xcode.app/Contents/Developer'
+# DEVELOPER_DIR overrides it on hosts whose Xcode lives elsewhere (GitHub macOS runners).
+DEVELOPER = os.environ.get('DEVELOPER_DIR') or '/Applications/Xcode.app/Contents/Developer'
 IDENTIFIER = 'org.blu-sharky.NativeAdrenoMetal'
 # Only Mesa compiler/IR3 static archives (upstream MESA_COMPILER_ARCHIVES).
 MESA_ARCHIVES = (

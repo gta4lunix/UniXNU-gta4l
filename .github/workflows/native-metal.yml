@@ -1,0 +1,105 @@
+name: native-metal
+
+# Builds NativeAdrenoMetal.bundle for gta4l (iPadOS 18.7.12, 22H390) on a
+# GitHub macOS runner with scripts/build-gta4l-native-metal.py, the same
+# script the owner's Mac runs with --remote. It uses only public inputs: the
+# NativeMetal pin, the Mesa pin and the patches in this repository. The
+# artifact is the bundle plus bundle-receipt.json; the GPU addon is still
+# packaged on the host with build-gta4l-gpu-addon.py, because it needs the
+# private 22H390 trust bundle. The runner's Xcode differs from the Mac's, so
+# compare receipts before treating a runner bundle as the same build.
+#
+# It runs on pushes to bringup/gpu that touch the build inputs. Manual
+# dispatch only works once this file is also on the default branch.
+on:
+  push:
+    branches: [bringup/gpu]
+    paths:
+      - patches/components/NativeMetal/**
+      - patches/components/mesa/**
+      - scripts/build-gta4l-native-metal.py
+      - .github/workflows/native-metal.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-metal-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Mesa 85fda3b (build-gta4l-native-metal.py MESA_COMMIT) through the
+  # Chromium mirror of gitlab.freedesktop.org/mesa/mesa, sparse like the
+  # host's .cache/gpu-native/mesa-work.
+  MESA_COMMIT: 85fda3b36405bcaea8bffc64aa4f2651dc90770d
+  MESA_MIRROR: https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa
+  MESA_UPSTREAM: https://gitlab.freedesktop.org/mesa/mesa.git
+  MESA_SPARSE: >-
+    bin build-support include src/amd/common src/amd/vulkan/bvh
+    src/amd/vulkan/tools src/android_stub src/c11 src/compiler src/freedreno
+    src/gallium/auxiliary src/gallium/drivers/llvmpipe src/gallium/frontends
+    src/gallium/include src/gbm src/getopt src/gtest src/loader src/mesa/main
+    src/mesa/program src/tool src/util src/virtio/virtio-gpu src/vulkan
+    subprojects
+
+jobs:
+  bundle:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Toolchain
+        run: |
+          echo "DEVELOPER_DIR=$(xcode-select -p)" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          command -v ninja >/dev/null || brew install ninja
+          python3 -m venv "$HOME/venvs/nativemetal"
+          "$HOME/venvs/nativemetal/bin/pip" -q install meson
+          rustup target add aarch64-apple-ios
+          rustc --version
+
+      - name: GNU bison cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/venvs/nativemetal/bin/bison
+            ~/venvs/nativemetal/bin/yacc
+            ~/venvs/nativemetal/share/bison
+            ~/venvs/nativemetal/share/aclocal/bison-i18n.m4
+            ~/venvs/nativemetal/lib/liby.a
+          key: bison-3.8.2-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Mesa checkout
+        run: |
+          d=.cache/gpu-native/mesa-work
+          git init -q "$d"
+          cd "$d"
+          git sparse-checkout set --cone $MESA_SPARSE
+          git fetch -q --depth 1 --filter=blob:none "$MESA_MIRROR" "$MESA_COMMIT" \
+            || git fetch -q --depth 1 --filter=blob:none "$MESA_UPSTREAM" "$MESA_COMMIT"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$MESA_COMMIT"
+
+      - name: NativeMetal checkout
+        # The script refuses a checkout that is not at its pin, and a fresh
+        # clone sits at the default branch tip.
+        run: |
+          read -r url pin < <(python3 -c 'import importlib.util as u, sys
+          s = u.spec_from_file_location("b", "scripts/build-gta4l-native-metal.py")
+          m = u.module_from_spec(s); s.loader.exec_module(m)
+          print(m.NATIVE_METAL[0], m.NATIVE_METAL[1])')
+          git clone -q "$url" .cache/gpu-native/NativeMetal
+          git -C .cache/gpu-native/NativeMetal checkout -q --detach "$pin"
+
+      - name: Build bundle
+        run: python3 scripts/build-gta4l-native-metal.py out/native-metal
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-metal-${{ github.sha }}
+          path: out/native-metal
+          retention-days: 14
+          if-no-files-found: error
