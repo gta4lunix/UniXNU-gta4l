@@ -3004,3 +3004,33 @@ python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu174/log.log" --test "74
 ```
 
 **Reading.** UBWC 1.0 ran cleanly on 745 MHz and cut the compositor GPU job by 0.60 ms and motion WS job by 0.69 ms (Search −0.55 ms, Home −0.63 ms, Widgets −0.22 ms), with zero faults or audit signals. Aggregate FPS was 0.63 FPS lower in this run (below the 1.5 FPS isolation threshold) and Widgets' FPS fell with a changed workload, while commit wall rose 0.06 ms; UBWC is a safe opt-in candidate but not a demonstrated FPS win. Next, gpu179 isolates `gta4l-nm-occlude=0` on the gpu174 baseline to test the ~2.5 ms CPU occlusion cost identified by the audit.
+
+#### gpu179, occlusion disabled [H]
+
+The boot used the same kernel (`cecbe69`, input `9f690d52`, patched `8fb77198`) and bundle a3d64, with gpu174's command line plus `gta4l-nm-occlude=0` (payload `497de06c`, BOOT `9ba9da42`, 1,015 effective argument bytes). All 18 gates passed, BOOT readback and protected checks matched; p69 changed from `7dae60fb` to `a464a44f`. The SM-T505N reached Apple USB at 188 s and returned to TWRP at 766 s. Generation 412 had all 22 loops with zero missing or torn blocks (decoded log SHA-256 prefix `bfe6d10ad1000c69`).
+
+Loops 8–21 measured 744.994–745.004 MHz with no thermal cap (peak 55.1 °C), fault, rejection, recovery or timeout. All 5,277 flips used exact fences with `back_reuse=0`, `gpu_timeouts=0`, `latch_timeouts=0` and `fails=0`. The bounded audit's fifth summary covered 1,280 frames with `black returns=0`, `flip_frames=103`, `flip_tiles=209`, `same_surface=1`; `fa=0/0/0` from loop 7 through loop 21.
+
+| Loops 8–21 | gpu174 (occlusion) | gpu179 (off) | Δ |
+| --- | ---: | ---: | ---: |
+| Swipe rate | 41.25 FPS | 37.74 FPS | −3.51 FPS |
+| One-refresh share | 58.96% | 44.74% | −14.22 pp |
+| Flip gap over 34 ms | 5.80% | 10.56% | +4.76 pp |
+| Flip gap p95 | 34.71 ms | 37.28 ms | +2.56 ms |
+| Compositor GPU job | 10.90 ms | 15.79 ms | +4.90 ms |
+| Motion WS job | 14.46 ms | 20.67 ms | +6.21 ms |
+| Motion kernel job | 3.94 ms | 3.93 ms | −0.01 ms |
+| Input p95 | 240.29 ms | 235.43 ms | −4.87 ms |
+| First response | 173.90 ms | 201.20 ms | +27.30 ms |
+| Commit wall mean / median | 7.14 / 7.07 ms | 5.41 / 5.32 ms | −1.73 ms |
+| Missed refreshes on GPU fence | 392 | 461 | +69 |
+
+Per-gesture medians: Widgets 32.00 FPS (WS 26.75 ms), Back 38.57 (21.63), Search 35.78 (22.42), Home 42.12 (14.34). `b2` reported occlusion cost `o0`; the final `bs` line was `a209/849/157 s137 e1284 c1347/6 k810 r25/2956 l132/646`.
+
+Replay:
+
+```sh
+python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu174/log.log" --test "745:$LOGS/gpu179/log.log"
+```
+
+**Reading.** Disabling occlusion saved about 1.7 ms of commit wall but cost 4.9 ms of compositor GPU job and 6.2 ms of WS time, dropping the swipe rate by 3.5 FPS and one-refresh share by 14.2 pp. Occlusion is essential; keep it enabled. Next, gpu180 tests `gta4l-emmc-irq=1` on the gpu174 baseline to replace the 10 µs eMMC polling with interrupts and measure whether it reduces CPU/jitter cost.
