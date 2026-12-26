@@ -8,7 +8,8 @@ from pathlib import Path
 from statistics import mean, median
 
 
-RECORD = re.compile(r"touch (active|latch|gpu|frames|motion) loop (\d+) (.*)")
+RECORD = re.compile(r"touch (active|latch|gpu|frames|motion|gesture) loop (\d+) (.*)")
+GESTURES = ("widgets", "back", "search", "home")
 STAGES = ("req", "queue", "fence", "armed", "unknown")
 WINDOW = range(8, 22)
 
@@ -25,6 +26,13 @@ def read_loops(lines, window):
             continue
         fields = dict(re.findall(r"(\w+)=(\S+)", body))
         if kind == "frames" and fields.get("g") != "4":
+            continue
+        if kind == "gesture":
+            g = int(fields.get("g", "0"))
+            group = loops[index].setdefault("gestures", {})
+            if not 1 <= g <= len(GESTURES) or g in group:
+                raise ValueError(f"loop {index}: invalid or duplicate gesture {g}")
+            group[g] = fields
             continue
         if kind in loops[index]:
             raise ValueError(f"loop {index}: duplicate {kind}")
@@ -53,6 +61,36 @@ def home_frame(fields):
         if area >= 1200:
             return request / 1000, latch / 1000
     return None
+
+
+def gesture_metrics(group, motion, intervals, misses):
+    """Reconcile per-gesture sums with the mode-5 latch histogram and CP job means."""
+    if len(group) != len(GESTURES):
+        raise ValueError("incomplete gestures")
+    gaps_total = misses_total = 0
+    totals = {"ws": [0, 0], "kern": [0, 0]}
+    result = {}
+    for g, name in enumerate(GESTURES, 1):
+        row = group[g]
+        gaps, lost = int(row["gaps"]), int(row["misses"])
+        if gaps <= 0 or lost < 0:
+            raise ValueError("invalid gesture intervals")
+        gaps_total += gaps
+        misses_total += lost
+        result[f"{name} FPS"] = 60 * gaps / (gaps + lost)
+        for owner, total in totals.items():
+            n, us = map(int, row[owner + "_sum"].removesuffix("us").split("/"))
+            if n <= 0 or us <= 0:
+                raise ValueError("missing gesture jobs")
+            total[0] += n
+            total[1] += us
+            result[f"{name} {owner} ms"] = us / (1000 * n)
+    if (gaps_total, misses_total) != (intervals, misses):
+        raise ValueError("gesture intervals disagree with latch histogram")
+    for owner, (n, us) in totals.items():
+        if motion[owner] != f"{n}/{us // n}us":
+            raise ValueError("gesture jobs disagree with motion totals")
+    return result
 
 
 def metrics(loop, mhz, *, selection_only=False):
@@ -110,6 +148,8 @@ def metrics(loop, mhz, *, selection_only=False):
         # A job can retire on either side of a phase boundary. Normalize the
         # actual kernel work by compositor jobs, without pairing individual jobs.
         result["CP ms per WS job"] = total_us / (1000 * ws_jobs)
+        if "gestures" in loop:
+            result.update(gesture_metrics(loop["gestures"], motion, intervals, misses))
         # Sensitivity only. Hold all other missed ticks fixed. The two
         # groups are nested, so never add late2 to late5.
         for ms in (2, 5):
@@ -126,6 +166,9 @@ def summarize(lines, mhz, window=WINDOW, *, selection_only=False):
     motion = any("motion" in loop for loop in loops.values())
     if motion and not all("motion" in loop for loop in loops.values()):
         raise ValueError("incomplete motion records")
+    if any("gestures" in loop for loop in loops.values()) and (
+            not motion or not all("gestures" in loop for loop in loops.values())):
+        raise ValueError("incomplete gesture records")
     for index, loop in loops.items():
         try:
             samples.append(metrics(loop, mhz, selection_only=selection_only))

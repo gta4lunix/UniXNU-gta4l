@@ -3805,6 +3805,12 @@ void touchScript(void *, wait_result_t)
                 for (unsigned b = 0; b < 4; ++b) own0[a][b] = native_adreno_job_owner[a][b];
             uint64_t actOwn[2][4] = {}, actKern[4] = {};
             uint64_t motionWsN = 0, motionWsUs = 0, motionKernN = 0, motionKernUs = 0;
+            struct GestureCost {
+                uint64_t wsN, wsUs, kernN, kernUs;
+                uint32_t intervals, misses;
+            } costs[4] = {};
+            unsigned gestureIndex = 0;
+            uint32_t prevIntervals = 0, prevMisses = 0;
             uint64_t actWfN = 0, actWfUs = 0, actBackCpJobs = 0, actBackCpUs = 0;
             uint32_t actTbl = 0;
             volatile uint64_t * const kernOwner = &native_adreno_job_kernel[0];
@@ -3866,12 +3872,17 @@ void touchScript(void *, wait_result_t)
                 }
                 gActivePhase = 2;   // settle tail (remaining 650 ms of the 900 ms post-swipe window)
                 // CP-timed jobs retiring in the same window as the latch histogram.
-                motionWsN += native_adreno_job_owner[1][2] - gOwn0[1][2];
-                motionWsUs += native_adreno_job_owner[1][3] - gOwn0[1][3];
+                GestureCost &cost = costs[gestureIndex++];
+                cost.wsN = native_adreno_job_owner[1][2] - gOwn0[1][2];
+                cost.wsUs = native_adreno_job_owner[1][3] - gOwn0[1][3];
                 if (kernOwner) {
-                    motionKernN += kernOwner[2] - gKern0[2];
-                    motionKernUs += kernOwner[3] - gKern0[3];
+                    cost.kernN = kernOwner[2] - gKern0[2];
+                    cost.kernUs = kernOwner[3] - gKern0[3];
                 }
+                motionWsN += cost.wsN;
+                motionWsUs += cost.wsUs;
+                motionKernN += cost.kernN;
+                motionKernUs += cost.kernUs;
                 IOSleep(650);
                 gActivePhase = 0;
                 gActivePrevUs = 0;
@@ -3889,6 +3900,14 @@ void touchScript(void *, wait_result_t)
                 actBackCpJobs += gFlipBackCpJobs - gBackCpJobs0;
                 actBackCpUs += gFlipBackCpUs - gBackCpUs0;
                 IOSleep(1570);
+                // Phase 1 latch counters are settled. Keep all logging outside the four gestures.
+                uint32_t intervals = 0;
+                for (unsigned b = 0; b < 6; ++b) intervals += gLatchRefreshHist[b];
+                const uint32_t misses = gActiveLatchMisses;
+                cost.intervals = intervals - prevIntervals;
+                cost.misses = misses - prevMisses;
+                prevIntervals = intervals;
+                prevMisses = misses;
             };
             gesture(150, 500, 850, 500, 300, false);   // to the widget page
             gesture(850, 500, 150, 500, 300, true);    // back to the home screen
@@ -3955,6 +3974,13 @@ void touchScript(void *, wait_result_t)
                    gMissStage[GTA4L_WAIT_LATCH], gMissStage[GTA4L_WAIT_UNKNOWN], gArmLate2ms, gArmLate5ms,
                    (unsigned long long)motionWsN, avg(motionWsUs, motionWsN),
                    (unsigned long long)motionKernN, avg(motionKernUs, motionKernN));
+            for (unsigned g = 0; g < 4; ++g) {
+                const GestureCost &c = costs[g];
+                // Unlike the motion line, log the sums so replay can check both counts and means.
+                GN_LOG("touch gesture loop %u g=%u gaps=%u misses=%u ws_sum=%llu/%lluus kern_sum=%llu/%lluus",
+                       k, g + 1, c.intervals, c.misses, (unsigned long long)c.wsN, (unsigned long long)c.wsUs,
+                       (unsigned long long)c.kernN, (unsigned long long)c.kernUs);
+            }
             const uint64_t dWf = native_adreno_wait_outer[0] - wfN0;
             GN_LOG("touch gpu loop %u ws=%llu/%lluus cp=%llu/%lluus other=%llu/%lluus cp=%llu/%lluus copy=%llu back=%lluus "
                    "wf=%llu/%lluus torn=%u tbl=%u act_ws=%llu/%lluus act_cp=%llu/%lluus act_other=%llu/%lluus "

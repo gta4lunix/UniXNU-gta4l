@@ -20,6 +20,26 @@ def sample(log):
 
 
 class TestPacing(unittest.TestCase):
+    def test_gestures_reconcile_intervals_counts_and_truncated_means(self):
+        rows = [
+            f"touch gesture loop 8 g={g} gaps={g} misses={g+1} ws_sum={n}/{n*17000+1}us kern_sum={n}/{n*3300}us\n"
+            for g, n in enumerate((11, 14, 16, 20), 1)
+        ]
+        log = LOOP + MOTION + "".join(reversed(rows))
+        result = sample(log)
+        self.assertEqual(result["widgets FPS"], 20)
+        self.assertAlmostEqual(result["home FPS"], 60 * 4 / 9)
+        self.assertAlmostEqual(result["search ws ms"], 17 + 1/16000)
+        self.assertEqual(result["back kern ms"], 3.3)
+        for bad in (log + rows[0], log.replace(rows[1], ""), log.replace("g=3", "g=5"),
+                    log.replace("gaps=1 ", "gaps=2 "), log.replace("misses=2 ", "misses=3 "),
+                    log.replace("ws_sum=16/", "ws_sum=17/"), log.replace("kern_sum=11/36300", "kern_sum=11/36399"),
+                    log.replace("ws_sum=11/", "ws_sum=0/"), log.replace(MOTION, "")):
+            with self.assertRaises(ValueError):
+                sample(bad)
+        with self.assertRaisesRegex(ValueError, "incomplete gesture"):
+            summarize((log + (LOOP + MOTION).replace("loop 8", "loop 9")).splitlines(), 465, [8, 9])
+
     def test_selection_only_requires_explicit_unmeasured_logs(self):
         log = LOOP.replace("gfx3d=465001 msel=465 mv=0", "gfx3d=0 msel=0 mv=4")
         with self.assertRaises(ValueError):
