@@ -837,6 +837,12 @@ volatile uint32_t gTouchEventSeq, gActiveInLat[1024], gActiveInLatN;
 volatile uint64_t gActiveFirstRespSumUs;
 volatile uint32_t gActiveFirstRespN, gGestureGotFirstResp;
 volatile uint32_t gActiveFirstRespUs[4];   // each gesture's first response in this loop, in order (the first four)
+// What each first response was (`touch resp loop` line): pre, touch-down minus the last latch before it (0 none; a short one
+// means a redraw was still running when the finger came down); sw, its swap minus touch-down (when the compositor asked to show
+// it); q, the latches after touch-down whose swap came before it (frames queued before the touch). gLastLatchUs is every
+// applied flip's latch, any phase.
+volatile uint64_t gLastLatchUs;
+volatile uint32_t gGesturePreUs, gGestureQueued, gActiveFirstPreUs[4], gActiveFirstSwUs[4], gActiveFirstQ[4];
 volatile uint32_t gNoBack;   // touch mode 5 with gta4l-fb-noback-ab=1: present without the copy-back (gta4l_gpu_present)
 uint32_t gNoBackAb;
 // gta4l-fb-damage (the display, build-gta4l-legacy-display-22H390.py): the rectangles (x, y, w, h pixels) of the next
@@ -2790,19 +2796,28 @@ void flipAsyncFinish()
                 }
             }
             const uint64_t firstDown = gGestureFirstDownUs;
+            if (firstDown && !gGestureGotFirstResp && a.latchUs >= firstDown && a.swapUs < firstDown)
+                gGestureQueued = gGestureQueued + 1;
             if (firstDown && !gGestureGotFirstResp && a.swapUs >= firstDown && a.latchUs >= firstDown) {
                 gGestureGotFirstResp = 1;
                 const uint64_t firstUs = a.latchUs - firstDown;
                 if (firstUs < 2000000) {
                     gActiveFirstRespSumUs = gActiveFirstRespSumUs + firstUs;
-                    if (gActiveFirstRespN < 4) gActiveFirstRespUs[gActiveFirstRespN] = uint32_t(firstUs);
-                    gActiveFirstRespN = gActiveFirstRespN + 1;
+                    const uint32_t n = gActiveFirstRespN;
+                    if (n < 4) {
+                        gActiveFirstRespUs[n] = uint32_t(firstUs);
+                        gActiveFirstPreUs[n] = gGesturePreUs;
+                        gActiveFirstSwUs[n] = uint32_t(a.swapUs - firstDown);
+                        gActiveFirstQ[n] = gGestureQueued;
+                    }
+                    gActiveFirstRespN = n + 1;
                 }
             }
         } else {
             gActiveLatchUsPrev = 0;
             gActiveLatchVsyncPrev = 0;
         }
+        gLastLatchUs = a.latchUs;
         if (gAsyncFlips == 1)
             GN_LOG("present flip async first frame slot=%d stride=%u back=%d latency=%lluus", a.slot, a.stride,
                    a.dst != nullptr, (unsigned long long)latency);
@@ -3444,9 +3459,16 @@ static void touchSwipe(int x0, int y0, int x1, int y1, int ms)
 {
     const int steps = ms / 8 > 0 ? ms / 8 : 1;
     for (int i = 0; i <= steps; ++i) {
-        if (i == 0) gGestureGotFirstResp = 0;
+        if (i == 0) {
+            gGestureGotFirstResp = 0;
+            gGestureQueued = 0;
+        }
         touchPublish(true, x0 + (x1 - x0) * i / steps, y0 + (y1 - y0) * i / steps);
-        if (i == 0) gGestureFirstDownUs = gTouchLastEventUs;
+        if (i == 0) {
+            const uint64_t down = gTouchLastEventUs, last = gLastLatchUs;
+            gGesturePreUs = last && down > last && down - last < 2000000 ? uint32_t(down - last) : 0u;
+            gGestureFirstDownUs = down;
+        }
         IOSleep(8);
     }
     touchPublish(false, 0, 0);
@@ -3634,7 +3656,12 @@ void touchScript(void *, wait_result_t)
             gActiveInLatN = 0;
             gActiveFirstRespSumUs = 0;
             gActiveFirstRespN = 0;
-            for (unsigned g = 0; g < 4; ++g) gActiveFirstRespUs[g] = 0;
+            for (unsigned g = 0; g < 4; ++g) {
+                gActiveFirstRespUs[g] = 0;
+                gActiveFirstPreUs[g] = 0;
+                gActiveFirstSwUs[g] = 0;
+                gActiveFirstQ[g] = 0;
+            }
             gGestureFirstDownUs = 0;
             gGestureGotFirstResp = 0;
             const uint32_t busyA0 = gLoadBusyA, samplesA0 = gLoadSamplesA, vwaits0 = gVsyncWaits, scanJobs0 = gScanJobs,
@@ -3767,6 +3794,10 @@ void touchScript(void *, wait_result_t)
                    gLatchRefreshHist[5], lp50, lp95, lmax, gActiveLatchMisses, inP50, inP95, firstResp, gActiveFirstRespN,
                    fn > 0 ? gActiveFirstRespUs[0] : 0u, fn > 1 ? gActiveFirstRespUs[1] : 0u, fn > 2 ? gActiveFirstRespUs[2] : 0u,
                    fn > 3 ? gActiveFirstRespUs[3] : 0u);
+            GN_LOG("touch resp loop %u n=%u pre=%u/%u/%u/%uus sw=%u/%u/%u/%uus q=%u/%u/%u/%u", k, fn, gActiveFirstPreUs[0],
+                   gActiveFirstPreUs[1], gActiveFirstPreUs[2], gActiveFirstPreUs[3], gActiveFirstSwUs[0], gActiveFirstSwUs[1],
+                   gActiveFirstSwUs[2], gActiveFirstSwUs[3], gActiveFirstQ[0], gActiveFirstQ[1], gActiveFirstQ[2],
+                   gActiveFirstQ[3]);
             {
                 char post[192];
                 postFormat(post, sizeof post, gPostAct);

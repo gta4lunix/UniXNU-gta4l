@@ -2473,3 +2473,26 @@ NativeAdrenoSubmit then drops the guilty job and replays the rest. `gta4l-gpu-ha
 - **Cap:** `metal thermal capped: gpu=50.4C` at 263 s, during boot warm-up and before loop 0 (355 s). All 22 loops selected and measured 465.0 MHz with valid samples (`msel=465 mv=0`).
 - **Cooldown:** `touch cool start loop 14` at 528 s (45.4 °C), `touch cool done ... waited=180s gpu-dc=404` at 709 s: the 180 s limit ran out 0.4 °C above the 40.0 °C release, so loops 14–21 ran capped and no release happened. Peak 55.1 °C.
 - **Reading:** a cap that lands before any load holds for the whole run. Restoring 600 MHz under load after a release is still unmeasured; the repeat (gpu156) uses a 53 °C ceiling (release at 43 °C) and a 300 s cooldown limit.
+
+**`gpu152`–`gpu155`: fixed-clock boots** (one clock per boot, 600/465/465/600; common arguments plus `gta4l-gpu-thermal=1 gta4l-clk-measure=1`, normal 85 °C ceiling; kernel `41016aa`, bundle `a3d56`; 30/30/22/22 loops) `[H]`:
+- **Runs:** all four booted (Apple USB at 187–194 s), ran every loop and returned to TWRP. No VM fault, cap, clock failure, refusal on a pending UPDATE (`pend=0`) or stale selection; the longest switch a submission made was 16–19 µs (`kickmax`); peak 56.3–56.6 °C. Every loop 8–21 is a valid sample at its boot's clock with all four responses.
+- **Loops 8–21, boot medians (600: gpu152, gpu155; 465: gpu153, gpu154):**
+
+| Metric | gpu152 (600) | gpu153 (465) | gpu154 (465) | gpu155 (600) | 600 − 465 |
+| --- | --- | --- | --- | --- | --- |
+| backboardd GPU job (µs) | 12,196 | 14,090 | 14,226 | 12,175 | −1,972 (−13.9%) |
+| Swipe frame rate | 38.1 | 36.0 | 35.7 | 39.1 | +2.75 FPS |
+| One-refresh share | 51.6% | 45.4% | 42.9% | 52.5% | +7.9 pp |
+| Requests over 34 ms | 9.4% | 16.5% | 12.8% | 8.9% | −5.5 pp |
+| Request p95 (ms) | 36.4 | 45.6 | 44.9 | 35.3 | −9.4 ms |
+| First response (ms) | 177.5 | 184.9 | 173.2 | 191.6 | +5.5 ms |
+| Gesture 2 / 3 (ms) | 124.5 / 185.2 | 125.3 / 177.4 | 130.7 / 179.1 | 123.3 / 174.7 | −4.1 / +1.7 ms |
+| Gesture 4, home (ms) | 76.3 | 62.0 | 62.6 | 89.7 | +20.7 ms |
+
+- **Matched pairs:** first response −7.4 ms (gpu152 − gpu153) and +18.4 ms (gpu155 − gpu154), which disagree; the home gesture is slower at 600 MHz in both (+14.3, +27.1 ms), as in gpu150 (+25.6 ms). Its first response spreads 13–152 ms in every boot, in a short cluster and a 126–152 ms cluster. Gpu152 against gpu153 over loops 8–29 agrees on the frame-rate and GPU-job gains.
+- **Reading:** a fixed 600 MHz boot repeats the in-boot A/B result: a 14% shorter compositor GPU job and about 2.75 FPS more while swiping. The home gesture's first response is the open cost. The current measure takes the first latch whose swap followed touch-down, so a redraw already running when the finger lands can answer it early; whether 600 MHz delays the real response or finishes an earlier redraw sooner is the next question (`touch resp` line: `pre`, `sw`, `q`). The default stays 465 MHz until it is answered.
+
+**`gpu156`: fixed 600 MHz thermal recovery** (`gta4l-gpu-thermal-dc=530` releasing at 43 °C, `gta4l-touch-cool=10 gta4l-touch-cool-max=300`, 18 loops; kernel `41016aa`, bundle `a3d56`) `[H]`:
+- **Run:** booted (Apple USB at 187 s), all 18 loops, back in TWRP at 967 s. No VM fault, clock failure or stale selection; one cap.
+- **Cap and recovery:** capped at 53.8 °C at 343 s during loop 0 (loop 0's sample measured 600 MHz before it; loops 1–9 measured 465.0 MHz). `touch cool start loop 10` at 473 s (47.6 °C); `metal thermal released: gpu=42.9C ... gfx3d 600 MHz` at 498 s; cooldown done after 26 s. Loops 10–17 selected and measured 600.0 MHz (`msel=600 mv=0`) under load without a second cap.
+- **Reading:** the cap, hold and release now work end to end on hardware, including restoring 600 MHz under load.
