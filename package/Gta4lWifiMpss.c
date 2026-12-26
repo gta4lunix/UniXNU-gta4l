@@ -28,6 +28,7 @@
 #include "Gta4lWifiControl.h"
 
 #define GTA4L_WIFI_ARG "gta4l-wifi"
+#define GTA4L_DDR_MAX_ARG "gta4l-ddr-max"
 
 extern void IOSleep(unsigned int milliseconds);
 extern void thread_terminate(thread_t thread);
@@ -64,6 +65,7 @@ gta4l_wifi_net_log(const char *line)
 }
 
 static int gta4l_wifi_probe_ran;
+static int wp_ddr_max;
 
 struct wp_smem_mapping {
 	uintptr_t base;
@@ -936,6 +938,12 @@ wp_w2_rpm_votes(struct wp_w2_state *w2)
 	    GTA4L_WIFI_RPM_STATE_SLEEP, GTA4L_WIFI_RPM_RES_RWCX,
 	    GTA4L_WIFI_RPM_RES_ID_CX, GTA4L_WIFI_RPM_KEY_LEVEL,
 	    GTA4L_WIFI_RPM_LEVEL_CX);
+	if (wp_ddr_max != 0) {
+		(void)wp_w2_rpm_vote(w2, "bimc-max",
+		    GTA4L_WIFI_RPM_STATE_ACTIVE, GTA4L_WIFI_RPM_RES_MEM_CLK,
+		    GTA4L_WIFI_RPM_RES_ID_BIMC, GTA4L_WIFI_RPM_KEY_RATE,
+		    GTA4L_WIFI_RPM_DDR_MAX_KHZ);
+	}
 	for (i = 0u; i < 4u; i++) {
 		(void)wp_w2_rpm_vote(w2, "ldo-active",
 		    GTA4L_WIFI_RPM_STATE_ACTIVE, GTA4L_WIFI_RPM_RES_LDOA,
@@ -10823,6 +10831,7 @@ static void
 wp_thread(void *arg, wait_result_t wait_result)
 {
 	unsigned int mode = (unsigned int)(uintptr_t)arg;
+	uint32_t ddr_max = 0u;
 	uintptr_t smem;
 	uintptr_t smmu;
 
@@ -10833,6 +10842,8 @@ wp_thread(void *arg, wait_result_t wait_result)
 	IOSleep(8000);
 	wp_w4_enable = (mode == 4u || mode == 5u) ? 1 : 0;
 	wp_w5_enable = (mode == 5u) ? 1 : 0;
+	wp_ddr_max = PE_parse_boot_argn(GTA4L_DDR_MAX_ARG, &ddr_max,
+	    sizeof ddr_max) && ddr_max == 1u;
 	if (mode == 2u || mode == 3u || mode == 4u || mode == 5u) {
 		if (mode == 5u) {
 			if (!gta4l_wifi_board_mac(wp_w5_boot_mac)) {

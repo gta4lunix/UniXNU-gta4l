@@ -98,6 +98,9 @@ def check_static():
             '#define GTA4L_WIFI_GLINK_ITEM_TX 479u',
             '#define GTA4L_WIFI_RPM_SERVICE_REQUEST 0x00716572u',
             '#define GTA4L_WIFI_RPM_RES_MISC_CLK 0x306b6c63u',
+            '#define GTA4L_WIFI_RPM_RES_MEM_CLK 0x326b6c63u',
+            '#define GTA4L_WIFI_RPM_RES_ID_BIMC 0u',
+            '#define GTA4L_WIFI_RPM_DDR_MAX_KHZ 1804000u',
             '#define GTA4L_WIFI_WLFW_SERVICE 0x45u',
             '#define GTA4L_WIFI_SERVLOC_SERVICE 0x40u',
             '#define GTA4L_WIFI_SERVLOC_GET_DOMAIN_LIST 0x21u',
@@ -263,6 +266,7 @@ def check_static():
             'tz info-pil-supported', 'tz pas-supported',
             'mode != 1u && mode != 2u && mode != 3u && mode != 4u',
             'mode == 3u || mode == 4u', 'wp_w4_enable = (mode == 4u || mode == 5u)',
+            'GTA4L_DDR_MAX_ARG', 'wp_ddr_max',
             'gta4l_wifi_probe_start'):
         assert needle in mpss, needle
     w2_marker = '/* ---- W2 MPSS boot: RPM votes, modem firmware and TZ PAS'
@@ -338,7 +342,10 @@ def check_static():
             'gta4l_emmc_wifi_ready',
             'gta4l_emmc_wifi_read',
             'fw-gpt', 'fw-fat', 'fw-mdt', 'fw-seg',
-            'rpm-toc', 'rpm-vote', 'rpm-resp', 'pas-init',
+            'rpm-toc', 'rpm-vote', 'rpm-resp', 'bimc-max',
+            'GTA4L_WIFI_RPM_KEY_RATE', 'GTA4L_WIFI_RPM_DDR_MAX_KHZ',
+            'wp_ddr_max',
+            'pas-init',
             'pas-mem-setup', 'pas-auth', 'mpss-state', 'mpss-ready',
             'smp2p out'):
         assert needle in w2_code, needle
