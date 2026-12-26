@@ -2323,3 +2323,16 @@ NativeAdrenoSubmit then drops the guilty job and replays the rest. `gta4l-gpu-ha
 - **No screenshots:** this harness takes none. Picture correctness is not checked beyond the run finishing without errors.
 - **Reading:** the eliminator runs on hardware without errors and removes some draws. It does not yet remove the draws that matter, because one of its checks refuses those full-screen fills. The time is unchanged.
 - **Next:** the bundle now numbers each refusing check (`oq`, and `of` for full-target draws) and sends its lines straight to the text port, 150 ms apart, as the pass profiler does. The same run again will show which check refuses the fills.
+
+**`gpu138`: which check refuses the hidden fills** (gpu137 with bundle `a3d52`, CDHash `36c6b326…`, NativeMetal patch `7f15d92e…`, same arguments) `[H]`:
+- **Run:** all 30 loops (script 259–760 s), returned to TWRP on its own at 928 s, no GPU hang, no submit error. Sending straight to the text port works: 44 `oc` windows arrived, each with its `oq` and `of` lines (gpu137: 2).
+- **Removals:** the same as gpu137. In a steady window (about 2,500 passes and 15,000 draws), about 950 occluders are proven and about 120 draws (3–5 Mpx) are removed. Of about 11,500 full-target draws per window, about 90 are removed.
+- **Why full-target draws are refused** (`of`, typical window, check number:count):
+  - **37: about 4,900.** The draw's pass set no viewport or scissor (`(Some(vp), Some(_)) = (st.viewport, st.scissor)` in `analyze_draw`). This is the most frequent refusal.
+  - **39: about 2,900.** Blending is on, so the draw is not opaque. This refusal is correct.
+  - **40: about 1,300.** The occluder's shader or pipeline flags (discard, extra outputs, reads the target, culling and so on).
+  - **42: about 1,300.** The vertices do not prove a rectangle (`proves_rect`).
+  - **24: about 30.** Out-of-range window coordinates.
+- **What check 37 means:** CoreAnimation's composite passes mostly leave the viewport and scissor at Metal's default. The emitter programs that default explicitly at every pass begin (`emit_metal_default_dynamic_state` with `NM_DYN_RESET_ALL`): viewport (0, 0, render width, render height), depth 0–1, scissor equal to the whole target. Check 37 was written conservatively to require state set inside the pass, so it refuses exactly those passes.
+- **Frame time:** `tot` 18.1–18.9 ms, the same as gpu136/137. Captures: the heavy full-screen pass had 6 draws this boot (15.0–17.9 ms).
+- **Reading:** the hidden fills are not removed because the eliminator does not use the default viewport and scissor that the hardware actually gets. Nothing has changed yet. The proposed fix: when the pass sets neither, use the default the emitter programs at pass begin.
