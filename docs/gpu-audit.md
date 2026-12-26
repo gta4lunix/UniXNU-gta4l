@@ -2609,3 +2609,23 @@ gpu162 added `gta4l-gpu-mhz=745` and `gta4l-gpu-thermal-dc=700` to gpu161's moti
 - **Missed refreshes:** across loops 8–21 the total fell from 554 to 480. Their stage at the DPU IRQ was 48 with no validation yet (`req`), 0 in the queue, 426 waiting for the GPU fence (`fence`), 6 armed but not latched (`armed`) and 0 unknown. The fence stage remains 88.8% of misses. Of those 426, 45 armed within 2 ms and 119 within 5 ms. The replay's 5 ms fence-arm sensitivity rose from 39.88 to 42.14 FPS.
 - **First response:** the +5.98 ms average is within the agreed 8 ms limit and includes the cursor artefact: fewer loops were answered first by the 1,000-pixel cursor redraw (42.9% against 64.3%), so more loops took the real large redraw as their first response. The large home redraw itself arrived 7.62 ms sooner, and input p95 was unchanged.
 - **Reading:** 745 MHz is a real gain at native resolution and the diagnostic clock path works end to end, including PLL0 lock and restoration. The remaining misses are still predominantly GPU-fence misses, and the 5 ms sensitivity stays far below 60 FPS. The next single test keeps 745 MHz and enables the existing but hardware-untested NativeMetal runtime options (`gta4l-nm-reuse=1`, `gta4l-nm-merge=2`, `gta4l-nm-store-elide=1`) on bundle `a3d57`. Only if that changes the frame time beyond the observed boot spread will the options be isolated; otherwise the next work is the remaining full-screen compositor fill and CPU submission path.
+
+#### gpu163, three NativeMetal runtime options at 745 MHz [H]
+
+gpu163 kept 745 MHz and added `gta4l-nm-reuse=1 gta4l-nm-merge=2 gta4l-nm-store-elide=1` on NativeMetal bundle `a3d57` (CDHash `36672518`, patch `88f95162`). The redundant ceiling argument and button logging were dropped so the command line stayed inside the 1,022-byte limit (723 configured, 1,017 effective bytes, 5 bytes headroom); 745 MHz still clamps the thermal ceiling to 70 °C. The BOOT image at `out/gta4l/combined2/boot-18-gpu163.img` (BOOT prefix `9b0d0a19`, payload `e4ddedcb`, patched kernel `5deaee3c`, source `cbd9a1d`) passed all 18 gates, BOOT readback and protected checks. USB enumerated at 188 s and TWRP returned at 764 s. Generation 395 had 0 missing and 0 torn blocks. PLL0 locked (`l=4d`) and restored (`l=3e`), all 22 loops ran at 745 MHz, peak temperature was 56.0 °C, and no fault, rejection, timeout, recovery, clock failure or thermal cap occurred.
+
+| Loops 8–21 | gpu162 | gpu163 | Δ |
+| --- | ---: | ---: | ---: |
+| Swipe rate | 38.64 FPS | 38.68 FPS | +0.04 FPS |
+| One-refresh share | 50.83% | 50.00% | −0.83 pp |
+| Flip gap over 34 ms | 11.11% | 7.75% | −3.36 pp |
+| Flip gap p95 | 36.54 ms | 35.65 ms | −0.88 ms |
+| Compositor GPU job | 10.85 ms | 10.80 ms | −0.05 ms |
+| Input p95 | 239.31 ms | 237.54 ms | −1.77 ms |
+| First response | 183.02 ms | 186.87 ms | +3.85 ms |
+| Home large redraw latched | 134.26 ms | 137.20 ms | +2.93 ms |
+| CP ms per compositor job | 18.60 ms | 18.60 ms | 0.00 ms |
+
+Total missed refreshes were 466 (gpu162: 480), with 40 no-request, 0 queued, 418 GPU-fence, 8 armed and 0 unknown. The 5 ms fence-arm sensitivity was 43.61 FPS (gpu162: 42.14).
+
+**Reading.** The combination did not change the compositor's GPU work or swipe frame rate beyond run spread, so all three stay off and are not tested individually. The timing text channel printed only the occlusion records, so individual activation counts were not captured; with no measurable benefit, isolation runs are not justified. The next single test removes `gta4l-nm-timing=320` at 745 MHz, which otherwise emits four occlusion text lines every 10 s during the loops, to check whether that telemetry overhead costs frames.
