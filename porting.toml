@@ -415,6 +415,7 @@ completion = ["Each milestone has a reproducible command, a matching source and 
 limits = ["Panic transcriptions are owner photographs, not serial captures."]
 next_action = ["Decide whether the release arguments keep the gta4l-log=1 window off; add a panic-context flush only if the screen-only panic line proves insufficient."]
 evidence = [
+  { kind = "source", reference = "scripts/gta4l_gpu_pacing.py", result = "Touch mode 5 per-gesture records are parsed and reconciled against the loop latch histogram and motion WS/kernel job totals; missing, duplicate or inconsistent gesture records fail replay. Host tests cover truncated means and malformed records." },
   { kind = "source", reference = "patches/components/NativeMetal/gta4l-a610-gen6.patch", result = "The b3 timing record adds the count of split clean batches since the previous window. Tests cover the 1 MiB threshold, byte and line coverage, and joining both workers." },
   { kind = "device", reference = "docs/gpu-audit.md", command = "BOOT-only gpu170, gta4l-frame-audit=1 gta4l-clk-measure=1, decode generation 402", revision = "98d3b4544fd1d9ef956f55d6e1815291a5f5c008", result = "The continuous audit produced 18 summaries and measured 1,842 frames across loops 8–21. Generation 402 was intact." },
   { kind = "source", reference = "scripts/build-gta4l-legacy-display-22H390.py", result = "A short frame audit has five 256-frame summaries. Check the last summary and verify zero audit cost in each measured loop before using the result for pacing." },
