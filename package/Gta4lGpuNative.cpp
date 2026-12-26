@@ -841,8 +841,19 @@ volatile uint32_t gActiveFirstRespUs[4];   // each gesture's first response in t
 // means a redraw was still running when the finger came down); sw, its swap minus touch-down (when the compositor asked to show
 // it); q, the latches after touch-down whose swap came before it (frames queued before the touch). gLastLatchUs is every
 // applied flip's latch, any phase.
-volatile uint64_t gLastLatchUs;
+// gLastLatchUs[2] is a seqlock-guarded pair (gLatchSeq odd while written) set where the vsync finds a flip applied, so
+// touch-down can find the latest latch strictly before it even when another lands meanwhile.
+volatile uint64_t gLastLatchUs[2];
+volatile uint32_t gLatchSeq;
 volatile uint32_t gGesturePreUs, gGestureQueued, gActiveFirstPreUs[4], gActiveFirstSwUs[4], gActiveFirstQ[4];
+// `touch frames loop N g=G` (one line per measured gesture): the first three flips latched after touch-down, each as
+// r (the display's validateSwap of that swap minus touch-down, us; negative when the compositor asked before the touch),
+// l (its latch minus touch-down) and a (its own damage rectangle, thousands of pixels; -1 unknown, 0 whole or empty).
+// gGestureIdx counts the measured gestures (phase 1) of the loop; gPresentReq* are the next present's, from the display.
+volatile uint32_t gGestureIdx, gGestureFrames;
+volatile int32_t gFrameR[4][3], gFrameL[4][3], gFrameA[4][3];
+volatile uint64_t gPresentReqAbs;
+volatile int32_t gPresentReqArea = -1;
 volatile uint32_t gNoBack;   // touch mode 5 with gta4l-fb-noback-ab=1: present without the copy-back (gta4l_gpu_present)
 uint32_t gNoBackAb;
 // gta4l-fb-damage (the display, build-gta4l-legacy-display-22H390.py): the rectangles (x, y, w, h pixels) of the next
@@ -2650,6 +2661,8 @@ struct FlipAsync {
     bool exactFence;
     uint32_t exactRing, exactWant;
     uint64_t swapUs, armUs, latchUs, latchVsync, inputUs, needBytes;
+    uint64_t reqUs;      // the display's validateSwap of this swap (gta4l_gpu_present_req), 0 unknown
+    int32_t reqArea;     // its damage rectangle in thousands of pixels, 0 the whole frame, -1 unknown
     uint64_t submitUs;   // when flipAsyncFinish submitted the copy-back (kPostSr), 0 without one
     uint32_t inputSeq;
     PresentSurface *src, *dst;
@@ -2713,6 +2726,12 @@ void flipAsyncVsync(uint64_t us)
     } else if (a.state == kAsyncArmed && !(flipRd(gFlip.ctl, 0x18) & gFlip.flushBits)) {
         a.latchUs = us > a.armUs ? us : a.armUs;   // `us` was read before the lock, possibly before another CPU armed it
         a.latchVsync = gVsyncIrqs;
+        gLatchSeq = gLatchSeq + 1;
+        __asm__ volatile("dmb ish" ::: "memory");
+        gLastLatchUs[1] = gLastLatchUs[0];
+        gLastLatchUs[0] = a.latchUs;
+        __asm__ volatile("dmb ish" ::: "memory");
+        gLatchSeq = gLatchSeq + 1;
         a.state = kAsyncLatched;
         thread_wakeup(event_t(&a.state));
     }
@@ -2796,6 +2815,14 @@ void flipAsyncFinish()
                 }
             }
             const uint64_t firstDown = gGestureFirstDownUs;
+            const uint32_t gi = gGestureIdx, fi = gGestureFrames;
+            if (firstDown && a.latchUs >= firstDown && gi >= 1 && gi <= 4 && fi < 3) {
+                const int64_t r = a.reqUs ? int64_t(a.reqUs) - int64_t(firstDown) : 0;
+                gFrameR[gi - 1][fi] = a.reqUs ? int32_t(r < -2000000 ? -2000000 : r > 2000000 ? 2000000 : r) : 0x7fffffff;
+                gFrameL[gi - 1][fi] = int32_t(a.latchUs - firstDown < 2000000 ? a.latchUs - firstDown : 2000000);
+                gFrameA[gi - 1][fi] = a.reqArea;
+                gGestureFrames = fi + 1;
+            }
             if (firstDown && !gGestureGotFirstResp && a.latchUs >= firstDown && a.swapUs < firstDown)
                 gGestureQueued = gGestureQueued + 1;
             if (firstDown && !gGestureGotFirstResp && a.swapUs >= firstDown && a.latchUs >= firstDown) {
@@ -2817,7 +2844,6 @@ void flipAsyncFinish()
             gActiveLatchUsPrev = 0;
             gActiveLatchVsyncPrev = 0;
         }
-        gLastLatchUs = a.latchUs;
         if (gAsyncFlips == 1)
             GN_LOG("present flip async first frame slot=%d stride=%u back=%d latency=%lluus", a.slot, a.stride,
                    a.dst != nullptr, (unsigned long long)latency);
@@ -3051,6 +3077,15 @@ int flipAsyncLocked(IOMemoryDescriptor *source, uint64_t stride, IOMemoryDescrip
     a.inputUs = gTouchLastEventUs;
     a.inputSeq = gTouchEventSeq;
     a.latchVsync = 0;
+    {
+        uint64_t ns = 0;
+        const uint64_t at = gPresentReqAbs;
+        if (at) absolutetime_to_nanoseconds(at, &ns);
+        a.reqUs = ns / 1000;
+        a.reqArea = gPresentReqArea;
+        gPresentReqAbs = 0;
+        gPresentReqArea = -1;
+    }
     a.swapUs = naNow(nullptr);
     const IOInterruptState is = IOSimpleLockLockDisableInterrupt(gDpu.lock);
     a.state = kAsyncGpu;
@@ -3291,6 +3326,13 @@ int presentLocked(IOMemoryDescriptor *source, uint64_t stride, IOMemoryDescripto
 
 // gta4l-fb-damage: the display sets the rectangles of the gta4l_gpu_present or gta4l_gpu_flip_async that follows (back: the
 // copy-back, scan: the scanout copy; x, y, w, h pixels, null or w == 0 for the whole frame) under its work loop, every swap.
+// The display's validateSwap time (mach_absolute_time) of the swap whose gta4l_gpu_present or gta4l_gpu_flip_async follows,
+// and that swap's own damage rectangle (x, y, w, h; null when unknown, w == 0 the whole frame), for `touch frames`.
+extern "C" void gta4l_gpu_present_req(uint64_t at, const uint32_t *rect)
+{
+    gPresentReqAbs = at;
+    gPresentReqArea = !rect ? -1 : !rect[2] ? 0 : int32_t((uint64_t(rect[2]) * rect[3] + 999) / 1000);
+}
 extern "C" void gta4l_gpu_present_rects(const uint32_t *back, const uint32_t *scan)
 {
     for (unsigned i = 0; i < 4; ++i) {
@@ -3436,7 +3478,7 @@ extern volatile uint32_t native_touch_seq, native_touch_count;
 extern volatile int native_touch_ids[12], native_touch_xs[12], native_touch_ys[12];
 void gta4l_touch_notify(void);
 }
-static void touchPublish(bool down, int x, int y)
+static void touchPublish(bool down, int x, int y, bool first = false)
 {
     const uint32_t seq = native_touch_seq;
     native_touch_seq = seq | 1u;
@@ -3450,8 +3492,33 @@ static void touchPublish(bool down, int x, int y)
     __asm__ volatile("dmb ish" ::: "memory");
     native_touch_seq = (seq + 2u) & ~1u;
     if (down) {
-        gTouchLastEventUs = naNow(nullptr);
+        const uint64_t now = naNow(nullptr);
+        gTouchLastEventUs = now;
         gTouchEventSeq = gTouchEventSeq + 1;
+        if (first) {
+            // A gesture's touch-down: its attribution state is published before the notification, which can run the HID
+            // action synchronously, so a flip finishing meanwhile is already measured against it. pre is the latest latch
+            // strictly before touch-down (gLastLatchUs under gLatchSeq).
+            uint64_t last = 0;
+            for (unsigned t = 0; t < 4; ++t) {
+                const uint32_t q0 = gLatchSeq;
+                __asm__ volatile("dmb ish" ::: "memory");
+                const uint64_t l0 = gLastLatchUs[0], l1 = gLastLatchUs[1];
+                __asm__ volatile("dmb ish" ::: "memory");
+                if ((q0 & 1u) || gLatchSeq != q0) continue;
+                last = l0 && l0 < now ? l0 : (l1 && l1 < now ? l1 : 0);
+                break;
+            }
+            gGesturePreUs = last && now - last < 2000000 ? uint32_t(now - last) : 0u;
+            gGestureGotFirstResp = 0;
+            gGestureQueued = 0;
+            gGestureFrames = 0;
+            if (gActivePhase == 1 && gGestureIdx < 4) gGestureIdx = gGestureIdx + 1;
+            else if (gActivePhase != 1) gGestureIdx = 0;   // an unmeasured swipe: no frame record
+            __asm__ volatile("dmb ish" ::: "memory");
+            gGestureFirstDownUs = now;
+            __asm__ volatile("dmb ish" ::: "memory");
+        }
     }
     gta4l_touch_notify();
 }
@@ -3459,16 +3526,7 @@ static void touchSwipe(int x0, int y0, int x1, int y1, int ms)
 {
     const int steps = ms / 8 > 0 ? ms / 8 : 1;
     for (int i = 0; i <= steps; ++i) {
-        if (i == 0) {
-            gGestureGotFirstResp = 0;
-            gGestureQueued = 0;
-        }
-        touchPublish(true, x0 + (x1 - x0) * i / steps, y0 + (y1 - y0) * i / steps);
-        if (i == 0) {
-            const uint64_t down = gTouchLastEventUs, last = gLastLatchUs;
-            gGesturePreUs = last && down > last && down - last < 2000000 ? uint32_t(down - last) : 0u;
-            gGestureFirstDownUs = down;
-        }
+        touchPublish(true, x0 + (x1 - x0) * i / steps, y0 + (y1 - y0) * i / steps, i == 0);
         IOSleep(8);
     }
     touchPublish(false, 0, 0);
@@ -3661,7 +3719,14 @@ void touchScript(void *, wait_result_t)
                 gActiveFirstPreUs[g] = 0;
                 gActiveFirstSwUs[g] = 0;
                 gActiveFirstQ[g] = 0;
+                for (unsigned f = 0; f < 3; ++f) {
+                    gFrameR[g][f] = 0x7fffffff;
+                    gFrameL[g][f] = -1;
+                    gFrameA[g][f] = -1;
+                }
             }
+            gGestureIdx = 0;
+            gGestureFrames = 0;
             gGestureFirstDownUs = 0;
             gGestureGotFirstResp = 0;
             const uint32_t busyA0 = gLoadBusyA, samplesA0 = gLoadSamplesA, vwaits0 = gVsyncWaits, scanJobs0 = gScanJobs,
@@ -3798,6 +3863,9 @@ void touchScript(void *, wait_result_t)
                    gActiveFirstPreUs[1], gActiveFirstPreUs[2], gActiveFirstPreUs[3], gActiveFirstSwUs[0], gActiveFirstSwUs[1],
                    gActiveFirstSwUs[2], gActiveFirstSwUs[3], gActiveFirstQ[0], gActiveFirstQ[1], gActiveFirstQ[2],
                    gActiveFirstQ[3]);
+            for (unsigned g = 0; g < 4; ++g)   // 0x7fffffff r: no validateSwap time; -1 l: no frame
+                GN_LOG("touch frames loop %u g=%u r=%d/%d/%dus l=%d/%d/%dus a=%d/%d/%d", k, g + 1, gFrameR[g][0], gFrameR[g][1],
+                       gFrameR[g][2], gFrameL[g][0], gFrameL[g][1], gFrameL[g][2], gFrameA[g][0], gFrameA[g][1], gFrameA[g][2]);
             {
                 char post[192];
                 postFormat(post, sizeof post, gPostAct);

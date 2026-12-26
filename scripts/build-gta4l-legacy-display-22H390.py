@@ -260,6 +260,9 @@ extern "C" int gta4l_gpu_swap_defer(void (*kick)(void *), void *ctx);
 // Gta4lGpuNative.cpp (gta4l-fb-damage): the copy-back and scanout copy rectangles (x, y, w, h; null or w == 0 the whole frame) of
 // the gta4l_gpu_present or gta4l_gpu_flip_async that follows.
 extern "C" void gta4l_gpu_present_rects(const uint32_t *back, const uint32_t *scan);
+// Gta4lGpuNative.cpp (touch mode 5's `touch frames`): this swap's validateSwap time (mach_absolute_time, 0 unknown) and its
+// own damage rectangle (null unknown), for the gta4l_gpu_present or gta4l_gpu_flip_async that follows.
+extern "C" void gta4l_gpu_present_req(uint64_t at, const uint32_t *rect);
 extern "C" int gta4l_gpu_present(IOMemoryDescriptor *source, uint64_t stride, IOMemoryDescriptor *back, uint32_t width,
     uint32_t height, uint64_t scanoutPhys, uint64_t scanoutBytes, uint32_t scanoutPitch);
 // Gta4lGpuNative.cpp (gta4l-fb-flip-async): 1 when the flip of this swap's surface is in flight and done(ctx, ok) will be
@@ -800,6 +803,7 @@ class @CONCRETE@ : public @CLASS@ {
   struct DamageSeq {
     const OriginalLegacySwapRequest *request = nullptr;
     uint32_t seq = 0;
+    uint64_t at = 0;   // mach_absolute_time at validateSwap
   };
   DamageSeq damageSeqs[16];
   uint32_t damageNext = 0, damageCursor = 0;
@@ -1121,12 +1125,15 @@ void
 @CONCRETE@::damageNote(const OriginalLegacySwapRequest *request)
 {
 	const uint32_t seq = ++damageNext ? damageNext : ++damageNext;
+	const uint64_t at = mach_absolute_time();
 	for (auto &entry : damageSeqs) if (entry.request == request) {
 		entry.seq = seq;
+		entry.at = at;
 		return;
 	}
 	damageSeqs[damageCursor].request = request;
 	damageSeqs[damageCursor].seq = seq;
+	damageSeqs[damageCursor].at = at;
 	damageCursor = (damageCursor + 1) % (sizeof(damageSeqs) / sizeof(damageSeqs[0]));
 }
 
@@ -2286,6 +2293,11 @@ void
 		damageZeroSkip = false;
 	}
 	if (optFbDamage && optFbGpu) gta4l_gpu_present_rects(damageCut ? backRect : nullptr, damageCut ? scanRect : nullptr);
+	if (optFbGpu) {
+		uint64_t requestAt = 0;
+		for (auto &entry : damageSeqs) if (entry.request == request) requestAt = entry.at;
+		gta4l_gpu_present_req(requestAt, sameSize && damageNowValid ? damageNow : nullptr);
+	}
 	// gta4l-fb-flip-async=1 (with gta4l-fb-flip, gta4l-fb-gpu, gta4l-fb-gpu-async and the hardware vsync): Gta4lGpuNative arms
 	// the flip once the compositor's GPU work into the surface has retired and finds it applied at a vsync; this thread waits
 	// for neither. The swap stays current until asyncFlipDone reports the surface on screen and the copy-back into the previous
