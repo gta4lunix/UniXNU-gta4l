@@ -12728,7 +12728,7 @@ index 1ea6563..c64d897 100644
      test_auto_segmentation_and_state_restore(split_rd);
      test_unsplittable_pass_strict_error();
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index a2e0ced..7f27c0e 100644
+index a2e0ced..95070fb 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -155,11 +155,13 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
@@ -16402,7 +16402,7 @@ index a2e0ced..7f27c0e 100644
      // #510 P1 #4/#5: Finalize shadow writeback & release ALL reservations strictly BEFORE
      // publishing `_status = Completed`, BEFORE MTLEvent signals, BEFORE presentDrawable,
      // and BEFORE `_markCompletionStatePublished` / completedHandlers!
-@@ -26854,6 +29247,28 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -26854,13 +29247,35 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
  }
  - (void)_executeCommitOnSubmitQueueWithCoalesced:(NSArray<NMV2CommandBuffer *> *)coalescedFollowers {
      NM_CPUPROF_SCOPE(kNmProfCommit);
@@ -16431,6 +16431,14 @@ index a2e0ced..7f27c0e 100644
      NSArray<NMV2PendingEventOp *> *waits = nil;
      NSArray<NMV2CmdSegment *> *segs = nil;
      NSArray<NMV2ShadowSyncEntry *> *tailExplicitShadowSyncs = nil;
+     NSArray<NMV2ShadowSyncEntry *> *mergedTailShadowSyncs = nil;
+     NSArray<NMV2DeferredUboCopy *> *tailDeferredUboCopies = nil;
+     std::vector<NMV2DirectAccessRecord> tailDirectAccesses;
+-    std::vector<NmV2ResourceInfo> sharedArenaDirtyBos;
++    std::vector<NMV2ArenaDirtyRange> sharedArenaDirtyBos;
+     BOOL hasAnyPresent = NO;
+     BOOL hasShadowedPresent = NO;
+     BOOL hasDirectCaptureWrite = NO;
 @@ -26913,10 +29328,25 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
      }
      // Re-mark all shared transient arena chunks touched by this CB right before GPU submission
