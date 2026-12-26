@@ -58,7 +58,12 @@ jobs:
 
       - name: Toolchain
         run: |
-          echo "DEVELOPER_DIR=$(xcode-select -p)" >> "$GITHUB_ENV"
+          # NativeMetal needs the Xcode 26 SDK (MTLFunctionReflection, sparse tiers); the Intel
+          # image defaults to Xcode 16.4, so take the newest Xcode 26 installed.
+          x=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
+          [ -n "$x" ] || x=$(dirname "$(dirname "$(xcode-select -p)")")
+          echo "DEVELOPER_DIR=$x/Contents/Developer" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$x/Contents/Developer"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           command -v ninja >/dev/null || brew install ninja
