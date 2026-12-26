@@ -2647,3 +2647,20 @@ gpu164 removed `gta4l-nm-timing=320` from gpu162's 745 MHz configuration, also d
 | CP ms per compositor job | 18.60 ms | 18.68 ms | +0.07 ms |
 
 Total missed refreshes were 468, with 61 no-request, 0 queued, 403 GPU-fence, 4 armed and 0 unknown; the 5 ms fence-arm sensitivity was 43.01 FPS. **Reading:** removing the periodic occlusion text sends did not improve frame time; the changes are within the run spread (the first-response move is dominated by gesture variance, while the large home redraw was 7.4 ms sooner). Keep telemetry off for cleaner logs, but it is not a performance lever. The next screened test at 745 MHz enables `gta4l-fb-wide=2` and drops the old `ca-free-wakeup=1` and `gta4l-fb-defer=1` switches to check whether the copyback texel rate or Core Animation wakeup pacing is on the critical path.
+
+#### gpu165, wide copyback and lean display flags at 745 MHz [H]
+
+gpu165 kept 745 MHz and bundle `a3d57`, removed `gta4l-nm-timing=320`, `ca-free-wakeup=1` and `gta4l-fb-defer=1`, and added `gta4l-fb-wide=2` (8- and 16-byte integer texels for the byte copies). The BOOT image at `out/gta4l/combined2/boot-18-gpu165.img` (BOOT prefix `995e420b`, payload `8c7f2954`, patched kernel `5deaee3c`, source `98a1087`) passed all 18 gates, BOOT readback and protected checks. USB enumerated at 188 s and TWRP returned at 766 s. Generation 397 had 0 missing and 0 torn blocks. PLL0 locked (`l=4d`) and restored (`l=3e`), all 22 loops ran at 745 MHz, peak temperature was 56.0 °C, and no GPU fault, rejection, timeout, recovery, clock failure or thermal cap occurred.
+
+| Loops 8–21 | gpu162 | gpu164 | gpu165 |
+| --- | ---: | ---: | ---: |
+| Swipe rate | 38.64 FPS | 38.31 FPS | 39.03 FPS |
+| One-refresh share | 50.83% | 50.00% | 52.79% |
+| Flip gap over 34 ms | 11.11% | 9.00% | 7.81% |
+| Compositor GPU job | 10.85 ms | 10.99 ms | 10.80 ms |
+| Motion kernel job | 4.55 ms | 4.63 ms | 3.77 ms |
+| Input p95 | 239.31 ms | 242.40 ms | 236.89 ms |
+| First response | 183.02 ms | 196.43 ms | 185.51 ms |
+| Home large redraw latched | 134.26 ms | 126.82 ms | 123.93 ms |
+
+Mean copyback time fell to 2.95 ms from 3.54 ms in gpu162, and the motion-window kernel job fell by 0.78–0.86 ms, consistent with the wider copy texels. The swipe-rate gain over gpu162 is only +0.39 FPS and below the 1.5 FPS isolation threshold, so the clock/display changes are not individually attributed. `gta4l-fb-defer=1` is ignored by asynchronous flips; `gta4l-fb-wide=2` is retained because it cuts the copy job without changing pixels. The lean configuration is the best measured result so far and the candidate for default promotion.
