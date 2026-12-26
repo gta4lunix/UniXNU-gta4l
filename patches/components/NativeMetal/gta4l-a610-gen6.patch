@@ -24278,8 +24278,143 @@ index 0000000..feb6829
 +        assert!(patched_ok);
 +    }
 +}
+diff --git a/rust/native-metal-v2-ffi/src/clean_split.rs b/rust/native-metal-v2-ffi/src/clean_split.rs
+new file mode 100644
+index 0000000..e6df01e
+--- /dev/null
++++ b/rust/native-metal-v2-ffi/src/clean_split.rs
+@@ -0,0 +1,129 @@
++//! Synchronous cache maintenance for large, coalesced, pinned BO ranges.
++
++// Input is the sorted, disjoint union from nm_clean_dcache_spans. Balance by
++// bytes, since one large heap can outweigh all the other spans together.
++fn nm_clean_partition(spans: &mut Vec<(usize, usize)>) -> Option<usize> {
++    let total = spans.iter().try_fold(0usize, |sum, &(_, len)| sum.checked_add(len))?;
++    if total < 1 << 20 {
++        return None;
++    }
++    let mut left = total / 2;
++    for i in 0..spans.len() {
++        let (ptr, len) = spans[i];
++        if left > len {
++            left -= len;
++            continue;
++        }
++        // Only an interior, cache-line aligned cut may split a span.
++        let end = ptr.checked_add(len)?;
++        let cut = ptr.checked_add(left)? & !63;
++        let index = if cut <= ptr {
++            i
++        } else if cut == end {
++            i + 1
++        } else {
++            spans[i].1 = cut - ptr;
++            spans.insert(i + 1, (cut, end - cut));
++            i + 1
++        };
++        return (index > 0 && index < spans.len()).then_some(index);
++    }
++    None
++}
++
++struct NmCleanWork<'a> {
++    halves: [&'a [(usize, usize)]; 2],
++    clean: fn(usize, usize),
++}
++
++impl NmCleanWork<'_> {
++    fn run(&self, index: usize) {
++        for &(ptr, len) in self.halves[index] {
++            (self.clean)(ptr, len);
++        }
++    }
++}
++
++pub(super) fn nm_clean_union(spans: &mut Vec<(usize, usize)>, clean: fn(usize, usize)) -> bool {
++    if let Some(mid) = nm_clean_partition(spans) {
++        let (a, b) = spans.split_at(mid);
++        let work = NmCleanWork { halves: [a, b], clean };
++        #[cfg(target_vendor = "apple")]
++        unsafe {
++            use core::ffi::c_void;
++            unsafe extern "C" {
++                fn dispatch_apply_f(count: usize, queue: *mut c_void, ctx: *mut c_void,
++                                    f: extern "C" fn(*mut c_void, usize));
++            }
++            extern "C" fn run(ctx: *mut c_void, i: usize) {
++                // SAFETY: dispatch_apply_f joins both callbacks before returning.
++                // The stack context and pinned mappings outlive the immutable reads.
++                unsafe { &*ctx.cast::<NmCleanWork<'_>>() }.run(i);
++            }
++            // DISPATCH_APPLY_AUTO inherits the caller's QoS. Each range ends
++            // with its original DSB SY, and neither worker calls back into Metal.
++            dispatch_apply_f(2, core::ptr::null_mut(), core::ptr::from_ref(&work).cast_mut().cast(), run);
++        }
++        #[cfg(not(target_vendor = "apple"))]
++        std::thread::scope(|s| {
++            s.spawn(|| work.run(0));
++            work.run(1);
++        });
++        return true;
++    }
++    for &(ptr, len) in spans.iter() {
++        clean(ptr, len);
++    }
++    false
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::{batch_stage_tests::lines_of, nm_clean_dcache_spans};
++    use std::sync::Mutex;
++
++    #[test]
++    fn clean_partition_preserves_bytes_and_separates_lines() {
++        let mut small = vec![(0x1041, (1 << 20) - 1)];
++        assert_eq!(nm_clean_partition(&mut small), None);
++        assert_eq!(nm_clean_partition(&mut vec![(usize::MAX - 2, 1 << 20)]), None);
++        assert_eq!(nm_clean_partition(&mut vec![(1, usize::MAX), (2, 1)]), None);
++        for offset in 0..64 {
++            for first in [1, 4096, 524_287, 524_288, 524_289, 900_000] {
++                let mut spans = vec![(0x10000 + offset, first), (0x200000 + offset, (1 << 20) - first)];
++                let expect = spans.clone();
++                let mid = nm_clean_partition(&mut spans).unwrap();
++                let (a, b) = spans.split_at(mid);
++                let (p, n) = a[a.len() - 1];
++                assert!((p + n - 1) / 64 < b[0].0 / 64);
++                assert!(a.iter().map(|s| s.1).sum::<usize>().abs_diff(524_288) < 64);
++                let mut joined = Vec::new();
++                nm_clean_dcache_spans(&mut spans, true, |p, l| joined.push((p, l)));
++                assert_eq!(joined, expect);
++            }
++        }
++    }
++
++    #[test]
++    fn clean_union_joins_both_halves_before_returning() {
++        static SEEN: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
++        fn record(p: usize, len: usize) {
++            SEEN.lock().unwrap().push((p, len));
++        }
++        for mut spans in [
++            vec![],
++            vec![(0x10000, 4096)],
++            vec![(0x10001, 1 << 20)],
++            vec![(0x10000, 1 << 19), (0x200000, 1 << 19)],
++            vec![(0x14003, 8123), (0x20001, 2 << 20), (0x400000, 128)],
++        ] {
++            let expected = lines_of(&spans);
++            let split = spans.iter().map(|s| s.1).sum::<usize>() >= 1 << 20;
++            assert_eq!(nm_clean_union(&mut spans, record), split);
++            let seen = std::mem::take(&mut *SEEN.lock().unwrap());
++            assert_eq!(lines_of(&seen), expected);
++            assert_eq!(seen.iter().map(|s| lines_of(&[*s]).len()).sum::<usize>(), expected.len());
++        }
++    }
++}
 diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
-index 662199a..311e4d0 100644
+index 662199a..985f030 100644
 --- a/rust/native-metal-v2-ffi/src/lib.rs
 +++ b/rust/native-metal-v2-ffi/src/lib.rs
 @@ -214,6 +214,50 @@ struct NmPm4SegmentedResult {
@@ -31200,7 +31335,7 @@ index 662199a..311e4d0 100644
          let mut prof_clean_top: Vec<(u64, u16, u64, u32, bool)> = Vec::new();
          let mut pending_cleans: Vec<(NmResourceToken, Option<(u32, u64)>, usize, usize)> =
              Vec::with_capacity(clean_roots.len());
-@@ -12171,13 +14535,25 @@ fn batch_commit_impl(
+@@ -12171,13 +14535,33 @@ fn batch_commit_impl(
          // (Phase 1 already pinned every leased resource/root in `g.registry` and `_submit_ioctl_guard`
          // serializes submits), eliminating multi-ms `d.inner.lock()` stalls on WindowServer `newTex`/`newBuf`.
          let has_real_cleans = pending_cleans.iter().any(|&(_, _, ptr, len)| ptr != 0 && len > 0);
@@ -31216,7 +31351,15 @@ index 662199a..311e4d0 100644
 +        let mut run_cleans = || {
 +            if coalesce_cleans {
 +                let mut spans: Vec<(usize, usize)> = pending_cleans.iter().map(|&(_, _, p, l)| (p, l)).collect();
-+                bs_merged = nm_clean_dcache_spans(&mut spans, true, backend_xnu_adreno::clean_dcache_range_unlocked);
++                if pin_in_phase1 && (nm_batch_bits() & NM_BATCH_SPLIT_CLEANS) != 0 {
++                    let mut union = Vec::with_capacity(spans.len() + 1);
++                    bs_merged = nm_clean_dcache_spans(&mut spans, true, |p, l| union.push((p, l)));
++                    if clean_split::nm_clean_union(&mut union, backend_xnu_adreno::clean_dcache_range_unlocked) && bs_on {
++                        NM_B3_SPLITS.fetch_add(1, Ordering::Relaxed);
++                    }
++                } else {
++                    bs_merged = nm_clean_dcache_spans(&mut spans, true, backend_xnu_adreno::clean_dcache_range_unlocked);
++                }
 +            } else {
 +                for &(_, _, ptr, len) in &pending_cleans {
 +                    if ptr != 0 && len > 0 {
@@ -31231,7 +31374,7 @@ index 662199a..311e4d0 100644
              g = match d.inner.lock() {
                  Ok(guard) => guard,
                  Err(_) => return NM_V2_ERR_FAULT,
-@@ -12189,14 +14565,39 @@ fn batch_commit_impl(
+@@ -12189,14 +14573,39 @@ fn batch_commit_impl(
                  return NM_V2_ERR_BACKEND;
              }
          } else {
@@ -31276,7 +31419,7 @@ index 662199a..311e4d0 100644
                  g.backend.record_cpu_clean(len);
              }
              g.root_dirty_byte_range.remove(&root_tok.id);
-@@ -12208,7 +14609,7 @@ fn batch_commit_impl(
+@@ -12208,7 +14617,7 @@ fn batch_commit_impl(
              }
          }
          let prof_clean_us = prof_t2.map_or(0u64, |t| t.elapsed().as_micros() as u64);
@@ -31285,7 +31428,7 @@ index 662199a..311e4d0 100644
          let prof_lease_cnt = frozen.leases.len();
          let prof_cmd_cnt = frozen.command_count;
          if dump_commit {
-@@ -12713,6 +15114,11 @@ fn batch_commit_impl(
+@@ -12713,6 +15122,11 @@ fn batch_commit_impl(
              }
          }
          g.submitted_fences.insert(fence.value, fence);
@@ -31297,7 +31440,7 @@ index 662199a..311e4d0 100644
          g.last_submitted_fence = g.last_submitted_fence.max(fence.value);
          d.submitted_fence.store(g.last_submitted_fence, Ordering::Release);
          d.drain_pending_destroys(&mut g, true, None);
-@@ -12757,8 +15163,27 @@ fn batch_commit_impl(
+@@ -12757,8 +15171,27 @@ fn batch_commit_impl(
          vsc_commit_pin.disarm_locked(&mut g);
          let prof_submit_id = g.telemetry.submit_count;
          let prof_submit_us = prof_t3.map_or(0u64, |t| t.elapsed().as_micros() as u64);
@@ -31326,7 +31469,7 @@ index 662199a..311e4d0 100644
          #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
          {
              if fb_adapt_captured.0 {
-@@ -12772,256 +15197,151 @@ fn batch_commit_impl(
+@@ -12772,256 +15205,151 @@ fn batch_commit_impl(
              }
          }
          #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
@@ -31712,7 +31855,7 @@ index 662199a..311e4d0 100644
                      if prof_from_trigger {
                          let tmp_dir = std::env::temp_dir();
                          let _ = std::fs::write(tmp_dir.join(format!("nm_prof_dump_{}.txt", std::process::id())), &report);
-@@ -13039,8 +15359,358 @@ fn batch_commit_impl(
+@@ -13039,8 +15367,358 @@ fn batch_commit_impl(
                  }
              }
          }
@@ -32073,7 +32216,7 @@ index 662199a..311e4d0 100644
  }
  
  #[cfg(any(test, feature = "host-mock"))]
-@@ -13078,6 +15748,588 @@ pub extern "C" fn nm_v2_host_test_copy_last_frozen_batch(
+@@ -13078,6 +15756,599 @@ pub extern "C" fn nm_v2_host_test_copy_last_frozen_batch(
      })
  }
  
@@ -32133,6 +32276,10 @@ index 662199a..311e4d0 100644
 +// pipelines through prebuilt state streams, and every sysmem pass end disables all draw-state groups while the pass
 +// prologue rewrites registers the binds also set, so the bind cache cannot carry across passes.
 +const NM_BATCH_COALESCE_CLEANS: u64 = 1 << 1;
++// Bit 2 requires bit 1. It never defers a clean beyond the pinned, unlocked interval.
++mod clean_split;
++const NM_BATCH_SPLIT_CLEANS: u64 = 1 << 2;
++static NM_B3_SPLITS: AtomicU64 = AtomicU64::new(0);
 +// Host tests set the switches per thread (their commits run on the calling thread), so parallel tests stay unaffected.
 +#[cfg(test)]
 +thread_local! {
@@ -32343,6 +32490,10 @@ index 662199a..311e4d0 100644
 +        top0,
 +        top2
 +    );
++    let splits = NM_B3_SPLITS.swap(0, Ordering::Relaxed);
++    if splits != 0 {
++        k.push_str(&format!(" p{splits}"));
++    }
 +    k.truncate(63);
 +    if let Ok(mut slot) = NM_B3_LINE.lock() {
 +        *slot = Some(k);
@@ -32409,7 +32560,7 @@ index 662199a..311e4d0 100644
 +    // NM_BS is process-wide: the tests that read it run one at a time.
 +    static BS_TEST_LOCK: Mutex<()> = Mutex::new(());
 +
-+    fn lines_of(spans: &[(usize, usize)]) -> BTreeSet<usize> {
++    pub(super) fn lines_of(spans: &[(usize, usize)]) -> BTreeSet<usize> {
 +        let mut s = BTreeSet::new();
 +        for &(p, l) in spans {
 +            if p != 0 && l > 0 {
@@ -32518,6 +32669,7 @@ index 662199a..311e4d0 100644
 +        b2[10] = 4096;
 +        b2[15] = 2;
 +        b2[16] = 4096;
++        NM_B3_SPLITS.store(17, Ordering::Relaxed);
 +        nm_batch_stage_record([1; 8], 2, 4096, 1, 1, (0, 0), b2);
 +        let s = nm_batch_sub_format().expect("b2");
 +        assert!(s.starts_with("b2 n1 "), "{s}");
@@ -32527,6 +32679,8 @@ index 662199a..311e4d0 100644
 +        assert!(k > 0 && k <= 63);
 +        let ks = core::str::from_utf8(&buf[..k as usize]).unwrap();
 +        assert!(ks.starts_with("b3 b2/4K t0/0K k0/0K m2/4K z"), "{ks}");
++        assert!(ks.ends_with(" p17"), "{ks}");
++        assert_eq!(NM_B3_SPLITS.load(Ordering::Relaxed), 0);
 +        assert_eq!(nm_v2_batch_kind_line(buf.as_mut_ptr().cast(), buf.len()), 0);
 +    }
 +
@@ -32662,7 +32816,7 @@ index 662199a..311e4d0 100644
  const DEFAULT_WAIT_SPIN_US: u64 = 15;
  const MAX_WAIT_SPIN_US: u64 = 500;
  
-@@ -14596,35 +17848,162 @@ mod tests {
+@@ -14596,35 +17867,162 @@ mod tests {
              psize_loc: 255,
              ..NmV2RenderPipelineDesc::default()
          };
@@ -32844,7 +32998,7 @@ index 662199a..311e4d0 100644
      }
  
      #[test]
-@@ -15768,532 +19147,1004 @@ mod tests {
+@@ -15768,532 +19166,1004 @@ mod tests {
                  s8_layout.total_bo_bytes,
                  4096,
                  PixelFormat::Stencil8 as u16,
@@ -34198,7 +34352,7 @@ index 662199a..311e4d0 100644
                  1,
                  &mut eff_mask,
                  &mut ro_root,
-@@ -16301,218 +20152,221 @@ mod tests {
+@@ -16301,218 +20171,221 @@ mod tests {
              NM_V2_OK
          );
          assert_eq!(eff_mask, 1);
@@ -34561,7 +34715,7 @@ index 662199a..311e4d0 100644
          assert_eq!(
              nm_v2_resource_alloc(
                  dev,
-@@ -16524,975 +20378,1133 @@ mod tests {
+@@ -16524,975 +20397,1133 @@ mod tests {
                  1,
                  4096,
                  0,
@@ -36476,7 +36630,7 @@ index 662199a..311e4d0 100644
          assert_eq!(
              nm_v2_resource_alloc(
                  dev,
-@@ -17519,3553 +21531,4017 @@ mod tests {
+@@ -17519,3553 +21550,4017 @@ mod tests {
                  1,
                  4096,
                  0,
