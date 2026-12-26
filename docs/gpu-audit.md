@@ -2336,3 +2336,31 @@ NativeAdrenoSubmit then drops the guilty job and replays the rest. `gta4l-gpu-ha
 - **What check 37 means:** CoreAnimation's composite passes mostly leave the viewport and scissor at Metal's default. The emitter programs that default explicitly at every pass begin (`emit_metal_default_dynamic_state` with `NM_DYN_RESET_ALL`): viewport (0, 0, render width, render height), depth 0–1, scissor equal to the whole target. Check 37 was written conservatively to require state set inside the pass, so it refuses exactly those passes.
 - **Frame time:** `tot` 18.1–18.9 ms, the same as gpu136/137. Captures: the heavy full-screen pass had 6 draws this boot (15.0–17.9 ms).
 - **Reading:** the hidden fills are not removed because the eliminator does not use the default viewport and scissor that the hardware actually gets. Nothing has changed yet. The proposed fix: when the pass sets neither, use the default the emitter programs at pass begin.
+
+**`gpu139`/`gpu140`: occlusion with the pass-begin default viewport, on against off** (kernel `cd2e1c3`, bundle `a3d53` built by the `native-metal` workflow on `macos-26`, CDHash `b1153b0e…`, NativeMetal patch `5ae1ca17…`; both runs use the same image inputs and gpu138's arguments plus `gpu-timeline=1`, and only gpu139 adds `gta4l-nm-occlude=1`) `[H]`:
+- **Runs:** both completed all 30 loops and returned to TWRP on their own (926 and 924 s), with no GPU hang, VM fault or submit error.
+- **What occlusion did (gpu139, 42 windows):**
+  - It examined 112,993 passes. 95,991 were eligible, and 17,002 (15%) were skipped because they bind or declare a resource that aliases their colour target.
+  - It analysed 635,468 draws, proved 69,538 occluders, and removed 25,397 draws covering 34,463 Mpx (4.0% of draws; gpu138: 0.8%).
+  - Among full-target draws, 23,438 of 448,076 were removed.
+  - Check 37 no longer appears. The remaining refusals are 39 (blending, 296,557), 40 (shader or pipeline flags, 157,002), 42 (not a provable rectangle, 92,924), 24 and 23 (too many indices or vertices), and 45 (points and lines, 1,184). Checks 44 (a writer earlier in the pass) and 46 (ill-conditioned transform) never reached a window's top five.
+- **GPU time per batch:**
+
+  | | gpu140 (off) | gpu139 (on) |
+  | --- | --- | --- |
+  | `pp` `tot` | 17.2–18.0 ms, settled 17.9 | 12.8–13.8 ms, settled 12.9 |
+  | backboardd job, ws / act | 18.6 / 19.9 ms | 13.5 / 14.3 ms (loops 8+) |
+
+- **Display cadence (all 30 loops):**
+
+  | | gpu140 (off) | gpu139 (on) |
+  | --- | --- | --- |
+  | New frames | 3,620 | 4,029 (+11%) |
+  | Mean refreshes per frame | 1.95 | 1.70 |
+  | Frames held for one refresh | 25.7% | 42.0% |
+  | Frames held for two or fewer | 81.1% | 90.1% |
+
+  The median touch-to-latch figures did not move (p50 33.3 ms, p95 50.0 ms, first frame about 190 ms).
+- **Captures:** gpu140's heavy pass is the familiar 15-draw full-screen pass (15.3–18.0 ms). gpu139 never caught the four-fill pass. Its slowest full-screen passes were a 29-draw pass (8.9–9.2 ms) and a 3-draw pass whose one blended full-screen draw takes 8.2–8.8 ms.
+- **Screenshots:** all six checkpoints decode completely (1,600 records each) in both runs. Between on and off they differ in at most 9 sampled pixels, all in the status bar (the clock). The Control Center checkpoint (174) shows Home in both runs.
+- **Reading:** with the viewport default fixed, occlusion removes the hidden layers. backboardd's GPU work per frame falls by about 5 ms (28%) and the compositor delivers 11% more frames, with no visible change in the sampled screenshots. This is the largest single gain in this series. The flag stays default-off until the owner decides.
