@@ -2629,3 +2629,21 @@ gpu163 kept 745 MHz and added `gta4l-nm-reuse=1 gta4l-nm-merge=2 gta4l-nm-store-
 Total missed refreshes were 466 (gpu162: 480), with 40 no-request, 0 queued, 418 GPU-fence, 8 armed and 0 unknown. The 5 ms fence-arm sensitivity was 43.61 FPS (gpu162: 42.14).
 
 **Reading.** The combination did not change the compositor's GPU work or swipe frame rate beyond run spread, so all three stay off and are not tested individually. The timing text channel printed only the occlusion records, so individual activation counts were not captured; with no measurable benefit, isolation runs are not justified. The next single test removes `gta4l-nm-timing=320` at 745 MHz, which otherwise emits four occlusion text lines every 10 s during the loops, to check whether that telemetry overhead costs frames.
+
+#### gpu164, 745 MHz without periodic occlusion logging [H]
+
+gpu164 removed `gta4l-nm-timing=320` from gpu162's 745 MHz configuration, also dropping the redundant ceiling arg and button logging, and ran NativeMetal `a3d57` (the newer telemetry-only bundle). The BOOT image at `out/gta4l/combined2/boot-18-gpu164.img` (BOOT prefix `ebb16907`, payload `f7223bcd`, patched kernel `5deaee3c`, source `c7fb0dc`) passed all 18 gates, BOOT readback and protected checks; the command line was 646 configured and 940 effective bytes. USB enumerated at 188 s and TWRP returned at 767 s. Generation 396 had 0 missing and 0 torn blocks. PLL0 locked (`l=4d`) and restored (`l=3e`), all 22 loops ran at 745 MHz, peak temperature was 56.6 °C, and no fault, cap or clock failure occurred. Only the single `ca` report line reached the NativeMetal log.
+
+| Loops 8–21 | gpu162 | gpu164 | Δ |
+| --- | ---: | ---: | ---: |
+| Swipe rate | 38.64 FPS | 38.31 FPS | −0.33 FPS |
+| One-refresh share | 50.83% | 50.00% | −0.83 pp |
+| Flip gap over 34 ms | 11.11% | 9.00% | −2.11 pp |
+| Flip gap p95 | 36.54 ms | 38.85 ms | +2.32 ms |
+| Compositor GPU job | 10.85 ms | 10.99 ms | +0.14 ms |
+| Input p95 | 239.31 ms | 242.40 ms | +3.09 ms |
+| First response | 183.02 ms | 196.43 ms | +13.41 ms |
+| Home large redraw latched | 134.26 ms | 126.82 ms | −7.45 ms |
+| CP ms per compositor job | 18.60 ms | 18.68 ms | +0.07 ms |
+
+Total missed refreshes were 468, with 61 no-request, 0 queued, 403 GPU-fence, 4 armed and 0 unknown; the 5 ms fence-arm sensitivity was 43.01 FPS. **Reading:** removing the periodic occlusion text sends did not improve frame time; the changes are within the run spread (the first-response move is dominated by gesture variance, while the large home redraw was 7.4 ms sooner). Keep telemetry off for cleaner logs, but it is not a performance lever. The next screened test at 745 MHz enables `gta4l-fb-wide=2` and drops the old `ca-free-wakeup=1` and `gta4l-fb-defer=1` switches to check whether the copyback texel rate or Core Animation wakeup pacing is on the critical path.
