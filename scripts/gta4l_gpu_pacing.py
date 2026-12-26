@@ -12,6 +12,7 @@ RECORD = re.compile(r"touch (active|latch|gpu|frames|motion|gesture) loop (\d+) 
 GESTURES = ("widgets", "back", "search", "home")
 STAGES = ("req", "queue", "fence", "armed", "unknown")
 WINDOW = range(8, 22)
+CLOCKS = ("465", "600", "745", "820", "900", "950")
 
 
 def read_loops(lines, window):
@@ -210,7 +211,7 @@ def main():
         try:
             clock, name = spec.split(":", 1)
             path = Path(name).resolve(strict=True)
-            if path in seen or clock not in ("465", "600", "745"):
+            if path in seen or clock not in CLOCKS:
                 raise ValueError("duplicate log or unsupported clock")
             seen.add(path)
             with path.open(encoding="latin-1") as lines:

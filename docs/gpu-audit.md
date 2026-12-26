@@ -2890,3 +2890,42 @@ python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu173/log.log" --test "74
 ```
 
 **Reading.** gpu174 is the best aggregate result so far: 41.25 FPS, 58.96% one-refresh share, 10.90 ms compositor GPU job, 7.14 ms commit wall, zero black returns/faults. Against gpu173 (the isolated PR #100 comparison) it gained 1.88 FPS, cut the compositor GPU job by 0.80 ms and commit wall by 0.25 ms; against gpu172 it gained 0.20 FPS with the range-clean CPU savings still in place. The isolated 0.20 FPS gain over gpu172 is below the isolation threshold and part of the GPU-job drop is run variation, but every change lowered measured CPU cost with no correctness signal, so keep range tracking, `gta4l-nm-batch=6` and PR #100. Widgets remains the slowest gesture at 38.82 FPS with a 19.5 ms compositor GPU job; Search is second at 39.23 FPS.
+
+#### gpu175, opt-in 950 MHz GPU clock [H]
+
+The boot used source `4daf5c7` (kernel input `64e791d3`, patched `082462c1`), bundle a3d64 and gpu174's command line plus `gta4l-gpu-mhz=950` (payload `65c01eff`, BOOT `80a631d6`, 1,014 effective argument bytes). All 18 gates passed, BOOT readback and protected checks matched; p69 changed from `513dd560` to `0862741f`. The SM-T505N reached Apple USB at 189 s and returned to TWRP at 768 s. Generation 407 had all 22 loops with zero missing or torn blocks (decoded log SHA-256 prefix `4b03c98cd537b16d`).
+
+PLL0 locked at the 950 MHz target (`l=62`, mode `c0000007`). Loops 8–21 measured 949.992–950.006 MHz with no thermal cap (peak 56.3 °C), fault, rejection, recovery or timeout. All 5,437 flips used exact fences with `back_reuse=0`, `gpu_timeouts=0`, `latch_timeouts=0` and `fails=0`. The bounded audit's fifth summary covered 1,280 frames with `black returns=0`, `flip_frames=96`, `flip_tiles=255`, `same_surface=10`; `fa=0/0/0` from loop 7 through loop 21.
+
+| Loops 8–21 | gpu174 (745 MHz) | gpu175 (950 MHz) | Δ |
+| --- | ---: | ---: | ---: |
+| Swipe rate | 41.25 FPS | 41.52 FPS | +0.27 FPS |
+| One-refresh share | 58.96% | 59.85% | +0.89 pp |
+| Flip gap over 34 ms | 5.80% | 5.88% | +0.09 pp |
+| Flip gap p95 | 34.71 ms | 34.68 ms | −0.03 ms |
+| Compositor GPU job | 10.90 ms | 10.09 ms | −0.81 ms |
+| Motion WS job | 14.46 ms | 12.90 ms | −1.56 ms |
+| Motion kernel job | 3.94 ms | 3.97 ms | +0.04 ms |
+| Input p95 | 240.29 ms | 235.40 ms | −4.89 ms |
+| First response | 173.90 ms | 194.51 ms | +20.61 ms |
+| Commit wall mean / median | 7.14 / 7.07 ms | 7.04 / 6.96 ms | −0.10 / −0.11 ms |
+| Missed refreshes on GPU fence | 392 | 365 | −27 |
+
+Per-gesture medians over loops 8–21:
+
+| Gesture | gpu174 FPS | gpu175 FPS | gpu175 WS / kernel job |
+| --- | ---: | ---: | ---: |
+| Widgets | 38.82 | 35.00 | 18.18 / 4.59 ms |
+| Back | 44.00 | 45.52 | 13.49 / 3.51 ms |
+| Search | 39.23 | 39.23 | 13.91 / 4.89 ms |
+| Home | 41.51 | 42.47 | 8.64 / 3.40 ms |
+
+Home's tiny-redraw share was 14.3% on gpu175 versus 71.4% on gpu174, so its median is not a matched-workload comparison. The final `bs` line was `a2508/699/119 s99 e1117 c1207/1 k591 r25/2915 l131/631`, against gpu174's `a2703/731/124 s104 e1121 c1179/1 k613 r25/2884 l131/63`.
+
+Replay:
+
+```sh
+python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu174/log.log" --test "950:$LOGS/gpu175/log.log"
+```
+
+**Reading.** 950 MHz locks and runs safely for a full boot, cutting the compositor GPU job by 0.81 ms and motion WS job by 1.56 ms, but the 0.27 FPS aggregate gain is below the 1.5 FPS isolation threshold and the owner saw no smoothness change. The remaining cost is CPU/WS serialization and fixed per-frame work, not the GPU clock; keep 745 MHz as default and 950 MHz opt-in. Next, gpu176 adds the opt-in `gta4l-ddr-max=1` BIMC 1804 MHz RPM vote at 950 MHz (dropping `gta4l-nm-pt2=1` to stay inside the argument budget) to test whether memory bandwidth limits the GPU and copy-back jobs.
