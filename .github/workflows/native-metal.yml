@@ -45,7 +45,13 @@ env:
 
 jobs:
   bundle:
-    runs-on: macos-26
+    # Two hosted images, so a stalled macOS arm64 queue does not block the build; the host
+    # takes whichever artifact finishes first (the receipt names the patch it was built from).
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -101,7 +107,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: native-metal-${{ github.sha }}
+          name: native-metal-${{ github.sha }}-${{ matrix.runner }}
           path: out/native-metal
           retention-days: 14
           if-no-files-found: error
