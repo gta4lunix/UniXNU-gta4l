@@ -2412,3 +2412,21 @@ NativeAdrenoSubmit then drops the guilty job and replays the rest. `gta4l-gpu-ha
 - **Clock measurement:** gfx3d measured at 465.0 MHz and `bimc_gpu` at 384 MHz mid-gesture.
 - **GPU time:** the final cumulative `tot` is 12.5 ms (occlusion on by default). `pp` summaries are cumulative, so averaging them (12.2 ms) is wrong.
 - **Widget tile:** at t100/t110 the top-left widget differs from gpu140/gpu144 but matches gpu129 and gpu136 exactly below the status bar. Both predate occlusion, so this is recurring widget state, not an occlusion regression.
+
+**`gpu147`: 465/600 MHz A/B** (gpu146 + `gta4l-gpu-mhz=600`, minus the redundant `gta4l-gpu-fast=1`; 721 configured, 1,006 effective bytes; kernel with the fail-safe thermal ceiling) `[H]`:
+- **Run:** booted (Apple USB at 190 s), all 30 loops, back in TWRP at 924 s. PLL0 locked; every loop measured the clock it asked for (gfx3d 465.0 or 600.0 MHz, `bimc_gpu` 384 MHz in both arms). No VM fault, rejection, timeout or recovery.
+- **Thermal:** peak 52.6 °C, no cap, no invalid reading (`bad=0 downfail=0`).
+- **Paired loops 8–29 (11 pairs, classified by measured gfx3d):**
+
+| Metric | 465 MHz median | 600 MHz median | Paired median | 600 better |
+| --- | ---: | ---: | ---: | ---: |
+| `act_ws` (GPU job, µs) | 14,457 | 12,455 | −13.0% | 11/11 |
+| `act_kern` (µs) | 3,170 | 3,258 | +2.4% | 4/11 |
+| New frames per loop | 139 | 141 | +1.4% | 6/11 |
+| One-refresh share | 39.6% | 48.3% | +8.7 pp | 10/11 |
+| Input p95 (ms) | 235.5 | 234.1 | −1.3% | 7/11 |
+| First response (ms) | 181.2 | 187.0 | +7.7% | 2/11 |
+
+- **Disturbance:** at t170 the scripted swipe opened the app switcher, so loops 19–21 ran on a different screen (a 209 ms gap and 52 frames in loop 19). Without the two pairs that include those loops, `act_ws` is still −13.0% in 9/9 pairs.
+- **Screenshots:** t172–176 differ from gpu146 only in the widget tile, which shows the same recurring bands.
+- **Reading:** unlike gpu99, 600 MHz now shortens backboardd's GPU job by about 13%, and more frames land on the next refresh. The frame count barely moves (about 140 per loop) and first response is slightly slower. A second boot must repeat the result before 600 MHz becomes the default.
