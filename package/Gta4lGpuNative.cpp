@@ -830,6 +830,10 @@ volatile uint32_t gActiveTailGaps, gActiveTailMaxUs;
 // DPU latch cadence, refresh-count histogram and input-to-latch latency (updated in flipAsyncFinish under gPresent.lock).
 volatile uint32_t gActiveLatchGapsUs[1024], gActiveLatchN, gActiveLatches, gActiveNewSurfLatches;
 volatile uint32_t gLatchRefreshHist[6], gActiveLatchMisses;
+// Mode 5 only. Each missed IRQ belongs to one stage of the next latched flip.
+constexpr unsigned kTickHistory = 16;
+uint64_t gTickUs[kTickHistory];
+volatile uint32_t gMissStage[GTA4L_WAIT_COUNT], gArmLate2ms, gArmLate5ms;
 volatile uint64_t gActiveLatchVsyncPrev, gActiveLatchUsPrev;
 volatile int32_t gActiveLastSlot = -1;
 volatile uint64_t gTouchLastEventUs, gGestureFirstDownUs;
@@ -971,7 +975,7 @@ volatile uint32_t gGpuMhzState;
 // gta4l-gpu-mhz-ab=1 (default 0; touch mode 5 only): touch mode 5 alternates 465 and 600 MHz loop by loop and restores the
 // target after the loops. Without it the touch loops run at the target clock the idle thread selects, like any other boot.
 uint32_t gGpuMhzAb;
-extern uint32_t gTouchScript;   // touch mode 5 alternates the clocks (below)
+extern uint32_t gTouchScript;
 static bool pll0Enable()
 {
     const gta4l_gpu_native_io *io = gSession.io;
@@ -2261,6 +2265,8 @@ void dpuIrq(void *)
     if (gVsyncIrqUs && gap > gVsyncIrqMaxGapUs && gap < 1000000) gVsyncIrqMaxGapUs = uint32_t(gap);
     gVsyncIrqUs = us;
     gVsyncIrqs = gVsyncIrqs + 1;
+    if (gTouchScript == 5)
+        __atomic_store_n(&gTickUs[gVsyncIrqs % kTickHistory], us, __ATOMIC_RELEASE);
     flipAsyncVsync(us);
     thread_wakeup(event_t(&gVsyncIrqs));
     void (*hook)(void *, uint64_t, uint64_t) = d.hook;
@@ -2674,6 +2680,24 @@ struct FlipAsync {
     bool worker;
 };
 FlipAsync gAsync{};
+// The IRQ records just its timestamp. The finish worker classifies only actual
+// skipped refreshes. No inferred vsync times on the polled fallback path.
+static void noteMisses(const FlipAsync &a, uint64_t prevTick, uint64_t prevUs, uint32_t missed)
+{
+    if (!prevTick || !a.latchVsync || a.latchVsync <= prevTick || missed >= kTickHistory) {
+        gMissStage[GTA4L_WAIT_UNKNOWN] = gMissStage[GTA4L_WAIT_UNKNOWN] + missed;
+        return;
+    }
+    for (uint32_t i = 1; i <= missed; ++i) {
+        const uint64_t tick = __atomic_load_n(&gTickUs[(prevTick + i) % kTickHistory], __ATOMIC_ACQUIRE);
+        const auto stage = gta4l_present_stage_at(prevUs, tick, a.reqUs, a.swapUs, a.armUs, a.latchUs);
+        gMissStage[stage] = gMissStage[stage] + 1;
+        if (stage == GTA4L_WAIT_ARM) {
+            if (a.armUs - tick <= 2000) gArmLate2ms = gArmLate2ms + 1;
+            if (a.armUs - tick <= 5000) gArmLate5ms = gArmLate5ms + 1;
+        }
+    }
+}
 // The monitor's `metal flip async` line: flips shown, armed on the swap, by the GPU interrupt, by a vsync, by the worker, GPU
 // waits cut at 100 ms, latch timeouts, failed flips, superseded swaps (the display), drains, and per flip the wait for the GPU
 // and the latency from the swap to the vsync that showed it (mean/max).
@@ -2802,7 +2826,11 @@ void flipAsyncFinish()
                     if (dticks < 1) dticks = 1;
                     const unsigned hb = dticks >= 6 ? 5u : unsigned(dticks - 1);
                     gLatchRefreshHist[hb] = gLatchRefreshHist[hb] + 1;
-                    if (dticks > 1) gActiveLatchMisses = gActiveLatchMisses + uint32_t(dticks - 1);
+                    if (dticks > 1) {
+                        const uint32_t missed = uint32_t(dticks - 1);
+                        gActiveLatchMisses = gActiveLatchMisses + missed;
+                        noteMisses(a, gActiveLatchVsyncPrev, gActiveLatchUsPrev, missed);
+                    }
                 }
             }
             gActiveLatchUsPrev = a.latchUs;
@@ -3702,6 +3730,9 @@ void touchScript(void *, wait_result_t)
             gActiveLatches = 0;
             gActiveNewSurfLatches = 0;
             gActiveLatchMisses = 0;
+            for (auto &count : gMissStage) count = 0;
+            gArmLate2ms = 0;
+            gArmLate5ms = 0;
             gActiveLatchUsPrev = 0;
             gActiveLatchVsyncPrev = 0;
             gActiveLastSlot = -1;
@@ -3737,6 +3768,7 @@ void touchScript(void *, wait_result_t)
             for (unsigned a = 0; a < 2; ++a)
                 for (unsigned b = 0; b < 4; ++b) own0[a][b] = native_adreno_job_owner[a][b];
             uint64_t actOwn[2][4] = {}, actKern[4] = {};
+            uint64_t motionWsN = 0, motionWsUs = 0, motionKernN = 0, motionKernUs = 0;
             uint64_t actWfN = 0, actWfUs = 0, actBackCpJobs = 0, actBackCpUs = 0;
             uint32_t actTbl = 0;
             volatile uint64_t * const kernOwner = &native_adreno_job_kernel[0];
@@ -3797,6 +3829,13 @@ void touchScript(void *, wait_result_t)
                     if (spent < 250000) IOSleep(uint32_t((250000 - spent + 999) / 1000));
                 }
                 gActivePhase = 2;   // settle tail (remaining 650 ms of the 900 ms post-swipe window)
+                // CP-timed jobs retiring in the same window as the latch histogram.
+                motionWsN += native_adreno_job_owner[1][2] - gOwn0[1][2];
+                motionWsUs += native_adreno_job_owner[1][3] - gOwn0[1][3];
+                if (kernOwner) {
+                    motionKernN += kernOwner[2] - gKern0[2];
+                    motionKernUs += kernOwner[3] - gKern0[3];
+                }
                 IOSleep(650);
                 gActivePhase = 0;
                 gActivePrevUs = 0;
@@ -3875,6 +3914,11 @@ void touchScript(void *, wait_result_t)
             for (unsigned a = 0; a < 2; ++a)
                 for (unsigned b = 0; b < 4; ++b) d[a][b] = native_adreno_job_owner[a][b] - own0[a][b];
             auto avg = [](uint64_t sum, uint64_t count) {return (unsigned long long)(count ? sum / count : 0u);};
+            GN_LOG("touch motion loop %u req=%u queue=%u fence=%u armed=%u unknown=%u late2=%u late5=%u ws=%llu/%lluus kern=%llu/%lluus",
+                   k, gMissStage[GTA4L_WAIT_REQUEST], gMissStage[GTA4L_WAIT_SWAP], gMissStage[GTA4L_WAIT_ARM],
+                   gMissStage[GTA4L_WAIT_LATCH], gMissStage[GTA4L_WAIT_UNKNOWN], gArmLate2ms, gArmLate5ms,
+                   (unsigned long long)motionWsN, avg(motionWsUs, motionWsN),
+                   (unsigned long long)motionKernN, avg(motionKernUs, motionKernN));
             const uint64_t dWf = native_adreno_wait_outer[0] - wfN0;
             GN_LOG("touch gpu loop %u ws=%llu/%lluus cp=%llu/%lluus other=%llu/%lluus cp=%llu/%lluus copy=%llu back=%lluus "
                    "wf=%llu/%lluus torn=%u tbl=%u act_ws=%llu/%lluus act_cp=%llu/%lluus act_other=%llu/%lluus "

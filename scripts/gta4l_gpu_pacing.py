@@ -8,7 +8,8 @@ from pathlib import Path
 from statistics import mean, median
 
 
-RECORD = re.compile(r"touch (active|latch|gpu|frames) loop (\d+) (.*)")
+RECORD = re.compile(r"touch (active|latch|gpu|frames|motion) loop (\d+) (.*)")
+STAGES = ("req", "queue", "fence", "armed", "unknown")
 WINDOW = range(8, 22)
 
 
@@ -77,7 +78,7 @@ def metrics(loop, mhz):
     gaps = int(active["gaps"])
     if jobs <= 0 or duration <= 0 or gaps <= 0 or not 0 <= int(active["over34"]) <= gaps:
         raise ValueError("missing GPU work or request intervals")
-    return {
+    result = {
         "swipe FPS": 60 * intervals / (intervals + misses),
         "one refresh %": 100 * counts[0] / intervals,
         "flip gap >34ms %": 100 * int(active["over34"]) / gaps,
@@ -87,6 +88,19 @@ def metrics(loop, mhz):
         "first ms": raw / 1000,
         "home first ms": first[3] / 1000,
     }
+    if "motion" in loop:
+        motion = loop["motion"]
+        stages = {s: int(motion[s]) for s in STAGES}
+        if min(stages.values()) < 0 or sum(stages.values()) != misses:
+            raise ValueError("miss stages disagree with latch histogram")
+        if not 0 <= int(motion["late2"]) <= int(motion["late5"]) <= stages["fence"]:
+            raise ValueError("invalid fence lateness")
+        for field in ("ws", "kern"):
+            count, cost = map(int, motion[field].removesuffix("us").split("/"))
+            if count <= 0 or cost <= 0:
+                raise ValueError("no timed motion jobs")
+            result[f"motion {field} ms"] = cost / 1000
+    return result
 
 
 def summarize(lines, mhz, window=WINDOW):
@@ -94,6 +108,9 @@ def summarize(lines, mhz, window=WINDOW):
     samples, home = [], []
     tiny = 0
     detailed = any("frames" in loop for loop in loops.values())
+    motion = any("motion" in loop for loop in loops.values())
+    if motion and not all("motion" in loop for loop in loops.values()):
+        raise ValueError("incomplete motion records")
     for index, loop in loops.items():
         try:
             samples.append(metrics(loop, mhz))
@@ -112,6 +129,11 @@ def summarize(lines, mhz, window=WINDOW):
         if observed:
             result["home request ms"] = median(r for r, _ in observed)
             result["home large ms"] = median(l for _, l in observed)
+    if motion:
+        # Sum actual skipped refreshes. A median of percentages would give
+        # quiet loops the same weight as loops with many missed refreshes.
+        for name in (*STAGES, "late2", "late5"):
+            result[f"miss {name}"] = sum(int(loop["motion"][name]) for loop in loops.values())
     return result
 
 

@@ -12,6 +12,7 @@ touch latch loop 8 rf=1:5/2:4/3:0/4:0/5:0/6+:1 misses=14 in_p95=218000 first=167
 touch gpu loop 8 act_ws=140/14100us
 """
 HOME = "touch frames loop 8 g=4 r=30000/60000/108000us l=40000/72000/138000us a=1/1/2400\n"
+MOTION = "touch motion loop 8 req=3 queue=1 fence=9 armed=1 unknown=0 late2=2 late5=6 ws=61/17000us kern=61/3300us\n"
 
 
 def sample(log):
@@ -19,6 +20,17 @@ def sample(log):
 
 
 class TestPacing(unittest.TestCase):
+    def test_motion_and_misses(self):
+        result = sample(LOOP + MOTION)
+        self.assertEqual(result["motion ws ms"], 17)
+        self.assertEqual(result["miss fence"], 9)
+        for old, new in (("fence=9", "fence=8"), ("late5=6", "late5=10"),
+                         ("late2=2", "late2=7"), ("kern=61/3300us", "kern=0/0us")):
+            with self.subTest(record=new), self.assertRaises(ValueError):
+                sample(LOOP + MOTION.replace(old, new))
+        with self.assertRaisesRegex(ValueError, "incomplete motion"):
+            summarize((LOOP + MOTION + LOOP.replace("loop 8", "loop 9")).splitlines(), 465, [8, 9])
+
     def test_exact_misses_and_legacy_first(self):
         result = sample(LOOP)
         self.assertEqual(result["swipe FPS"], 25)

@@ -33,6 +33,29 @@
 
 #include <stdint.h>
 
+/* At a missed DPU refresh, how far had the next displayed frame progressed?
+ * Times are monotonic microseconds. An absent or overwritten IRQ timestamp
+ * must not turn into a late compositor request. */
+enum gta4l_present_stage {
+	GTA4L_WAIT_REQUEST,
+	GTA4L_WAIT_SWAP,
+	GTA4L_WAIT_ARM,
+	GTA4L_WAIT_LATCH,
+	GTA4L_WAIT_UNKNOWN,
+	GTA4L_WAIT_COUNT
+};
+
+static inline enum gta4l_present_stage
+gta4l_present_stage_at(uint64_t prev, uint64_t tick, uint64_t request, uint64_t swap, uint64_t arm, uint64_t latch)
+{
+	if (!prev || tick <= prev || tick >= latch || !request || request > swap || swap > arm || arm > latch)
+		return GTA4L_WAIT_UNKNOWN;
+	if (tick < request) return GTA4L_WAIT_REQUEST;
+	if (tick < swap) return GTA4L_WAIT_SWAP;
+	if (tick < arm) return GTA4L_WAIT_ARM;
+	return GTA4L_WAIT_LATCH;
+}
+
 /* A6XX registers (dword offsets, Mesa a6xx.xml). */
 #define GTA4L_PRESENT_GRAS_A2D_BLT_CNTL 0x8400u
 #define GTA4L_PRESENT_GRAS_A2D_SRC_XMIN 0x8401u	/* XMIN, XMAX, YMIN, YMAX */

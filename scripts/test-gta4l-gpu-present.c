@@ -116,6 +116,21 @@ build(uint32_t *w, uint32_t capacity, struct gta4l_present_copy a, int two, stru
 int
 main(void)
 {
+	// One long frame may miss several refreshes at different stages.
+	CHECK(gta4l_present_stage_at(100, 200, 250, 350, 450, 600) == GTA4L_WAIT_REQUEST);
+	CHECK(gta4l_present_stage_at(100, 300, 250, 350, 450, 600) == GTA4L_WAIT_SWAP);
+	CHECK(gta4l_present_stage_at(100, 400, 250, 350, 450, 600) == GTA4L_WAIT_ARM);
+	CHECK(gta4l_present_stage_at(100, 500, 250, 350, 450, 600) == GTA4L_WAIT_LATCH);
+	// Queued before the prior latch, and already finished when accepted.
+	CHECK(gta4l_present_stage_at(100, 200, 50, 250, 250, 300) == GTA4L_WAIT_SWAP);
+	CHECK(gta4l_present_stage_at(100, 250, 50, 250, 250, 300) == GTA4L_WAIT_LATCH);
+	CHECK(gta4l_present_stage_at(100, 100, 50, 150, 200, 300) == GTA4L_WAIT_UNKNOWN);
+	CHECK(gta4l_present_stage_at(100, 400, 50, 150, 200, 300) == GTA4L_WAIT_UNKNOWN);
+	CHECK(gta4l_present_stage_at(100, 200, 0, 150, 200, 300) == GTA4L_WAIT_UNKNOWN);
+	CHECK(gta4l_present_stage_at(100, 200, 160, 150, 200, 300) == GTA4L_WAIT_UNKNOWN);
+	CHECK(gta4l_present_stage_at(100, 200, 120, 210, 200, 300) == GTA4L_WAIT_UNKNOWN);
+	CHECK(gta4l_present_stage_at(100, 200, 120, 150, 310, 300) == GTA4L_WAIT_UNKNOWN);
+
 	const struct gta4l_present_copy scan = {SRC, SCANOUT, 4864u, 4800u, 1200u, 2000u, 0u};
 	const struct gta4l_present_copy back = {SRC, BACK, 4864u, 4864u, 1200u, 2000u, 0u};
 	uint32_t w[GTA4L_PRESENT_IB_MAX_WORDS + 8];
