@@ -55,10 +55,12 @@ def home_frame(fields):
     return None
 
 
-def metrics(loop, mhz):
+def metrics(loop, mhz, *, selection_only=False):
     active, latch, gpu = loop["active"], loop["latch"], loop["gpu"]
-    if (int(active["mv"]) or int(active["mhz"]) != mhz or int(active["msel"]) != mhz
-            or abs(int(active["gfx3d"]) - mhz * 1000) > mhz * 10):
+    mv, sel, khz = (int(active[k]) for k in ("mv", "msel", "gfx3d"))
+    clock_ok = (mv, sel, khz) == (4, 0, 0) if selection_only else (
+        mv == 0 and sel == mhz and abs(khz - mhz * 1000) <= mhz * 10)
+    if not clock_ok or int(active["mhz"]) != mhz:
         raise ValueError(f"invalid clock sample for {mhz} MHz")
     first = list(map(int, latch["first_g"].removesuffix("us").split("/")))
     if int(latch["first_n"]) != 4 or len(first) != 4 or min(first) <= 0:
@@ -116,7 +118,7 @@ def metrics(loop, mhz):
     return result
 
 
-def summarize(lines, mhz, window=WINDOW):
+def summarize(lines, mhz, window=WINDOW, *, selection_only=False):
     loops = read_loops(lines, window)
     samples, home = [], []
     tiny = 0
@@ -126,7 +128,7 @@ def summarize(lines, mhz, window=WINDOW):
         raise ValueError("incomplete motion records")
     for index, loop in loops.items():
         try:
-            samples.append(metrics(loop, mhz))
+            samples.append(metrics(loop, mhz, selection_only=selection_only))
             if detailed:
                 frames = loop["frames"]
                 home.append(home_frame(frames))
@@ -152,6 +154,8 @@ def summarize(lines, mhz, window=WINDOW):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--selection-only", action="store_true",
+                        help="compare unmeasured boots only (mv=4, msel=0, gfx3d=0)")
     for side in ("base", "test"):
         parser.add_argument(f"--{side}", nargs="+", required=True, metavar="MHz:LOG")
     args = parser.parse_args()
@@ -167,10 +171,12 @@ def main():
                 raise ValueError("duplicate log or unsupported clock")
             seen.add(path)
             with path.open(encoding="latin-1") as lines:
-                boots.append(summarize(lines, int(clock)))
+                boots.append(summarize(lines, int(clock), selection_only=args.selection_only))
         except (OSError, ValueError) as error:
             parser.error(f"boot {len(boots) + 1}: {error}")
     n = len(args.base)
+    if args.selection_only:
+        print("Clock selection only. No frequency measurements.")
     labels = [f"{side}{i + 1}" for side in ("base", "test") for i in range(n)]
     print(f"{'loops 8-21':18}" + "".join(f"{s:>10}" for s in labels) + "     delta")
     for key in dict.fromkeys(k for boot in boots for k in boot):

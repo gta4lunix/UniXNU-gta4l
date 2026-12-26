@@ -20,6 +20,16 @@ def sample(log):
 
 
 class TestPacing(unittest.TestCase):
+    def test_selection_only_requires_explicit_unmeasured_logs(self):
+        log = LOOP.replace("gfx3d=465001 msel=465 mv=0", "gfx3d=0 msel=0 mv=4")
+        with self.assertRaises(ValueError):
+            sample(log)
+        self.assertEqual(summarize(log.splitlines(), 465, [8], selection_only=True)["swipe FPS"], 25)
+        for bad in (LOOP, log.replace("mv=4", "mv=3"), log.replace("mhz=465", "mhz=745"),
+                    log.replace("msel=0", "msel=465"), log.replace("gfx3d=0", "gfx3d=465000")):
+            with self.assertRaises(ValueError):
+                summarize(bad.splitlines(), 465, [8], selection_only=True)
+
     def test_motion_and_misses(self):
         result = sample(LOOP + MOTION)
         self.assertEqual(result["motion ws ms"], 17)

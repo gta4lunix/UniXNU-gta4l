@@ -2675,3 +2675,30 @@ Source `65b0d84` makes 745 MHz the default for mode 6, selects PLL0 automaticall
 - **Performance, loops 10–21 against gpu165 loops 8–21:** swipe rate 38.99 vs 39.03 FPS, compositor GPU job 10.93 vs 10.80 ms, motion kernel job 3.93 vs 3.77 ms, one-refresh share 51.2% vs 52.8%, input p95 238.0 vs 236.9 ms, first response 177.8 vs 185.5 ms. This confirms the default path matches the explicit 745 MHz runs.
 
 **Reading.** 745 MHz with wide copyback is the verified normal configuration, with working automatic selection and thermal recovery. Further native-resolution gains are outside the tested clock and runtime switches: 600 and 745 MHz both plateau near 39 FPS, and the remaining frame interval is the serialized compositor CPU/GPU work rather than the GPU clock alone. Reaching 60 FPS at 1200×2000 would require deeper NativeMetal CPU/command-submission work or an owner decision on an optional lower internal resolution.
+
+#### gpu167–169, compositor submission and visible flicker [H]
+
+All three 22-loop boots used native 1200×2000, a 745 MHz selection, wide copyback and `gta4l-nm-timing=320 gta4l-nm-pt2=1 gta4l-nm-nooc=1 gta4l-nm-directlog=1 gta4l-nm-ws-async=1`. gpu169 added `gta4l-nm-occlude=0`. Each `out/gta4l/combined2/boot-18-gpuNNN.img` passed 18 preflight gates, BOOT readback and protected checks. Kernel SHA-256 prefixes were `9786b07c` before packaging and `0eba08c4` embedded. Generations 399–401 had zero missing or torn blocks. No GPU fault, rejection, flip timeout or clock failure appeared. gpu169 briefly capped at 107.6 s on an invalid temperature sample and released at 108.6 s, before the gestures.
+
+| Measure | gpu167 | gpu168 | gpu169 |
+| --- | ---: | ---: | ---: |
+| Bundle / board source | a3d58 / `0e1e4a8` | a3d59 / `0511337` | a3d59 / `0511337` |
+| BOOT / payload | `f80dfde2` / `bd5ffd97` | `29e57aeb` / `00bb6575` | `d05ec0bc` / `d63a02aa` |
+| USB / TWRP return (s) | 190 / 769 | 190 / 763 | 189 / 766 |
+| Swipe FPS | 39.46 | 41.85 | 36.30 |
+| One refresh | 54.4% | 66.4% | 51.2% |
+| First response (ms) | 194.4 | 169.2 | 171.9 |
+| Motion compositor / kernel job (ms) | 13.94 / 3.80 | 14.84 / 4.04 | 20.89 / 3.95 |
+| Commit wall time (ms, final pt) | 9.13 | 4.37 | 2.89 |
+| Copy-back pending or unknown at reuse (whole boot) | 0 | 114 | 200 |
+
+Replay the motion medians for loops 8–21 using the explicit selection-only mode. All three runs omitted hardware frequency sampling (`mhz=745 gfx3d=0 msel=0 mv=4`). The normal comparison continues to require a valid frequency measurement.
+
+```sh
+python3 scripts/gta4l_gpu_pacing.py --selection-only --base "745:$LOGS/gpu167/log.log" --test "745:$LOGS/gpu168/log.log"
+python3 scripts/gta4l_gpu_pacing.py --selection-only --base "745:$LOGS/gpu168/log.log" --test "745:$LOGS/gpu169/log.log"
+```
+
+gpu167 stayed inline. gpu168 relaxed the wait on non-present buffers and recorded 1,992 inline submissions against 5,408 commits. Its batch timing measured 3.59 ms in occlusion and 2.20 ms cleaning about 5,431 KiB of non-IOSurface imports. Disabling occlusion removed the CPU cost, but each motion compositor job grew by 6.05 ms. Keep occlusion on.
+
+The owner observed frequent black flickers in gpu169 and had not watched the earlier runs. The relaxed submission wait can let a swap reach the kernel before its producer. The increase in `back_reuse` makes the ordering worth checking. This count includes unreadable fence state, and a later fence can still correctly order a swap. Neither this count nor the absence of GPU faults establishes what appeared on the panel. The older gpu56 failures also included rejected batches. Treat gpu168's throughput as provisional. Commit `8d5a5a0` gates offload on the main thread, a hooked finish method and a recent external update. Verify the gate and visual behavior separately.
