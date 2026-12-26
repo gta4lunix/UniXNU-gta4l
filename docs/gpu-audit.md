@@ -2559,3 +2559,9 @@ backboardd reported `ca t1n2i181 f0h0`, confirming the call to set `CA_FORCE_TRI
 Two distinctions matter when interpreting the earlier results. The `touch active` gaps are between driver entries for successful flips (`presentPace`), downstream of the display queue. They do not measure when Core Animation requested each frame. Also, `act_ws` includes the 650 ms settle tail and a short retirement allowance, whereas the refresh histogram stops 250 ms after the swipe.
 
 Host checks on the 465 MHz source (`876f7cc`) included the GPU, pacing and boot argument tests, the 18.7.12 defconfig, tree and kernel build (output `kernel/kernel.macho` under the profile, SHA-256 prefix `fc9a9a50`). The linked `_gGpuMhz` value was 465 in both the rebuilt kernel and the gpu160 image input. The rebuild was host-only.
+
+#### Reading the mode-5 motion counters
+
+Starting with kernel source `84e2edf`, the replay reports compositor (`ws`) and kernel (`kern`) CP execution time for jobs retiring during the swipes and the first 250 ms afterwards. `CP ms per WS job` sums the two counts times their respective mean durations and divides by compositor job count before taking the loop median. This estimates serial GPU work per compositor submission. Jobs can cross a measurement boundary and submissions need not be one per frame.
+
+The two hypothetical rates remove only missed ticks followed within 2 or 5 ms by a display arm, when the driver already accepted the swap at the tick. Each calculation holds the remaining misses and displayed frame count fixed. They are separate sensitivity estimates. Neither predicts the effect of moving work earlier on later frames. The standard GPU host suite now runs the replay tests, including unequal job counts and exact histogram validation.

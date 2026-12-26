@@ -31,6 +31,15 @@ class TestPacing(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "incomplete motion"):
             summarize((LOOP + MOTION + LOOP.replace("loop 8", "loop 9")).splitlines(), 465, [8, 9])
 
+    def test_motion_work_and_sensitivity(self):
+        result = sample(LOOP + MOTION.replace("kern=61/3300", "kern=60/3050"))
+        self.assertEqual(result["CP ms per WS job"], 20)
+        self.assertAlmostEqual(result["if <= 2ms FPS"], 600 / 22)
+        self.assertAlmostEqual(result["if <= 5ms FPS"], 600 / 18)
+        # Without a six-or-more bucket the skipped count must be exact.
+        with self.assertRaisesRegex(ValueError, "refresh counts"):
+            sample(LOOP.replace("6+:1", "6+:0"))
+
     def test_exact_misses_and_legacy_first(self):
         result = sample(LOOP)
         self.assertEqual(result["swipe FPS"], 25)

@@ -21,6 +21,7 @@ import argparse
 import os
 import re
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -40,6 +41,7 @@ HW_TEST = ROOT / 'scripts' / 'test-gta4l-gpu-hw.c'
 BRINGUP_TEST = ROOT / 'scripts' / 'test-gta4l-gpu-bringup.c'
 PRESENT_HEADER = ROOT / 'package' / 'Gta4lGpuPresent.h'
 PRESENT_TEST = ROOT / 'scripts' / 'test-gta4l-gpu-present.c'
+PACING_TEST = ROOT / 'scripts' / 'test-gta4l-gpu-pacing.py'
 NATIVE = ROOT / 'package' / 'Gta4lGpuNative.cpp'
 DISPLAY = ROOT / 'scripts' / 'build-gta4l-legacy-display-22H390.py'
 BUILD = ROOT / 'scripts' / 'build-gta4l-gpu.py'
@@ -512,7 +514,7 @@ def main():
     args = parser.parse_args()
     inputs = [HEADER, CORE, PROBE, WIFI_CORE, WIFI_HEADER, TEST_C,
               ADAPTER_TEST, HW_HEADER, HW, BRINGUP, VENDOR, HW_TEST,
-              BRINGUP_TEST, PRESENT_HEADER, PRESENT_TEST, NATIVE, DISPLAY,
+              BRINGUP_TEST, PRESENT_HEADER, PRESENT_TEST, PACING_TEST, NATIVE, DISPLAY,
               BUILD, PATCH, AUDIT, BOOT_ARGS, BOARD,
               PAYLOAD_CHECK, DEFAULTS, *DEFCONFIGS, *SERIES]
     for path in inputs:
@@ -527,6 +529,7 @@ def main():
     check_clock_policy()
     check_present_static()
     check_docs()
+    subprocess.run([sys.executable, '-B', str(PACING_TEST)], check=True)
     with tempfile.TemporaryDirectory(prefix='gta4l-gpu-') as temp:
         scratch = Path(temp)
         check_core(scratch)
@@ -537,7 +540,7 @@ def main():
     print('PASS gta4l gpu host G1/G2/G3 (static rules, ASan/UBSan core, '
           'fuzz, G1 simulated-MMIO adapter, power-order model, hw_init '
           'table, PM4, G2/G3 rung with SMMU/TZ/CP models, GPU presentation '
-          'job, default-off boot arguments, 17/18 series)')
+          'job, pacing replay, default-off boot arguments, 17/18 series)')
 
 
 if __name__ == '__main__':

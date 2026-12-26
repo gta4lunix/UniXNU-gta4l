@@ -72,7 +72,8 @@ def metrics(loop, mhz):
     intervals = sum(counts)
     # The last bucket includes gaps longer than six refreshes.
     misses = int(latch["misses"])
-    if not intervals or misses < sum(i * n for i, n in enumerate(counts)):
+    minimum = sum(i * n for i, n in enumerate(counts))
+    if not intervals or misses < minimum or (not counts[-1] and misses != minimum):
         raise ValueError("invalid refresh counts")
     jobs, duration = map(int, gpu["act_ws"].removesuffix("us").split("/"))
     gaps = int(active["gaps"])
@@ -95,11 +96,23 @@ def metrics(loop, mhz):
             raise ValueError("miss stages disagree with latch histogram")
         if not 0 <= int(motion["late2"]) <= int(motion["late5"]) <= stages["fence"]:
             raise ValueError("invalid fence lateness")
+        total_us = 0
         for field in ("ws", "kern"):
             count, cost = map(int, motion[field].removesuffix("us").split("/"))
             if count <= 0 or cost <= 0:
                 raise ValueError("no timed motion jobs")
             result[f"motion {field} ms"] = cost / 1000
+            total_us += count * cost
+            if field == "ws":
+                ws_jobs = count
+        # A job can retire on either side of a phase boundary. Normalize the
+        # actual kernel work by compositor jobs, without pairing individual jobs.
+        result["CP ms per WS job"] = total_us / (1000 * ws_jobs)
+        # Sensitivity only. Hold all other missed ticks fixed. The two
+        # groups are nested, so never add late2 to late5.
+        for ms in (2, 5):
+            saved = int(motion[f"late{ms}"])
+            result[f"if <= {ms}ms FPS"] = 60 * intervals / (intervals + misses - saved)
     return result
 
 
