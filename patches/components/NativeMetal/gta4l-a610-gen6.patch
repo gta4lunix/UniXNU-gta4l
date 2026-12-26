@@ -12728,7 +12728,7 @@ index 1ea6563..c64d897 100644
      test_auto_segmentation_and_state_restore(split_rd);
      test_unsplittable_pass_strict_error();
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index a2e0ced..f267e4d 100644
+index a2e0ced..2ee2444 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -155,11 +155,13 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
@@ -16117,11 +16117,12 @@ index a2e0ced..f267e4d 100644
              cb->_inlineSafeWaitsAtCommit = (cbInlineSafeWaits && !hasShadow);
              cb->_hasTailSignalsAtCommit = (cb->_pendingEventSignals.count > 0);
              cb->_opCountAtCommit = preCommitOpCount;
-@@ -24526,6 +26823,15 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
+@@ -24526,6 +26823,16 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
                                         cb->_scheduledHandlers.count == 0);
              cb->_canCoalesceFollowerAtCommit = baseCoalesce;
              cb->_canCoalesceLeaderAtCommit = baseCoalesce && !cb->_hasTailSignalsAtCommit;
 +            wsOffloadAtCommit = nm_v2_ws_submit_async_enabled() && nm_v2_is_window_server_proc() &&
++                nm_v2_is_ws_in_external_update() &&
 +                _rtSubmitExecutor != nullptr && cb->_hasGpuCommands && !cb->_hasDirectCaptureWrite &&
 +                cb->_presentedDrawables.count == 0 && !cb->_waitFlagAtCommit && !cb->_hasSegmentsAtCommit &&
 +                cb->_segments.count == 0 && cb->_pendingEventWaits.count == 0 &&
@@ -16133,7 +16134,7 @@ index a2e0ced..f267e4d 100644
          }
          cb->_committedFlag = YES;
          newlyCommitted = YES;
-@@ -24551,6 +26857,14 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
+@@ -24551,6 +26858,14 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
          }
      }
  
@@ -16148,7 +16149,7 @@ index a2e0ced..f267e4d 100644
      // Inline caller-thread fast-path for `commitAndWaitUntilSubmitted` (eliminates the
      // 48-level XNU priority inversion between pri-79 WindowServer and background submit workers!):
      // Claim the single `_submitExecuting` token and execute the prefix `[0..idx(cb)]` ONE CB AT A TIME
-@@ -24564,23 +26878,42 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
+@@ -24564,23 +26879,42 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
          const NSUInteger idx = [_readyToSubmit indexOfObjectIdenticalTo:cb];
          if (idx != NSNotFound) {
              BOOL prefixAllowed = YES;
@@ -16195,7 +16196,7 @@ index a2e0ced..f267e4d 100644
      }
  
      // Schedule `_submitQueue` INSIDE `_queueCond` so no two threads can race dispatch order.
-@@ -24617,9 +26950,16 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
+@@ -24617,9 +26951,16 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
              // to `_readyToSubmit` head (still under `_submitExecuting` FIFO ownership) and hand off
              // to `_submitQueue` so a caller thread can never block on `_shadowCond`.
              // Fast path is 1 atomic load (`_liveShadowRootCount == 0`).
@@ -16213,7 +16214,7 @@ index a2e0ced..f267e4d 100644
                  [_readyToSubmit insertObject:item atIndex:0];
                  [_queueCond unlock];
                  break;
-@@ -24643,6 +26983,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
+@@ -24643,6 +26984,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
          // Release `_submitExecuting`, and schedule `_submitQueue` if new CBs arrived behind us.
          [_queueCond lock];
          _submitExecuting = NO;
@@ -16221,7 +16222,7 @@ index a2e0ced..f267e4d 100644
          if (_readyToSubmit.count > 0 && !_submitWorkerDispatched) {
              [self _scheduleSubmitDrainLocked];
          }
-@@ -24787,6 +27128,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
+@@ -24787,6 +27129,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
          [_queueCond lock];
          _currentExecutingCB = nil;
          _submitExecuting = NO;
@@ -16229,7 +16230,7 @@ index a2e0ced..f267e4d 100644
          [_inFlightCommitted removeObject:item];
          if (_pendingSubmitCount > 0u) _pendingSubmitCount -= 1u;
          if (item->_waitFlagAtCommit && _pendingEventWaitSubmitCount > 0u) {
-@@ -25891,7 +28233,7 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
+@@ -25891,7 +28234,7 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
      if (_waitCondWaiters > 0u) [_waitCond broadcast];
      [_waitCond unlock];
  }
@@ -16238,7 +16239,7 @@ index a2e0ced..f267e4d 100644
      if (!st || st->_liveShadowRootCount.load(std::memory_order_acquire) == 0u) return NO;
      std::vector<NMV2DirectAccessRecord> allDirect;
      NMV2_LOCK(self) {
-@@ -25911,7 +28253,10 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
+@@ -25911,7 +28254,10 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
          }
      }
      if (allDirect.empty()) return NO;
@@ -16250,7 +16251,7 @@ index a2e0ced..f267e4d 100644
  }
  - (BOOL)_executeDeferredUboCopies:(NSArray<NMV2DeferredUboCopy *> *)copies
                        deviceState:(NMV2DeviceState *)st
-@@ -26514,6 +28859,17 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -26514,6 +28860,17 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                                 fenceRetired:fenceRetired
                                        fence:_fenceValue];
      }
@@ -16268,7 +16269,7 @@ index a2e0ced..f267e4d 100644
      // #510 P1 #4/#5: Finalize shadow writeback & release ALL reservations strictly BEFORE
      // publishing `_status = Completed`, BEFORE MTLEvent signals, BEFORE presentDrawable,
      // and BEFORE `_markCompletionStatePublished` / completedHandlers!
-@@ -26854,6 +29210,28 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -26854,6 +29211,28 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
  }
  - (void)_executeCommitOnSubmitQueueWithCoalesced:(NSArray<NMV2CommandBuffer *> *)coalescedFollowers {
      NM_CPUPROF_SCOPE(kNmProfCommit);
@@ -16297,7 +16298,7 @@ index a2e0ced..f267e4d 100644
      NSArray<NMV2PendingEventOp *> *waits = nil;
      NSArray<NMV2CmdSegment *> *segs = nil;
      NSArray<NMV2ShadowSyncEntry *> *tailExplicitShadowSyncs = nil;
-@@ -27204,24 +29582,30 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -27204,24 +29583,30 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
  
      if (!hasExistingError && st && st->_dev && _batch &&
          (tailExplicitShadowSyncs.count > 0 || !tailDirectAccesses.empty())) {
@@ -16331,7 +16332,7 @@ index a2e0ced..f267e4d 100644
                      [st _endInFlightDirectLease:tailDirectLeaseId fenceRetired:YES];
                      tailDirectLeaseId = 0ULL;
                      [st _releaseShadowReservationsForEntries:mergedTailShadowSyncs];
-@@ -27232,6 +29616,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -27232,6 +29617,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                          if (!_error) _error = prepErr ?: nm_make_error(commitRc, @"tail batch shadow upload failed");
                      }
                  }
@@ -16339,7 +16340,7 @@ index a2e0ced..f267e4d 100644
              }
          }
      }
-@@ -27326,10 +29711,14 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -27326,10 +29712,14 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
              _committingTailBatch = YES;
          }
          BOOL tailPreFault = NO;
@@ -16354,7 +16355,7 @@ index a2e0ced..f267e4d 100644
          if (tailPreFault) {
              if (tailDirectLeaseId != 0ULL) {
                  [st _endInFlightDirectLease:tailDirectLeaseId fenceRetired:YES];
-@@ -27445,6 +29834,9 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -27445,6 +29835,9 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
          if (capFence != 0ULL) {
              const uint64_t t0 = __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)
                  ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
@@ -16364,7 +16365,7 @@ index a2e0ced..f267e4d 100644
              (void)nm_v2_wait_fence(st->_dev, capFence, nm_v2_fence_wait_timeout_ns());
              if (__builtin_expect(t0 != 0ULL, 0)) {
                  gNmCpuProf.capWaitCount.fetch_add(1u, std::memory_order_relaxed);
-@@ -27471,10 +29863,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -27471,10 +29864,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
      }
      if (needSchedDrainer) {
          [self _markSubmitDoneWithQueue:cbQ];
@@ -16377,7 +16378,7 @@ index a2e0ced..f267e4d 100644
      }
      for (NMV2CommandBuffer *f in coalescedFollowers) {
          NMV2_LOCK(f) {
-@@ -27496,11 +29890,104 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -27496,11 +29891,104 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
      //      `st->_completionQueue` so present order is strictly FIFO with preceding direct frames AND
      //      re-entrant `[drawable present]` can NEVER deadlock while holding `_submitExecuting`!
      // Non-shadowed CBs (100% of WindowServer frames!) stay on the fast async `_completionQueue` path!
@@ -16482,7 +16483,7 @@ index a2e0ced..f267e4d 100644
  
      // v79 / cd88bi: Scheduled-time CAMetalDrawable presentation (default ON on Adreno 750;
      // default OFF on dual-ring Adreno 740 so Ring 0 preemption can never overtake Ring 1 client
-@@ -27585,13 +30072,36 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -27585,13 +30073,36 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
          int32_t finalRc = commitRc;
          BOOL allRetired = allSubmittedFencesRetired;
          if (submittedFence != 0 && st && st->_dev) {
@@ -16519,7 +16520,7 @@ index a2e0ced..f267e4d 100644
          if (tailDirectLeaseId != 0ULL && st) {
              [st _retireOrDeferDirectLease:tailDirectLeaseId
                                   waitCode:finalRc
-@@ -27627,6 +30137,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -27627,6 +30138,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
              [st _finishCommittedShadowWrites:committedWrites
                        committedDirectWriteId:committedDirectWriteId];
          }
@@ -16527,7 +16528,7 @@ index a2e0ced..f267e4d 100644
          if (st && st->_completionQueue) {
              [st _dispatchCompletion:^{
                  [self _completeWithWaitCode:finalRc
-@@ -27786,6 +30297,46 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -27786,6 +30298,46 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                     tailDirectLeaseId:0ULL];
          }
      }
@@ -16574,7 +16575,7 @@ index a2e0ced..f267e4d 100644
  }
  - (void)_emitPendingGpuRotPresents {
      NSArray<NMV2Texture *> *rotTextures = nil;
-@@ -28091,6 +30642,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -28091,6 +30643,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                      memcpy(dstDesc,
                             (const uint8_t *)tpSt->_tier2TexHeap.cpu_ptr + (uint64_t)texSlot * 64ULL,
                             NM_A740_BINDLESS_DESC_BYTES);
@@ -16582,7 +16583,7 @@ index a2e0ced..f267e4d 100644
                  } else {
                      (void)nm_a740_pack_null_texture_descriptor(dstDesc);
                  }
-@@ -28103,6 +30655,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -28103,6 +30656,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                      memcpy(dstDesc,
                             (const uint8_t *)tpSt->_tier2SmpHeap.cpu_ptr + (uint64_t)smpSlot * 64ULL,
                             NM_A740_BINDLESS_DESC_BYTES);
@@ -16590,7 +16591,7 @@ index a2e0ced..f267e4d 100644
                  } else {
                      const NmA740SamplerDescParams nullSmpParams{};
                      (void)nm_a740_pack_sampler_descriptor(&nullSmpParams, dstDesc);
-@@ -28136,11 +30689,15 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -28136,11 +30690,15 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
              } else if (p.isSsbo == 1u) {
                  // Promoted read-only as=1 dynamic-index Tier-2 ArgBuf storage buffer: pack as
                  // 1D FMT6_16_UINT TPL1/LSU descriptor (supporting any 2B-aligned VA via hardware
@@ -16609,7 +16610,7 @@ index a2e0ced..f267e4d 100644
                          memset(dstDesc, 0, NM_A740_BINDLESS_DESC_BYTES);
                      }
                  } else {
-@@ -28476,11 +31033,35 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -28476,11 +31034,35 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
              if (preferInline) gNmCpuProf.wsCommitInline.fetch_add(1u, std::memory_order_relaxed);
              else gNmCpuProf.wsCommitAsync.fetch_add(1u, std::memory_order_relaxed);
          }
@@ -16646,7 +16647,7 @@ index a2e0ced..f267e4d 100644
          nm_v2_cpuprof_on_commit();
          return;
      }
-@@ -28512,6 +31093,13 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -28512,6 +31094,13 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
      [self commit];
  }
  - (BOOL)commitAndWaitUntilSubmitted {
@@ -16660,7 +16661,7 @@ index a2e0ced..f267e4d 100644
      [self _waitForActiveEncodersBeforeCommit];
      static const BOOL sWsSyncCaw = []() -> BOOL {
          const char *e1 = getenv("NM_V2_WS_SYNC_CAW");
-@@ -28549,7 +31137,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -28549,7 +31138,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                  if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
                      gNmCpuProf.wsCommitAsync.fetch_add(1u, std::memory_order_relaxed);
                  }
@@ -16673,7 +16674,7 @@ index a2e0ced..f267e4d 100644
                  nm_v2_cpuprof_on_commit();
                  return ([self status] != MTLCommandBufferStatusError);
              }
-@@ -28559,9 +31152,16 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -28559,9 +31153,16 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
          if (isWs && __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
              gNmCpuProf.wsCommitInline.fetch_add(1u, std::memory_order_relaxed);
          }
@@ -16690,7 +16691,7 @@ index a2e0ced..f267e4d 100644
          [self commit];
      }
      // MTLCommandBufferSPI commitAndWaitUntilSubmitted guarantees kernel submission (`_submitDone`),
-@@ -28946,7 +31546,9 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey,
+@@ -28946,7 +31547,9 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey,
      if (baseTex->_nonNativeScanout && baseTex->_layout != NM_LAYOUT_UBWC_4 &&
          (!presenting || !baseTex->_submittedDrawable.load(std::memory_order_acquire))) return;
      NMV2DeviceState *st = nm_v2_state(baseTex->_device);
@@ -16701,7 +16702,7 @@ index a2e0ced..f267e4d 100644
          tex->_wsUbwcCandidate = NO;
          return;
      }
-@@ -34702,6 +37304,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -34702,6 +37305,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
              heapWrites.push_back(isWrite);
          };
  
@@ -16709,7 +16710,7 @@ index a2e0ced..f267e4d 100644
          uint32_t bm = activeBufMask;
          while (bm != 0u) {
              const uint32_t slot = (uint32_t)__builtin_ctz(bm);
-@@ -34739,7 +37342,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -34739,7 +37343,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                          ? nm_v2_pack_ubo_or_stage(_cmdBuf, b, _boundOffsets[encSlot], sz,
                                                    slotPtr(NM_A740_SLOT_BUFFER_BASE + slot), &boundRes, &boundOff,
                                                    NO, _pipeline->_uboSlotSizes[slot])
@@ -16719,7 +16720,7 @@ index a2e0ced..f267e4d 100644
                      if (pst != NM_EMIT_OK) {
                          NMV2_LOCK(_cmdBuf) {
                              _cmdBuf->_error = nm_make_error(
-@@ -34804,7 +37408,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -34804,7 +37409,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                      const NmEmitStatus pst = isUbo
                          ? nm_a740_pack_ubo_descriptor(tbVa, sz,
                                                        slotPtr(NM_A740_SLOT_BUFFER_BASE + slot))
@@ -16728,7 +16729,7 @@ index a2e0ced..f267e4d 100644
                                                           slotPtr(NM_A740_SLOT_BUFFER_BASE + slot));
                      if (pst != NM_EMIT_OK) {
                          NMV2_LOCK(_cmdBuf) {
-@@ -34982,14 +37586,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -34982,14 +37587,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
              sm &= (sm - 1u);
              __unsafe_unretained NMV2SamplerState *samp = _boundSamplers[s];
              if (samp) {
@@ -16745,7 +16746,7 @@ index a2e0ced..f267e4d 100644
              }
          }
          if (_pipeline->_argbufTpPtrCount > 0u) {
-@@ -37122,7 +39725,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -37122,7 +39726,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                                                        nullptr, YES, declUboSz)
                              : (isUbo
                                  ? nm_a740_pack_ubo_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot))
@@ -16756,7 +16757,7 @@ index a2e0ced..f267e4d 100644
                          if (pst != NM_EMIT_OK) {
                              [self _recordError:NM_V2_ERR_INVALID_ARG
                                         message:[NSString stringWithFormat:@"graphics set %u buffer slot %u descriptor pack failed (status=%d, va=0x%llx, sz=%llu)",
-@@ -37267,15 +39872,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -37267,15 +39873,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                      (samps && samps[s]) ? samps[s] : ((fallbackSamps && fallbackSamps[s]) ? fallbackSamps[s] : nil);
                  if (samp) {
                      const uint32_t sdSlot = sampDescSlots ? (uint32_t)sampDescSlots[s] : (uint32_t)(NM_A740_SLOT_SAMPLER_BASE + s);
@@ -16774,7 +16775,7 @@ index a2e0ced..f267e4d 100644
                      markWritten(is.slot);
                  }
              }
-@@ -37915,6 +40519,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -37915,6 +40520,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
          [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported MTLPrimitiveType"];
          return;
      }
@@ -16782,7 +16783,7 @@ index a2e0ced..f267e4d 100644
      NMV2DrawTail drawTail{};
      drawTail.flags = NM_V2_DRAW_BUNDLE_DRAW_DIRECT;
      drawTail.draw_prim_type = pt;
-@@ -37982,6 +40587,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -37982,6 +40588,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
          [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported MTLPrimitiveType"];
          return;
      }
@@ -16795,7 +16796,7 @@ index a2e0ced..f267e4d 100644
      if (ib->_physRange.byteExtent != 0ULL) {
          const uint64_t reqStart = (uint64_t)indexBufferOffset;
          const uint64_t reqEnd = reqStart + reqBytes;
-@@ -39497,6 +42108,74 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -39497,6 +42109,74 @@ static inline Class nm_v2_device_superclass(void) {
      return devCls ? class_getSuperclass(devCls) : Nil;
  }
  
@@ -16870,7 +16871,7 @@ index a2e0ced..f267e4d 100644
  @implementation NMV2DeviceMethods
  
  - (BOOL)respondsToSelector:(SEL)selector {
-@@ -40015,6 +42694,8 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -40015,6 +42695,8 @@ static inline Class nm_v2_device_superclass(void) {
          @"shadow_alloc_bytes": @(st->_diagShadowAllocBytes.load(std::memory_order_relaxed)),
          @"shadow_upload_count": @(st->_diagShadowUploadCount.load(std::memory_order_relaxed)),
          @"shadow_writeback_count": @(st->_diagShadowWritebackCount.load(std::memory_order_relaxed)),
@@ -16879,7 +16880,7 @@ index a2e0ced..f267e4d 100644
          @"inline_submit_count": @(st->_diagInlineSubmitCount.load(std::memory_order_relaxed)),
          @"queued_submit_count": @(st->_diagQueuedSubmitCount.load(std::memory_order_relaxed)),
          @"nocopy_root_hits": @(st->_diagNoCopyRootHits.load(std::memory_order_relaxed)),
-@@ -40040,6 +42721,8 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -40040,6 +42722,8 @@ static inline Class nm_v2_device_superclass(void) {
          st->_diagShadowAllocBytes.store(0ULL, std::memory_order_relaxed);
          st->_diagShadowUploadCount.store(0ULL, std::memory_order_relaxed);
          st->_diagShadowWritebackCount.store(0ULL, std::memory_order_relaxed);
@@ -16888,7 +16889,7 @@ index a2e0ced..f267e4d 100644
          st->_diagInlineSubmitCount.store(0ULL, std::memory_order_relaxed);
          st->_diagQueuedSubmitCount.store(0ULL, std::memory_order_relaxed);
          st->_diagNoCopyRootHits.store(0ULL, std::memory_order_relaxed);
-@@ -40465,11 +43148,38 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -40465,11 +43149,38 @@ static inline Class nm_v2_device_superclass(void) {
      // Preserve caller-requested RO semantics even when sharing an enclosing RW root (#125 §1.3).
      buf->_isGpuRo = wantRo || (root->_gpuAccessMask == 1u);
      buf->_physRange = nm_v2_make_phys_range(0u, 0ULL, (uint64_t)(uintptr_t)pointer, 0ULL, (uint64_t)length);
@@ -16928,7 +16929,7 @@ index a2e0ced..f267e4d 100644
          __attribute__((objc_precise_lifetime)) NSMutableArray *keepAliveUntilUnlock = nil;
          [st->_ioSurfaceRootCond lock];
          // #510 P2 #15: Amortized O(1) compaction of dead weak anchors so long-running processes
-@@ -40497,7 +43207,7 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -40497,7 +43208,7 @@ static inline Class nm_v2_device_superclass(void) {
              keepAliveUntilUnlock = nil;
          }
      }
@@ -16937,7 +16938,7 @@ index a2e0ced..f267e4d 100644
      [st _registerBufferVa:viewInfo.gpu_va length:length res:viewInfo owner:buf];
      return buf;
  }
-@@ -40718,6 +43428,8 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+@@ -40718,6 +43429,8 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
      }
      const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
      const BOOL is3D = (desc.textureType == MTLTextureType3D);
@@ -16946,7 +16947,7 @@ index a2e0ced..f267e4d 100644
      if (is3D && mips > 1) {
          NmV2LinearMipLayout mipLayout{};
          uint16_t chosen3dLayout = NM_LAYOUT_LINEAR;
-@@ -40856,7 +43568,9 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+@@ -40856,7 +43569,9 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
           is3dUbwc ||
           (!isDepthStencil && sampleCount == 1 && desc.height >= 16 &&
            (isA750 || (uint64_t)desc.width * (uint64_t)desc.height >= 16384ULL) &&
@@ -16957,7 +16958,7 @@ index a2e0ced..f267e4d 100644
      if (ubwcEligible &&
          nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
                                       (uint32_t)sampleCount, 1, (uint32_t)layers, &ubwc) == NM_EMIT_OK) {
-@@ -40980,6 +43694,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+@@ -40980,6 +43695,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
              }
              nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
              nm_v2_log_tex_layout("st_ubwc", desc, fmt, NM_LAYOUT_UBWC_4, ubwc.total_bo_bytes);
@@ -16965,7 +16966,7 @@ index a2e0ced..f267e4d 100644
              return tex;
          }
      }
-@@ -41630,6 +44345,34 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -41630,6 +44346,34 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
      return YES;
  }
  
@@ -17000,7 +17001,7 @@ index a2e0ced..f267e4d 100644
  // Shareable textures. _MTLDevice's -newSharedTextureWithDescriptor: asks the driver for the IOSurface creation
  // properties, adds the kMetalTexture* description and this device's registry ID, creates the surface and imports
  // it with -newTextureWithDescriptor:iosurface:plane:; its -newSharedTextureWithHandle: reads that description back.
-@@ -41901,8 +44644,23 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -41901,8 +44645,23 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
          p0PhysAligned &&
          (p0Bpp == 4u || p0Bpp == 8u) &&
          ((desc.usage & MTLTextureUsageRenderTarget) != 0);
@@ -17026,7 +17027,7 @@ index a2e0ced..f267e4d 100644
  
      // #510 P1 #10 / #11 / F4 / P5-10: Unconditionally validate subresource layout (single 2D level
      // of `MTLTextureType2D` only — rejecting 1D, 1DArray, 2DArray even with arrayLength=1, multi-mip,
-@@ -41920,6 +44678,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -41920,6 +44679,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
          nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_unsupported_fmt_or_dims", desc, fmt, -1);
          return nil;
      }
@@ -17034,7 +17035,7 @@ index a2e0ced..f267e4d 100644
      size_t p0LastRowBytes = bpr;
      {
          const NSUInteger valW = (p0RotMode == 1u || p0RotMode == 3u) ? desc.height : desc.width;
-@@ -41951,6 +44710,82 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -41951,6 +44711,82 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
          effUvH = (uint32_t)reqUvH;
      }
  
@@ -17117,7 +17118,7 @@ index a2e0ced..f267e4d 100644
      // ========================================================================
      // FAST PATH: 100% Zero-Copy Direct Import (completely untouched when all
      // required planes satisfy A740 64B pitch & base alignment — WindowServer!)
-@@ -41968,8 +44803,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -41968,8 +44804,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
          //   process WindowServer/screencapture consumers bind the identical UBWC4 companion!
          const BOOL nativeSize=desc.width==3000u && (desc.height==2120u || desc.height==2030u) && bpr==12032u;
          const BOOL ubwcScanoutSizeOk = nativeSize || (desc.width >= 512u && desc.height >= 512u && allocSize >= (1ULL << 20));
@@ -17129,7 +17130,7 @@ index a2e0ced..f267e4d 100644
               (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB) &&
               bpr <= UINT16_MAX && !(bpr&63u) && headSlack == 0ULL && planeOffsetFromPage == 0ULL &&
               desc.width==IOSurfaceGetWidth(iosurface) && desc.height==IOSurfaceGetHeight(iosurface));
-@@ -43281,6 +46118,18 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+@@ -43281,6 +46119,18 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
      return nil;
  }
  
@@ -17148,7 +17149,7 @@ index a2e0ced..f267e4d 100644
  static NSData *nm_v2_extract_air_mtlb_data(const uint8_t *bytes, size_t len, NSData *backingData) {
      if (!bytes || len < 4u) return nil;
      // Strip unused precompiled Apple AGX Mach-O slices from universal FAT32 metallib archives
-@@ -43322,7 +46171,7 @@ static NSData *nm_v2_extract_air_mtlb_data(const uint8_t *bytes, size_t len, NSD
+@@ -43322,7 +46172,7 @@ static NSData *nm_v2_extract_air_mtlb_data(const uint8_t *bytes, size_t len, NSD
                      }
                  }
                  if (found && bestSz < len) {
@@ -17157,7 +17158,7 @@ index a2e0ced..f267e4d 100644
                  }
              }
          }
-@@ -43339,7 +46188,7 @@ static NSData *nm_v2_extract_air_mtlb_data(const uint8_t *bytes, size_t len, NSD
+@@ -43339,7 +46189,7 @@ static NSData *nm_v2_extract_air_mtlb_data(const uint8_t *bytes, size_t len, NSD
                  if (declSz >= 88ULL && declSz <= (uint64_t)(len - off)) {
                      nm_v2_diag_logf("extract_air_mtlb: unwrapped embedded MTLB at off=%zu decl=%llu total=%zu",
                                      off, (unsigned long long)declSz, len);
@@ -17166,7 +17167,7 @@ index a2e0ced..f267e4d 100644
                  }
              }
          }
-@@ -43419,7 +46268,15 @@ static NSData *nm_v2_extract_air_mtlb_data(const uint8_t *bytes, size_t len, NSD
+@@ -43419,7 +46269,15 @@ static NSData *nm_v2_extract_air_mtlb_data(const uint8_t *bytes, size_t len, NSD
      size_t mappedSize = 0u;
      dispatch_data_t mapped = dispatch_data_create_map(data, &mappedPtr, &mappedSize);
      if (mapped && mappedPtr && mappedSize >= 4u) {
@@ -17183,7 +17184,7 @@ index a2e0ced..f267e4d 100644
          mapped = nil;
          return [self _newLibraryFromMetallibNSData:compact error:error];
      }
-@@ -43432,6 +46289,16 @@ static NSData *nm_v2_extract_air_mtlb_data(const uint8_t *bytes, size_t len, NSD
+@@ -43432,6 +46290,16 @@ static NSData *nm_v2_extract_air_mtlb_data(const uint8_t *bytes, size_t len, NSD
      return [self _newLibraryFromMetallibNSData:buf error:error];
  }
  
@@ -17200,7 +17201,7 @@ index a2e0ced..f267e4d 100644
  static NSData *nm_v2_mmap_read_file(const char *path) {
      if (!path || path[0] == '\0') return nil;
      const int fd = open(path, O_RDONLY);
-@@ -43446,7 +46313,7 @@ static NSData *nm_v2_mmap_read_file(const char *path) {
+@@ -43446,7 +46314,7 @@ static NSData *nm_v2_mmap_read_file(const char *path) {
      const size_t sz = (size_t)st.st_size;
      struct statfs sfs{};
      const bool roMount = (fstatfs(fd, &sfs) == 0 && (sfs.f_flags & MNT_RDONLY) != 0u);
@@ -17209,7 +17210,7 @@ index a2e0ced..f267e4d 100644
          void *mapped = mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd, 0);
          close(fd);
          if (mapped == MAP_FAILED || !mapped) return nil;
-@@ -43481,7 +46348,10 @@ static NSData *nm_v2_mmap_read_file(const char *path) {
+@@ -43481,7 +46349,10 @@ static NSData *nm_v2_mmap_read_file(const char *path) {
          if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"metallib URL is nil");
          return nil;
      }
@@ -17221,7 +17222,7 @@ index a2e0ced..f267e4d 100644
      if (!data && url.isFileURL && url.path.length > 0) {
          data = nm_v2_mmap_read_file(url.path.UTF8String);
          if (data && error) *error = nil;
-@@ -43495,7 +46365,8 @@ static NSData *nm_v2_mmap_read_file(const char *path) {
+@@ -43495,7 +46366,8 @@ static NSData *nm_v2_mmap_read_file(const char *path) {
          if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"metallib filepath is empty");
          return nil;
      }
@@ -17231,7 +17232,7 @@ index a2e0ced..f267e4d 100644
      if (!data) {
          data = nm_v2_mmap_read_file(filepath.UTF8String);
          if (data && error) *error = nil;
-@@ -45815,6 +48686,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -45815,6 +48687,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
      pso->_function = fn;
      pso->_linkedFunctions = [resolvedLinked copy];
      pso->_shaderRes = shaderInfo;
@@ -17243,7 +17244,7 @@ index a2e0ced..f267e4d 100644
      pso->_shaderSlab = shaderSlab;
      pso->_pvtmemBO = pvtBO;
      pso->_pvtmemSizePerItem = pvtPerItem;
-@@ -46876,6 +49752,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -46876,6 +49753,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
      pso->_fragmentLinkedFunctions = [fsResolvedLinked copy];
      pso->_vsRes = vsInfo;
      pso->_fsRes = fsInfo;
@@ -17255,7 +17256,7 @@ index a2e0ced..f267e4d 100644
      pso->_vsShaderSlab = vsShaderSlab;
      pso->_fsShaderSlab = fsShaderSlab;
      pso->_vsPvtMemBO = vsPvtBO;
-@@ -47098,7 +49979,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -47098,7 +49980,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
      const BOOL isA750Pso = (nm_v2_state_chip_id(st) == NM_ADRENO750_CHIP_ID);
      uint32_t sdsWords[1024];
      uint32_t sdsWritten = 0u;
@@ -17266,7 +17267,7 @@ index a2e0ced..f267e4d 100644
          if (nm_v2_compile_pso_draw_state(
                  st->_dev, &pso->_descTemplate,
                  pso->_hasMrtExt ? &pso->_mrtExt : nullptr,
-@@ -47503,7 +50386,14 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -47503,7 +50387,14 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
              tplBnd.binning_sds_bo_kind = pso->_binningSdsSlab->_res.token_kind;
              tplBnd.binning_sds_bo_flags = pso->_binningSdsSlab->_res.token_flags;
          }
@@ -17282,7 +17283,7 @@ index a2e0ced..f267e4d 100644
          pso->_rustCachedPsoEpoch = pso->_sdsSlab ? pso->_sdsEpoch : (hasBinOverride ? pso->_binningSdsEpoch : 0ULL);
      }
      return nm_v2_publish_pipeline(st, cacheKey, pso);
-@@ -48632,6 +51522,76 @@ extern "C" uint8_t *nm_v2_host_test_poison_shared_desc_arena(id<MTLDevice> devic
+@@ -48632,6 +51523,76 @@ extern "C" uint8_t *nm_v2_host_test_poison_shared_desc_arena(id<MTLDevice> devic
      }
      return base;
  }
@@ -19130,10 +19131,10 @@ index 1e3beb4..fd5c9b9 100644
 +}
 diff --git a/rust/metal-plan/src/draw_occlude.rs b/rust/metal-plan/src/draw_occlude.rs
 new file mode 100644
-index 0000000..d0469d0
+index 0000000..2991829
 --- /dev/null
 +++ b/rust/metal-plan/src/draw_occlude.rs
-@@ -0,0 +1,2478 @@
+@@ -0,0 +1,2523 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +//! Hidden-draw elimination (`gta4l-nm-occlude=1`, default off).
 +//!
@@ -19744,6 +19745,7 @@ index 0000000..d0469d0
 +}
 +
 +struct ResolvedAttr {
++    regid: u16,
 +    buffer: NmResourceToken,
 +    bind_off: u64,
 +    attr_off: u64,
@@ -19754,11 +19756,30 @@ index 0000000..d0469d0
 +    half: bool,
 +}
 +
++/// Reusable scratch buffers for one pass analysis, so per-draw and per-vertex geometry reads do not allocate.
++#[derive(Default)]
++struct OcclScratch {
++    vertices: Vec<u64>,
++    terms: Vec<ResolvedTerm>,
++    attrs: Vec<ResolvedAttr>,
++    vals: Vec<[f64; 4]>,
++    pos: Vec<[f64; 4]>,
++    mags: Vec<[f64; 4]>,
++    win: Vec<(f64, f64)>,
++    tris: Vec<[usize; 3]>,
++}
++
 +impl GeomCtx<'_> {
-+    fn resolve(&self, occl: &PipelineOccl, st: &DrawState) -> Result<(Vec<ResolvedTerm>, Vec<ResolvedAttr>), Reject> {
-+        let mut terms = Vec::with_capacity(occl.terms.len());
-+        let mut attrs: Vec<(u16, ResolvedAttr)> = Vec::new();
-+        let mut ubo_cache: Vec<(u8, Vec<u8>, u64)> = Vec::new();
++    fn resolve(
++        &self,
++        occl: &PipelineOccl,
++        st: &DrawState,
++        terms: &mut Vec<ResolvedTerm>,
++        attrs: &mut Vec<ResolvedAttr>,
++    ) -> Result<(), Reject> {
++        terms.clear();
++        attrs.clear();
++        let mut ubo_bytes: [Option<&[u8]>; 16] = [None; 16];
 +        for t in &occl.terms {
 +            if t.comp > 3 || !t.coef.is_finite() {
 +                return Err(Reject::Pipe(1));
@@ -19781,22 +19802,25 @@ index 0000000..d0469d0
 +                if !self.dirty.is_clean(self.host, ub.buffer) {
 +                    return Err(Reject::Read(6));
 +                }
-+                // Read each bound UBO once, up to the furthest referenced scalar.
-+                let need = occl
-+                    .terms
-+                    .iter()
-+                    .filter(|x| x.ubo_idx == t.ubo_idx)
-+                    .map(|x| u64::from(x.ubo_off) + 4)
-+                    .max()
-+                    .unwrap_or(end);
-+                if !ubo_cache.iter().any(|(i, _, _)| *i == t.ubo_idx) {
-+                    let bytes = self
-+                        .host
-+                        .cpu_buffer_bytes(ub.buffer, ub.offset, need)
-+                        .ok_or(Reject::Read(7))?;
-+                    ubo_cache.push((t.ubo_idx, bytes.to_vec(), need));
-+                }
-+                let (_, bytes, _) = ubo_cache.iter().find(|(i, _, _)| *i == t.ubo_idx).ok_or(Reject::Read(8))?;
++                let slot = usize::from(t.ubo_idx);
++                let bytes = match ubo_bytes[slot] {
++                    Some(b) => b,
++                    None => {
++                        let need = occl
++                            .terms
++                            .iter()
++                            .filter(|x| x.ubo_idx == t.ubo_idx)
++                            .map(|x| u64::from(x.ubo_off) + 4)
++                            .max()
++                            .unwrap_or(end);
++                        let b = self
++                            .host
++                            .cpu_buffer_bytes(ub.buffer, ub.offset, need)
++                            .ok_or(Reject::Read(7))?;
++                        ubo_bytes[slot] = Some(b);
++                        b
++                    }
++                };
 +                let o = t.ubo_off as usize;
 +                let v = read_f32(&bytes[o..o + 4]);
 +                if !v.is_finite() {
@@ -19805,7 +19829,7 @@ index 0000000..d0469d0
 +                coef *= v;
 +            }
 +            let attr = if t.attr_regid != OCCL_TERM_NONE_U16 {
-+                let slot = match attrs.iter().position(|(r, _)| *r == t.attr_regid) {
++                let slot = match attrs.iter().position(|a| a.regid == t.attr_regid) {
 +                    Some(p) => p,
 +                    None => {
 +                        let mut found = None;
@@ -19827,19 +19851,17 @@ index 0000000..d0469d0
 +                        if !self.dirty.is_clean(self.host, b.buffer) {
 +                            return Err(Reject::Read(15));
 +                        }
-+                        attrs.push((
-+                            t.attr_regid,
-+                            ResolvedAttr {
-+                                buffer: b.buffer,
-+                                bind_off: b.offset,
-+                                attr_off: u64::from(a.offset),
-+                                stride: u64::from(b.stride),
-+                                limit: self.binding_sizes.get(bi).copied().filter(|&s| s != 0),
-+                                ncomp,
-+                                csize,
-+                                half,
-+                            },
-+                        ));
++                        attrs.push(ResolvedAttr {
++                            regid: t.attr_regid,
++                            buffer: b.buffer,
++                            bind_off: b.offset,
++                            attr_off: u64::from(a.offset),
++                            stride: u64::from(b.stride),
++                            limit: self.binding_sizes.get(bi).copied().filter(|&s| s != 0),
++                            ncomp,
++                            csize,
++                            half,
++                        });
 +                        attrs.len() - 1
 +                    }
 +                };
@@ -19858,13 +19880,19 @@ index 0000000..d0469d0
 +                attr,
 +            });
 +        }
-+        Ok((terms, attrs.into_iter().map(|(_, a)| a).collect()))
++        Ok(())
 +    }
 +
 +    /// Clip position of vertex `vtx`, and per component the sum of the terms' magnitudes (for the
 +    /// float32 error bound in `well_conditioned`).
-+    fn clip_pos(&self, terms: &[ResolvedTerm], attrs: &[ResolvedAttr], vtx: u64) -> Result<([f64; 4], [f64; 4]), Reject> {
-+        let mut vals: Vec<[f64; 4]> = Vec::with_capacity(attrs.len());
++    fn clip_pos(
++        &self,
++        terms: &[ResolvedTerm],
++        attrs: &[ResolvedAttr],
++        vtx: u64,
++        vals: &mut Vec<[f64; 4]>,
++    ) -> Result<([f64; 4], [f64; 4]), Reject> {
++        vals.clear();
 +        for a in attrs {
 +            let len = (a.ncomp * a.csize) as u64;
 +            let rel = vtx
@@ -19960,7 +19988,9 @@ index 0000000..d0469d0
 +    op: &PlannedOp,
 +    host: &dyn PassReuseHost,
 +    dirty: &DirtySet,
-+) -> Result<(PrimitiveType, Vec<u64>), Reject> {
++    out: &mut Vec<u64>,
++) -> Result<PrimitiveType, Reject> {
++    out.clear();
 +    match *op {
 +        PlannedOp::DrawPrimitives {
 +            prim_type,
@@ -19972,10 +20002,10 @@ index 0000000..d0469d0
 +            if instance_count == 0 || vertex_count == 0 || vertex_count > MAX_OCCLUDER_INDICES {
 +                return Err(Reject::Geom(23));
 +            }
-+            Ok((
-+                prim_type,
-+                (0..vertex_count).map(|k| u64::from(vertex_start) + u64::from(k)).collect(),
-+            ))
++            for k in 0..vertex_count {
++                out.push(u64::from(vertex_start) + u64::from(k));
++            }
++            Ok(prim_type)
 +        }
 +        PlannedOp::DrawIndexedPrimitives {
 +            prim_type,
@@ -19995,7 +20025,6 @@ index 0000000..d0469d0
 +            if !dirty.is_clean(host, index_buffer) {
 +                return Err(Reject::Read(25));
 +            }
-+            let mut v = Vec::with_capacity(index_count as usize);
 +            for k in 0..index_count {
 +                let idx = read_index(host, index_buffer, index_offset, index_type, k).ok_or(Reject::Read(26))?;
 +                let restart_idx = match index_type {
@@ -20011,36 +20040,40 @@ index 0000000..d0469d0
 +                if f < 0 {
 +                    return Err(Reject::Geom(28));
 +                }
-+                v.push(f as u64);
++                out.push(f as u64);
 +            }
-+            Ok((prim_type, v))
++            Ok(prim_type)
 +        }
 +        _ => Err(Reject::Geom(29)),
 +    }
 +}
 +
-+fn triangles(prim: PrimitiveType, n: usize) -> Option<Vec<[usize; 3]>> {
++fn triangles(prim: PrimitiveType, n: usize, out: &mut Vec<[usize; 3]>) -> Option<()> {
++    out.clear();
 +    match prim {
-+        PrimitiveType::TriangleList if n % 3 == 0 => Some((0..n / 3).map(|t| [3 * t, 3 * t + 1, 3 * t + 2]).collect()),
-+        PrimitiveType::TriangleStrip if n >= 3 => Some(
-+            (0..n - 2)
-+                .map(|t| if t % 2 == 0 { [t, t + 1, t + 2] } else { [t + 1, t, t + 2] })
-+                .collect(),
-+        ),
++        PrimitiveType::TriangleList if n % 3 == 0 => {
++            for t in 0..n / 3 {
++                out.push([3 * t, 3 * t + 1, 3 * t + 2]);
++            }
++            Some(())
++        }
++        PrimitiveType::TriangleStrip if n >= 3 => {
++            for t in 0..n - 2 {
++                out.push(if t % 2 == 0 { [t, t + 1, t + 2] } else { [t + 1, t, t + 2] });
++            }
++            Some(())
++        }
 +        _ => None,
 +    }
-+}
-+
-+struct WinVerts {
-+    xy: Vec<(f64, f64)>,
 +}
 +
 +fn to_window(
 +    pos: &[[f64; 4]],
 +    vp: ViewportRect,
 +    check_z: Option<bool>, // Some(neg1_to_1) when depth clipping applies
-+) -> Result<WinVerts, Reject> {
-+    let mut xy = Vec::with_capacity(pos.len());
++    xy: &mut Vec<(f64, f64)>,
++) -> Result<(), Reject> {
++    xy.clear();
 +    for p in pos {
 +        let w = p[3];
 +        if !(w > 1e-12) {
@@ -20064,17 +20097,17 @@ index 0000000..d0469d0
 +        }
 +        xy.push((x, y));
 +    }
-+    Ok(WinVerts { xy })
++    Ok(())
 +}
 +
-+fn bbox(v: &WinVerts) -> Rect {
++fn bbox(xy: &[(f64, f64)]) -> Rect {
 +    let mut r = Rect {
 +        x0: f64::INFINITY,
 +        y0: f64::INFINITY,
 +        x1: f64::NEG_INFINITY,
 +        y1: f64::NEG_INFINITY,
 +    };
-+    for &(x, y) in &v.xy {
++    for &(x, y) in xy {
 +        r.x0 = r.x0.min(x);
 +        r.y0 = r.y0.min(y);
 +        r.x1 = r.x1.max(x);
@@ -20085,13 +20118,13 @@ index 0000000..d0469d0
 +
 +/// Proves the non-degenerate triangles are exactly two that tile `bbox` along a shared diagonal
 +/// (identical fetch indices on the diagonal, so the GPU sees bit-identical edge vertices).
-+fn proves_rect(v: &WinVerts, fetch: &[u64], tris: &[[usize; 3]]) -> Option<Rect> {
-+    let bb = bbox(v);
++fn proves_rect(xy: &[(f64, f64)], fetch: &[u64], tris: &[[usize; 3]]) -> Option<Rect> {
++    let bb = bbox(xy);
 +    if !(bb.x1 - bb.x0 > 1.0 && bb.y1 - bb.y0 > 1.0) {
 +        return None;
 +    }
 +    let corner_of = |i: usize| -> Option<u8> {
-+        let (x, y) = v.xy[i];
++        let (x, y) = xy[i];
 +        let cx = if (x - bb.x0).abs() <= CORNER_EPS {
 +            0
 +        } else if (x - bb.x1).abs() <= CORNER_EPS {
@@ -20109,19 +20142,29 @@ index 0000000..d0469d0
 +        Some(cx | (cy << 1))
 +    };
 +    let area = |t: &[usize; 3]| {
-+        let (ax, ay) = v.xy[t[0]];
-+        let (bx, by) = v.xy[t[1]];
-+        let (cx, cy) = v.xy[t[2]];
++        let (ax, ay) = xy[t[0]];
++        let (bx, by) = xy[t[1]];
++        let (cx, cy) = xy[t[2]];
 +        ((bx - ax) * (cy - ay) - (cx - ax) * (by - ay)).abs() * 0.5
 +    };
-+    let real: Vec<&[usize; 3]> = tris.iter().filter(|t| area(t) > 1e-9).collect();
-+    if real.len() != 2 {
++    let mut real = [[0usize; 3]; 2];
++    let mut real_n = 0usize;
++    for t in tris {
++        if area(t) > 1e-9 {
++            if real_n == 2 {
++                return None;
++            }
++            real[real_n] = *t;
++            real_n += 1;
++        }
++    }
++    if real_n != 2 {
 +        return None;
 +    }
 +    let mut corners = [[0u8; 3]; 2];
-+    for (k, t) in real.iter().enumerate() {
++    for k in 0..2 {
 +        for j in 0..3 {
-+            corners[k][j] = corner_of(t[j])?;
++            corners[k][j] = corner_of(real[k][j])?;
 +        }
 +        let c = corners[k];
 +        if c[0] == c[1] || c[1] == c[2] || c[0] == c[2] {
@@ -20129,19 +20172,28 @@ index 0000000..d0469d0
 +        }
 +    }
 +    // Shared corners must be a diagonal pair (0,3) or (1,2), carried by identical fetch indices.
-+    let mut shared: Vec<(u8, u64, u64)> = Vec::new();
++    let mut shared_corner = [0u8; 2];
++    let mut shared_a = [0u64; 2];
++    let mut shared_b = [0u64; 2];
++    let mut shared_n = 0usize;
 +    for j in 0..3 {
 +        for l in 0..3 {
 +            if corners[0][j] == corners[1][l] {
-+                shared.push((corners[0][j], fetch[real[0][j]], fetch[real[1][l]]));
++                if shared_n == 2 {
++                    return None;
++                }
++                shared_corner[shared_n] = corners[0][j];
++                shared_a[shared_n] = fetch[real[0][j]];
++                shared_b[shared_n] = fetch[real[1][l]];
++                shared_n += 1;
 +            }
 +        }
 +    }
-+    if shared.len() != 2 {
++    if shared_n != 2 {
 +        return None;
 +    }
-+    let diag = (shared[0].0 ^ shared[1].0) == 3;
-+    if !diag || shared.iter().any(|&(_, a, b)| a != b) {
++    let diag = (shared_corner[0] ^ shared_corner[1]) == 3;
++    if !diag || (0..2).any(|i| shared_a[i] != shared_b[i]) {
 +        return None;
 +    }
 +    Some(bb)
@@ -20175,6 +20227,7 @@ index 0000000..d0469d0
 +        keys: FxHashSet::default(),
 +    };
 +    let mut remove: Vec<usize> = Vec::new();
++    let mut scratch = OcclScratch::default();
 +    let mut idx = 0usize;
 +    while idx < ops.len() {
 +        let PlannedOp::BeginPass {
@@ -20259,7 +20312,7 @@ index 0000000..d0469d0
 +                x1: f64::from(d.render_width),
 +                y1: f64::from(d.render_height),
 +            };
-+            let draws = analyze_pass(ops, arenas, body.clone(), rt, host, &dirty, &ubo_patched, stats);
++            let draws = analyze_pass(ops, arenas, body.clone(), rt, host, &dirty, &ubo_patched, stats, &mut scratch);
 +            let mut codes: Vec<u8> = if trace.is_some() {
 +                draws
 +                    .iter()
@@ -20512,6 +20565,7 @@ index 0000000..d0469d0
 +    dirty: &DirtySet,
 +    ubo_patched: &FxHashSet<usize>,
 +    stats: &mut OccludeStats,
++    scratch: &mut OcclScratch,
 +) -> Vec<DrawInfo> {
 +    let mut st = DrawState::new(rt.x1 as u32, rt.y1 as u32);
 +    let mut out = Vec::new();
@@ -20577,7 +20631,7 @@ index 0000000..d0469d0
 +            | PlannedOp::DrawPrimitivesIndirect { .. }
 +            | PlannedOp::DrawIndexedPrimitivesIndirect { .. } => {
 +                stats.draws += 1;
-+                out.push(analyze_draw(i, &ops[i], &st, arenas, rt, host, dirty, ubo_patched, stats));
++                out.push(analyze_draw(i, &ops[i], &st, arenas, rt, host, dirty, ubo_patched, stats, scratch));
 +            }
 +            _ => {}
 +        }
@@ -20596,6 +20650,7 @@ index 0000000..d0469d0
 +    dirty: &DirtySet,
 +    ubo_patched: &FxHashSet<usize>,
 +    stats: &mut OccludeStats,
++    scratch: &mut OcclScratch,
 +) -> DrawInfo {
 +    // With several viewports a VS may pick another scissor: bound the victim by the RT only.
 +    let scissor_rect = if st.viewport_multi {
@@ -20663,32 +20718,29 @@ index 0000000..d0469d0
 +        info.site = record(stats, Reject::Read(44), full);
 +        return info;
 +    }
-+    let fetch = match draw_vertices(op, host, dirty) {
++    let prim = match draw_vertices(op, host, dirty, &mut scratch.vertices) {
 +        Ok(v) => v,
 +        Err(r) => {
 +            info.site = record(stats, r, full);
 +            return info;
 +        }
 +    };
-+    if !matches!(fetch.0, PrimitiveType::TriangleList | PrimitiveType::TriangleStrip) {
++    if !matches!(prim, PrimitiveType::TriangleList | PrimitiveType::TriangleStrip) {
 +        // Points and lines rasterize beyond their vertices' bounding box.
 +        info.site = record(stats, Reject::Geom(45), full);
 +        return info;
 +    }
-+    let (terms, rattrs) = match ctx.resolve(occl, st) {
-+        Ok(v) => v,
-+        Err(r) => {
-+            info.site = record(stats, r, full);
-+            return info;
-+        }
-+    };
-+    let mut pos = Vec::with_capacity(fetch.1.len());
-+    let mut mags = Vec::with_capacity(fetch.1.len());
-+    for &v in &fetch.1 {
-+        match ctx.clip_pos(&terms, &rattrs, v) {
++    if let Err(r) = ctx.resolve(occl, st, &mut scratch.terms, &mut scratch.attrs) {
++        info.site = record(stats, r, full);
++        return info;
++    }
++    scratch.pos.clear();
++    scratch.mags.clear();
++    for &v in &scratch.vertices {
++        match ctx.clip_pos(&scratch.terms, &scratch.attrs, v, &mut scratch.vals) {
 +            Ok((p, m)) => {
-+                pos.push(p);
-+                mags.push(m);
++                scratch.pos.push(p);
++                scratch.mags.push(m);
 +            }
 +            Err(r) => {
 +                info.site = record(stats, r, full);
@@ -20696,7 +20748,7 @@ index 0000000..d0469d0
 +            }
 +        }
 +    }
-+    if !well_conditioned(&pos, &mags, &terms, vp) {
++    if !well_conditioned(&scratch.pos, &scratch.mags, &scratch.terms, vp) {
 +        // The GPU's float32 evaluation could land further than the cover margin allows.
 +        info.site = record(stats, Reject::Geom(46), full);
 +        return info;
@@ -20708,14 +20760,11 @@ index 0000000..d0469d0
 +            .map(|e| (e.ext2_flags & ext2_flags::DEPTH_CLIP_NEG1_TO_1) != 0)
 +            .unwrap_or(false);
 +    // Victim bounds: projected bbox (no viewport clip: the hardware ignores viewport clip codes).
-+    let win_loose = match to_window(&pos, vp, None) {
-+        Ok(w) => w,
-+        Err(r) => {
-+            info.site = record(stats, r, full);
-+            return info;
-+        }
-+    };
-+    let bb = bbox(&win_loose);
++    if let Err(r) = to_window(&scratch.pos, vp, None, &mut scratch.win) {
++        info.site = record(stats, r, full);
++        return info;
++    }
++    let bb = bbox(&scratch.win);
 +    info.region = info.region.intersect(Rect {
 +        x0: bb.x0 - COVER_MARGIN,
 +        y0: bb.y0 - COVER_MARGIN,
@@ -20749,18 +20798,15 @@ index 0000000..d0469d0
 +        return info;
 +    }
 +    let check_z = if st.depth_clamp { None } else { Some(neg1) };
-+    let win = match to_window(&pos, vp, check_z) {
-+        Ok(w) => w,
-+        Err(r) => {
-+            info.site = record(stats, r, full);
-+            return info;
-+        }
-+    };
-+    let Some(tris) = triangles(fetch.0, pos.len()) else {
++    if let Err(r) = to_window(&scratch.pos, vp, check_z, &mut scratch.win) {
++        info.site = record(stats, r, full);
++        return info;
++    }
++    if triangles(prim, scratch.pos.len(), &mut scratch.tris).is_none() {
 +        info.site = record(stats, Reject::Geom(41), full);
 +        return info;
-+    };
-+    let Some(q) = proves_rect(&win, &fetch.1, &tris) else {
++    }
++    let Some(q) = proves_rect(&scratch.win, &scratch.vertices, &scratch.tris) else {
 +        info.site = record(stats, Reject::Geom(42), full);
 +        return info;
 +    };
