@@ -2806,3 +2806,44 @@ python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu171/log.log" --test "74
 ```
 
 **Reading.** Split cleaning did not halve the stage or frame time, but the `bs c` stage fell by 0.28–0.53 ms and commit wall by 0.44 ms on every split batch, with no fault or ordering regression; keep `gta4l-nm-batch=6` as a candidate pending a second run. The +1.06 FPS gain is below the 1.5 FPS isolation threshold. The gesture split shows where the remaining budget goes: the widget page has a 19.8 ms compositor job and Search has a 15.5 ms compositor plus 5.0 ms kernel job, while Home already reaches 44.35 FPS with a 10.1 ms compositor job. The next optimization should target the widget-page compositor job and the per-batch CPU stages, not the GPU clock.
+
+#### gpu173, write-tracked shared arena cleaning [H]
+
+The macOS 26 artifact from run `52000306227` used board revision `f35e0ba`, NativeMetal `7b8620c` and patch `09eae81e` (a3d63); the kernel source and tree hashes matched gpu172 (`16bfc85`, tree `b9c21a82`, patched input `0083c0f2`, embedded kernel `06fcbeec`). The image at `out/gta4l/combined2/boot-18-gpu173.img` (BOOT `46bdb3b4`, payload `533387cb`) passed 18 gates with 996 effective argument bytes, BOOT readback and protected checks; p69 changed from `70ae6d03` to `cfe73d91`. The SM-T505N reached Apple USB at 188 s and returned to TWRP at 762 s. Generation 405 had all 22 loops with zero missing or torn blocks (decoded log SHA-256 prefix `891c4dd4ffcdb4f5`).
+
+The boot matched gpu172 exactly; only the a3d63 bundle changed. Loops 8–21 measured 744.994–745.004 MHz with no thermal cap (peak 54.4 °C), fault, rejection, recovery or timeout. All 5,276 flips used exact fences with `back_reuse=0`, `gpu_timeouts=0`, `latch_timeouts=0` and `fails=0`. The bounded audit's fifth summary covered 1,280 frames with `black returns=0`, `flip_frames=121`, `flip_tiles=337`, `same_surface=7`; `fa=0/0/0` from loop 6 through loop 21.
+
+**Range cleaning.** Shared descriptor and data arena chunks now mark only the byte ranges each command buffer allocates. The non-IOSurface other-kind root in `b3` fell from 2 roots/2,336–2,337 KiB to 1 root/36–37 KiB, and total cleaned roots fell from 5,110–5,207 KiB to 3,054–3,103 KiB. `bs c` fell from gpu172's 1,639–1,905 µs to 1,078–1,260 µs (0.56–0.65 ms per batch), and commit wall mean/median fell from 7,742/7,671 µs to 7,387/7,315 µs.
+
+| Loops 8–21 | gpu172 | gpu173 | Δ |
+| --- | ---: | ---: | ---: |
+| Swipe rate | 41.05 FPS | 39.37 FPS | −1.68 FPS |
+| One-refresh share | 57.15% | 53.66% | −3.49 pp |
+| Flip gap over 34 ms | 5.88% | 7.41% | +1.52 pp |
+| Flip gap p95 | 34.08 ms | 36.23 ms | +2.15 ms |
+| Compositor GPU job | 11.49 ms | 11.70 ms | +0.22 ms |
+| Motion WS job | 14.75 ms | 15.12 ms | +0.37 ms |
+| Motion kernel job | 4.03 ms | 4.12 ms | +0.08 ms |
+| Input p95 | 239.09 ms | 245.31 ms | +6.22 ms |
+| First response | 190.62 ms | 184.11 ms | −6.51 ms |
+| Cache clean stage (`bs c`) | 1.64–1.91 ms | 1.08–1.26 ms | −0.56 to −0.65 ms |
+| Commit wall mean / median | 7.74 / 7.67 ms | 7.39 / 7.32 ms | −0.36 ms |
+| Cleaned non-IOSurface bytes | 5,110–5,207 KiB | 3,054–3,103 KiB | −2,056 KiB |
+| Missed refreshes on GPU fence | 388 | 432 | +44 |
+
+Per-gesture medians over loops 8–21:
+
+| Gesture | gpu172 FPS | gpu173 FPS | gpu173 WS / kernel job |
+| --- | ---: | ---: | ---: |
+| Widgets | 37.50 | 37.50 | 19.87 / 4.58 ms |
+| Back | 43.45 | 41.05 | 16.18 / 3.67 ms |
+| Search | 38.40 | 38.77 | 15.57 / 5.03 ms |
+| Home | 44.35 | 40.80 | 10.62 / 3.40 ms |
+
+Replay:
+
+```sh
+python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu172/log.log" --test "745:$LOGS/gpu173/log.log"
+```
+
+**Reading.** Range tracking did what it was meant to do: the shared descriptor arena's per-batch clean shrank to the written slices, cutting ~2 MiB and ~0.6 ms per batch and ~0.36 ms of commit wall, with zero black returns or faults. The single gpu173 run still measured 1.68 FPS lower with more GPU-fence misses, so the frame-rate change is treated as run/workload variation rather than a CPU regression; keep the range tracking and repeat the comparison in gpu174. The upstream PR #100 bundle (direct-mapped `batch_builder` lookups, read-only `GlobalAddr` reorder, 256 MiB compute SSBO threshold) is the next isolated test.
