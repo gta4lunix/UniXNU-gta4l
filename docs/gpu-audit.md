@@ -2965,3 +2965,42 @@ The boot used source `cecbe69` (kernel input `9f690d52`, patched `8fb77198`), bu
 Both scaling-enable votes and the BIMC rate vote were acknowledged (`result=1`), and the rate vote took effect: PLL0 locked at 950 MHz (`l=62`) and `metal cpu` reported **`ddr=1805MHz`** at t=0 (50.8 s) and t=4 (119.3 s), versus 1555 MHz in gpu176. However, the boot slowed sharply before the panic: the 28 MB modem segment `idx=22` finished at 114.3 s (gpu176: 53.8 s), `w3-efs modemst1` at 136.9 s (gpu176: 59.0 s), and `w3-preload` at 163.1 s (gpu176: 64.7 s). After `pas-auth ok` and `mpss-state t=0 item=absent` at 163.43 s the log stops; no Apple USB, compositor, frame audit or touch loops occurred.
 
 **Reading.** Enabling global RPM clock scaling made the BIMC vote effective, but unvoted RPM bus clocks were scaled low, slowing eMMC and firmware preload ~10x, and the boot then failed before enumeration. A follow-up Gemini Neon (High) audit identified the ordering bug against Linux `clk-smd-rpm.c`: the probe handoff-votes every SM6115 RPM clock in both active and sleep sets (`bimc`, `snoc_periph`, `cnoc`, `snoc`, `snoc_lpass`, `mmnrt`, `mmrt`, `qup`, `ipa`, `ce1`, `qdss`) before calling `clk_smd_rpm_enable_scaling()` (Linux commit `d6edc31f3a68` warns that unvoted clocks otherwise drop to 0 kHz). gpu177 sent `scaling-active`/`scaling-sleep` before `bimc-max` and with none of the other bus votes, leaving the eMMC path (`snoc_periph`/`snoc`/`cnoc`) and display `mmrt` unvoted. The audit also found the board `rpm.img` BIMC table has levels 8 = 1,555,200 kHz and 9 = 1,804,800 kHz with an `INT_MAX` sentinel, and SM-T505N's LPDDR4X (supported-hw `0x80`) qualifies for level 9; the boot ran 127.7 s at 1805 MHz through GPU selftests and SHA-verified firmware reads, so 1804 MHz itself is not implicated. Do not run scaling-only `gta4l-ddr-max=2`; a safe DDR test must first handoff-vote all listed clocks (`INT_MAX`/enable, active and sleep) and abort if a critical vote fails, then enable scaling. gpu178 instead tests the safe priority target: `gta4l-nm-ubwc=1` on the gpu174 745 MHz baseline, because the `uM` census reports 1,195/1,162 MiB (92–95%) of render-target allocation bytes qualify for lossless UBWC 1.0.
+
+#### gpu178, UBWC 1.0 on the 745 MHz baseline [H]
+
+The boot used the gpu177 kernel binary (`cecbe69`, input `9f690d52`, patched `8fb77198`), bundle a3d64 and gpu174's command line (745 MHz default, no DDR vote) plus `gta4l-nm-ubwc=1` (payload `2650fd01`, BOOT `05405072`, 1,012 effective argument bytes). All 18 gates passed, BOOT readback and protected checks matched; p69 changed from `e9dfc0ed` to `7dae60fb`. The SM-T505N reached Apple USB at 189 s and returned to TWRP at 766 s. Generation 411 had all 22 loops with zero missing or torn blocks (decoded log SHA-256 prefix `e04791e20130cc08`).
+
+Loops 8–21 measured 744.994–745.004 MHz with no thermal cap (peak 54.4 °C), fault, rejection, recovery or timeout. All 5,621 flips used exact fences with `back_reuse=0`, `gpu_timeouts=0`, `latch_timeouts=0` and `fails=0`. The bounded audit's fifth summary covered 1,280 frames with `black returns=0`, `flip_frames=106`, `flip_tiles=210`, `same_surface=1`; `fa=0/0/0` from loop 6 through loop 21. UBWC applied without refusal (`ubwc1 n100 124x204 f80`, no VM faults); the `uM` census reported `q1156/0 r37/1/0/0/1/0/53/0`.
+
+| Loops 8–21 | gpu174 | gpu178 (UBWC) | Δ |
+| --- | ---: | ---: | ---: |
+| Swipe rate | 41.25 FPS | 40.62 FPS | −0.63 FPS |
+| One-refresh share | 58.96% | 58.91% | −0.05 pp |
+| Flip gap over 34 ms | 5.80% | 6.46% | +0.66 pp |
+| Flip gap p95 | 34.71 ms | 35.55 ms | +0.83 ms |
+| Compositor GPU job | 10.90 ms | 10.30 ms | −0.60 ms |
+| Motion WS job | 14.46 ms | 13.77 ms | −0.69 ms |
+| Motion kernel job | 3.94 ms | 3.88 ms | −0.05 ms |
+| Input p95 | 240.29 ms | 239.19 ms | −1.10 ms |
+| First response | 173.90 ms | 176.71 ms | +2.81 ms |
+| Commit wall mean / median | 7.14 / 7.07 ms | 7.20 / 7.13 ms | +0.06 ms |
+| Missed refreshes on GPU fence | 392 | 395 | +3 |
+
+Per-gesture medians over loops 8–21:
+
+| Gesture | gpu174 FPS | gpu178 FPS | gpu178 WS / kernel job |
+| --- | ---: | ---: | ---: |
+| Widgets | 38.82 | 33.75 | 19.33 / 4.48 ms |
+| Back | 44.00 | 45.76 | 14.45 / 3.41 ms |
+| Search | 39.23 | 39.23 | 14.95 / 4.93 ms |
+| Home | 41.51 | 40.80 | 9.25 / 3.19 ms |
+
+Home's tiny-redraw share was 57.1% on gpu178 versus 71.4% on gpu174. The final `bs` line was `a2473/705/119 s99 e1152 c1210/2 k595 r26/3003 l133/629`, against gpu174's `a2703/731/124 s104 e1121 c1179/1 k613 r25/2884 l131/63`.
+
+Replay:
+
+```sh
+python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu174/log.log" --test "745:$LOGS/gpu178/log.log"
+```
+
+**Reading.** UBWC 1.0 ran cleanly on 745 MHz and cut the compositor GPU job by 0.60 ms and motion WS job by 0.69 ms (Search −0.55 ms, Home −0.63 ms, Widgets −0.22 ms), with zero faults or audit signals. Aggregate FPS was 0.63 FPS lower in this run (below the 1.5 FPS isolation threshold) and Widgets' FPS fell with a changed workload, while commit wall rose 0.06 ms; UBWC is a safe opt-in candidate but not a demonstrated FPS win. Next, gpu179 isolates `gta4l-nm-occlude=0` on the gpu174 baseline to test the ~2.5 ms CPU occlusion cost identified by the audit.
