@@ -12728,7 +12728,7 @@ index 1ea6563..c64d897 100644
      test_auto_segmentation_and_state_restore(split_rd);
      test_unsplittable_pass_strict_error();
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index a2e0ced..4d2a2ca 100644
+index a2e0ced..7bcaf6d 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -155,11 +155,13 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
@@ -13673,14 +13673,14 @@ index a2e0ced..4d2a2ca 100644
 +    (void)dev;
 +#endif
 +}
-+// gta4l-nm-occlude=1 (default 0): hidden-draw elimination window summary ("oc") every 10 s.
++// Hidden-draw elimination (on unless gta4l-nm-occlude=0) window summary ("oc") every 10 s, with gta4l-nm-timing=.
 +static void nm_v2_occlude_tick(NmV2Device *dev) {
 +#if !TARGET_OS_OSX && !defined(NM_V2_HOST_TEST)
 +    static const bool sOn = []() {
 +        char args[1024] = {};
 +        size_t len = sizeof args - 1u;
 +        return sysctlbyname("kern.bootargs", args, &len, nullptr, 0) == 0 &&
-+               nm_v2_bootargs_has_token(args, "gta4l-nm-occlude=1");
++               !nm_v2_bootargs_has_token(args, "gta4l-nm-occlude=0") && strstr(args, "gta4l-nm-timing=") != nullptr;
 +    }();
 +    if (!sOn || !dev) return;
 +    // Every 10 s take the window's "oc ...\noq ...\nof ...\noa ..." and send it one line per call, at least 150 ms apart,
@@ -18954,10 +18954,10 @@ index 1e3beb4..fd5c9b9 100644
 +}
 diff --git a/rust/metal-plan/src/draw_occlude.rs b/rust/metal-plan/src/draw_occlude.rs
 new file mode 100644
-index 0000000..0bb6655
+index 0000000..d0469d0
 --- /dev/null
 +++ b/rust/metal-plan/src/draw_occlude.rs
-@@ -0,0 +1,2459 @@
+@@ -0,0 +1,2478 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +//! Hidden-draw elimination (`gta4l-nm-occlude=1`, default off).
 +//!
@@ -19049,7 +19049,9 @@ index 0000000..0bb6655
 +    /// Ineligible passes by reason (`PASS_*`).
 +    pub pass_why: [u64; PASS_WHY_N],
 +    /// Alias-refused passes by where the reference sits (bit `ALIAS_*` of `AliasHit::kinds`) and how it matched
-+    /// (bit of `AliasHit::how`), and those whose matching reference may write.
++    /// (bit of `AliasHit::how`: [0] same token, [1] overlapping range, [3] same backing with an unknown range), and
++    /// those whose matching reference may write. [2] counts passes analysed although they reference other resources
++    /// of the target's backing at disjoint ranges.
 +    pub alias_kind: [u64; 8],
 +    pub alias_how: [u64; 4],
 +    pub alias_write: u64,
@@ -19112,6 +19114,8 @@ index 0000000..0bb6655
 +pub const ALIAS_BACKING_OVERLAP: u8 = 1 << 1;
 +pub const ALIAS_BACKING_DISJOINT: u8 = 1 << 2;
 +pub const ALIAS_BACKING_UNKNOWN: u8 = 1 << 3;
++/// Matches that make a pass skip (`ALIAS_BACKING_DISJOINT` alone does not).
++pub const ALIAS_BLOCKING: u8 = ALIAS_SAME_TOKEN | ALIAS_BACKING_OVERLAP | ALIAS_BACKING_UNKNOWN;
 +
 +/// What made a pass alias its colour target.
 +#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -19163,8 +19167,9 @@ index 0000000..0bb6655
 +
 +/// Fourth summary line `oa`: ineligible passes by reason (`PASS_*` order, from 1), then the alias-refused passes by
 +/// reference kind (u useResource, p bindless pool, r bindless reference, U useResource op, b UBO/constants, v vertex,
-+/// i index/indirect), by match (t same token, o/d/k same backing with overlapping/disjoint/unknown ranges) and w with
-+/// a possibly writing reference.
++/// i index/indirect), by match (t same token, o overlapping range, k same backing with an unknown range) and w with a
++/// possibly writing reference; d counts passes analysed although they reference other resources of the target's
++/// backing at disjoint ranges.
 +pub fn format_occlude_alias(s: &OccludeStats) -> String {
 +    let why = s.pass_why[1..].iter().map(u64::to_string).collect::<Vec<_>>().join("/");
 +    let k = &s.alias_kind;
@@ -20031,14 +20036,20 @@ index 0000000..0bb6655
 +        let mut alias = AliasHit::default();
 +        if let (PASS_OK, Some(d)) = (why, desc) {
 +            let target = d.color_attachments[0].texture;
-+            if let Some(hit) = pass_references(&ops[body.clone()], arenas, pass_use_resources.get(&pass_id), host, target) {
++            let hit = pass_references(&ops[body.clone()], arenas, pass_use_resources.get(&pass_id), host, target);
++            if hit.how & ALIAS_BLOCKING == 0 && hit.how & ALIAS_BACKING_DISJOINT != 0 {
++                // Only other resources of the target's heap, at disjoint ranges: analysed (counted in `d`).
++                stats.alias_how[2] += 1;
++                alias = hit;
++            }
++            if hit.how & ALIAS_BLOCKING != 0 {
 +                stats.passes_alias += 1;
 +                for b in 0..8 {
 +                    if hit.kinds & (1 << b) != 0 {
 +                        stats.alias_kind[b] += 1;
 +                    }
 +                }
-+                for b in 0..4 {
++                for b in [0usize, 1, 3] {
 +                    if hit.how & (1 << b) != 0 {
 +                        stats.alias_how[b] += 1;
 +                    }
@@ -20207,32 +20218,35 @@ index 0000000..0bb6655
 +    )
 +}
 +
-+/// `Some` when any resource the pass body binds, or the pass declares with `useResource`, is the colour target or
-+/// shares its backing: where every such reference sits and how it matched (the whole body is scanned, for telemetry).
++/// What the pass body binds, or the pass declares with `useResource`, that may alias the colour target: where every
++/// such reference sits and how it matched (the whole body is scanned, for telemetry). The pass must be skipped when
++/// `how & ALIAS_BLOCKING != 0`: the target's own token, a GPU range overlapping the target's (any backing), or the
++/// target's backing with a range that is not known. Another resource of the same backing (heap) whose range is
++/// known to be disjoint only sets `ALIAS_BACKING_DISJOINT`: it cannot read the target's pixels.
 +fn pass_references(
 +    body: &[PlannedOp],
 +    arenas: &crate::batch_builder::PlanArenas,
 +    used: Option<&Vec<(NmResourceToken, u32)>>,
 +    host: &dyn PassReuseHost,
 +    target: NmResourceToken,
-+) -> Option<AliasHit> {
++) -> AliasHit {
 +    let tkey = host.backing_key(target);
 +    let trange = host.gpu_range(target);
 +    let mut out = AliasHit::default();
 +    // The match kind of `t` against the target (0: none).
 +    let how = |t: NmResourceToken| -> u8 {
 +        if t.id == 0 {
-+            0
-+        } else if t.id == target.id {
-+            ALIAS_SAME_TOKEN
-+        } else if tkey.is_some() && host.backing_key(t) == tkey {
-+            match (trange, host.gpu_range(t)) {
-+                (Some((a0, a1)), Some((b0, b1))) if a0 < b1 && b0 < a1 => ALIAS_BACKING_OVERLAP,
-+                (Some(_), Some(_)) => ALIAS_BACKING_DISJOINT,
-+                _ => ALIAS_BACKING_UNKNOWN,
-+            }
-+        } else {
-+            0
++            return 0;
++        }
++        if t.id == target.id {
++            return ALIAS_SAME_TOKEN;
++        }
++        let same_backing = tkey.is_some() && host.backing_key(t) == tkey;
++        match (trange, host.gpu_range(t)) {
++            (Some((a0, a1)), Some((b0, b1))) if a0 < b1 && b0 < a1 => ALIAS_BACKING_OVERLAP,
++            (Some(_), Some(_)) if same_backing => ALIAS_BACKING_DISJOINT,
++            _ if same_backing => ALIAS_BACKING_UNKNOWN,
++            _ => 0,
 +        }
 +    };
 +    let mut note = |kind: u8, t: NmResourceToken, access: u32| {
@@ -20282,7 +20296,7 @@ index 0000000..0bb6655
 +            _ => {}
 +        }
 +    }
-+    (out.kinds != 0).then_some(out)
++    out
 +}
 +
 +fn occl_side_free(o: &PipelineOccl) -> bool {
@@ -21365,7 +21379,7 @@ index 0000000..0bb6655
 +        );
 +        assert_eq!((st.passes_alias, st.pass_why[PASS_ALIAS as usize], st.alias_kind[2], st.alias_how[0]), (1, 1, 1, 1));
 +        assert_eq!(st.alias_write, 0);
-+        // Another texture of the same heap: disjoint ranges still refuse (only reported), unknown ranges too.
++        // Another texture of the same heap at a disjoint range (gpu142: every alias skip): analysed, counted in `d`.
 +        let other = tok(77, ResourceKind::Texture2D);
 +        let mut h = host();
 +        h.backing.insert(RT, 500);
@@ -21373,15 +21387,20 @@ index 0000000..0bb6655
 +        h.ranges.insert(RT, (0x10000, 0x20000));
 +        h.ranges.insert(77, (0x20000, 0x30000));
 +        let (n, st, tr) = run_traced(&mut plan_with_ref(other), &h);
-+        assert_eq!(n, 0);
-+        assert_eq!(tr.passes[0].alias.how, ALIAS_BACKING_DISJOINT);
-+        assert_eq!(st.alias_how, [0, 0, 1, 0]);
++        assert_eq!(n, 3);
++        assert_eq!((tr.passes[0].why, tr.passes[0].alias.how), (PASS_OK, ALIAS_BACKING_DISJOINT));
++        assert_eq!((st.passes_alias, st.alias_how), (0, [0, 0, 1, 0]));
++        // Overlapping ranges refuse, also through another backing; so does the same backing with an unknown range.
 +        h.ranges.insert(77, (0x18000, 0x30000));
-+        let (_, st, _) = run_traced(&mut plan_with_ref(other), &h);
-+        assert_eq!(st.alias_how, [0, 1, 0, 0]);
++        let (n, st, _) = run_traced(&mut plan_with_ref(other), &h);
++        assert_eq!((n, st.passes_alias, st.alias_how), (0, 1, [0, 1, 0, 0]));
++        h.backing.insert(77, 501);
++        let (n, st, _) = run_traced(&mut plan_with_ref(other), &h);
++        assert_eq!((n, st.alias_how), (0, [0, 1, 0, 0]));
++        h.backing.insert(77, 500);
 +        h.ranges.remove(&77);
-+        let (_, st, _) = run_traced(&mut plan_with_ref(other), &h);
-+        assert_eq!(st.alias_how, [0, 0, 0, 1]);
++        let (n, st, _) = run_traced(&mut plan_with_ref(other), &h);
++        assert_eq!((n, st.alias_how), (0, [0, 0, 0, 1]));
 +        assert_eq!(
 +            format_occlude_alias(&st),
 +            "oa e0/0/0/0/0/0/0/1 u0 p0 r1 U0 b0 v0 i0 t0 o0 d0 k1 w0"
@@ -23942,7 +23961,7 @@ index 0000000..feb6829
 +    }
 +}
 diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
-index 662199a..51770da 100644
+index 662199a..52e5d62 100644
 --- a/rust/native-metal-v2-ffi/src/lib.rs
 +++ b/rust/native-metal-v2-ffi/src/lib.rs
 @@ -214,6 +214,50 @@ struct NmPm4SegmentedResult {
@@ -32943,8 +32962,8 @@ index 662199a..51770da 100644
 -                ImageLayout::Tiled6_3 as u16,
 +                PixelFormat::R8Unorm as u16,
 +                ImageLayout::Linear as u16,
-                 64,
 +                64,
+                 64,
 +                64,
 +                nv12_base as u64,
                  1,
@@ -33414,12 +33433,14 @@ index 662199a..51770da 100644
 -                v1.token_generation,
 -                v1.token_kind,
 -                v1.token_flags,
+-                0,
 +            nm_v2_batch_dispatch_compute_ex(
 +                batch,
 +                1,
 +                1,
 +                1,
-+                64,
+                 64,
+-                0xCAFEBABE,
 +                1,
 +                1,
 +                ref_ids.as_ptr(),
@@ -33430,9 +33451,7 @@ index 662199a..51770da 100644
 +                ref_writes.as_ptr(),
 +                2,
 +                core::ptr::null(),
-                 0,
--                64,
--                0xCAFEBABE,
++                0,
              ),
              NM_V2_OK
          );
@@ -34052,13 +34071,24 @@ index 662199a..51770da 100644
 +                retry_bo.token_generation,
 +                retry_bo.token_kind,
 +                retry_bo.token_flags,
-+            ),
-+            NM_V2_OK
-+        );
+             ),
+             NM_V2_OK
+         );
+-        let mut cs_shader = NmV2ResourceInfo::default();
 +        let mut retry_status = 99u32;
-+        assert_eq!(
+         assert_eq!(
+-            nm_v2_resource_alloc(
 +            nm_v2_resource_destroy_ex(
-+                dev,
+                 dev,
+-                ResourceKind::ShaderBinary as u16,
+-                4096,
+-                4096,
+-                PixelFormat::None as u16,
+-                4096,
+-                1,
+-                4096,
+-                0,
+-                &mut cs_shader,
 +                retry_bo.token_id,
 +                retry_bo.token_generation,
 +                retry_bo.token_kind,
@@ -34067,43 +34097,14 @@ index 662199a..51770da 100644
              ),
              NM_V2_OK
          );
--        let mut cs_shader = NmV2ResourceInfo::default();
 +        assert_eq!(retry_status, NM_V2_DESTROY_FREED);
-+
+ 
+-        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+-        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
 +        // 4. P1 #4: Address-space generation bump between submit and wait MUST NOT strand
 +        //    older-generation leases or pending_ex_roots, and stale-generation view creation fails.
 +        let mut gen_root = NmV2ResourceInfo::default();
 +        let mut gen_mask = 0u32;
-         assert_eq!(
--            nm_v2_resource_alloc(
-+            nm_v2_resource_alloc_ex(
-                 dev,
--                ResourceKind::ShaderBinary as u16,
--                4096,
-+                ResourceKind::ExternalIoSurface as u16,
-                 4096,
--                PixelFormat::None as u16,
-                 4096,
-+                PixelFormat::Bgra8Unorm as u16,
-+                ImageLayout::Linear as u16,
-+                32,
-+                32,
-+                128,
-+                host_addr,
-                 1,
--                4096,
--                0,
--                &mut cs_shader,
-+                &mut gen_mask,
-+                &mut gen_root,
-             ),
-             NM_V2_OK
-         );
--
--        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
--        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
-+        let mut b2: *mut NmV2CommandBatch = core::ptr::null_mut();
-+        assert_eq!(nm_v2_batch_create(dev, &mut b2), NM_V2_OK);
          assert_eq!(
 -            nm_v2_batch_bind_compute_pipeline(
 -                batch,
@@ -34114,19 +34115,22 @@ index 662199a..51770da 100644
 -                0,
 -                4,
 -                4,
-+            nm_v2_batch_blit_copy_buffer(
-+                b2,
-+                gen_root.token_id,
-+                gen_root.token_generation,
-+                gen_root.token_kind,
-+                gen_root.token_flags,
-                 0,
-+                dst.token_id,
-+                dst.token_generation,
-+                dst.token_kind,
-+                dst.token_flags,
-                 0,
+-                0,
+-                0,
++            nm_v2_resource_alloc_ex(
++                dev,
++                ResourceKind::ExternalIoSurface as u16,
++                4096,
++                4096,
++                PixelFormat::Bgra8Unorm as u16,
++                ImageLayout::Linear as u16,
++                32,
++                32,
 +                128,
++                host_addr,
++                1,
++                &mut gen_mask,
++                &mut gen_root,
              ),
              NM_V2_OK
          );
@@ -34139,28 +34143,17 @@ index 662199a..51770da 100644
 -        let bound_offs = [64u64, 0u64];
 -        let bound_slots = [0u32, 1u32];
 -
-+        let mut fence2 = 0u64;
-+        assert_eq!(nm_v2_batch_commit(dev, b2, &mut fence2), NM_V2_OK);
-+        nm_v2_batch_destroy(b2);
-+        // Simulate a GPU fault bumping address_space_generation before wait completes!
-+        {
-+            let d = unsafe { &*dev };
-+            let mut g = d.inner.lock().unwrap();
-+            g.backend.transport_mut().faults += 1;
-+            assert!(g.backend.poll_status().is_err());
-+        }
-+        // Creating a view over a stale-generation parent MUST fail with NM_V2_ERR_FAULT!
-+        let mut stale_view = NmV2ResourceInfo::default();
++        let mut b2: *mut NmV2CommandBatch = core::ptr::null_mut();
++        assert_eq!(nm_v2_batch_create(dev, &mut b2), NM_V2_OK);
          assert_eq!(
 -            nm_v2_batch_set_compute_bindless_at(
 -                batch,
-+            nm_v2_resource_create_view(
-+                dev,
++            nm_v2_batch_blit_copy_buffer(
++                b2,
 +                gen_root.token_id,
 +                gen_root.token_generation,
 +                gen_root.token_kind,
 +                gen_root.token_flags,
-+                ResourceKind::ExternalIoSurface as u16,
                  0,
 -                desc_arena.token_id,
 -                desc_arena.token_generation,
@@ -34174,17 +34167,27 @@ index 662199a..51770da 100644
 -                ref_flags.as_ptr(),
 -                ref_writes.as_ptr(),
 -                2,
-+                4096,
-+                PixelFormat::Bgra8Unorm as u16,
-+                32,
-+                32,
++                dst.token_id,
++                dst.token_generation,
++                dst.token_kind,
++                dst.token_flags,
++                0,
 +                128,
-+                &mut stale_view,
              ),
--            NM_V2_OK
-+            NM_V2_ERR_FAULT
+             NM_V2_OK
          );
-+        let mut g_status = 99u32;
++        let mut fence2 = 0u64;
++        assert_eq!(nm_v2_batch_commit(dev, b2, &mut fence2), NM_V2_OK);
++        nm_v2_batch_destroy(b2);
++        // Simulate a GPU fault bumping address_space_generation before wait completes!
++        {
++            let d = unsafe { &*dev };
++            let mut g = d.inner.lock().unwrap();
++            g.backend.transport_mut().faults += 1;
++            assert!(g.backend.poll_status().is_err());
++        }
++        // Creating a view over a stale-generation parent MUST fail with NM_V2_ERR_FAULT!
++        let mut stale_view = NmV2ResourceInfo::default();
          assert_eq!(
 -            nm_v2_batch_dispatch_compute_ex(
 -                batch,
@@ -34202,21 +34205,25 @@ index 662199a..51770da 100644
 -                ref_writes.as_ptr(),
 -                2,
 -                core::ptr::null(),
--                0,
-+            nm_v2_resource_destroy_ex(
++            nm_v2_resource_create_view(
 +                dev,
 +                gen_root.token_id,
 +                gen_root.token_generation,
 +                gen_root.token_kind,
 +                gen_root.token_flags,
-+                &mut g_status,
++                ResourceKind::ExternalIoSurface as u16,
+                 0,
++                4096,
++                PixelFormat::Bgra8Unorm as u16,
++                32,
++                32,
++                128,
++                &mut stale_view,
              ),
-             NM_V2_OK
+-            NM_V2_OK
++            NM_V2_ERR_FAULT
          );
-+        assert_eq!(g_status, NM_V2_DESTROY_PENDING);
-+        // Waiting for fence2 after generation bump still retires gen-1 lease & frees BO!
-+        assert_eq!(nm_v2_wait_fence(dev, fence2, 1_000_000_000), NM_V2_OK);
-+        g_status = 99u32;
++        let mut g_status = 99u32;
          assert_eq!(
 -            nm_v2_batch_dispatch_compute_indirect_ex2(
 -                batch,
@@ -34252,7 +34259,7 @@ index 662199a..51770da 100644
 +                &mut g_status,
              ),
              NM_V2_OK
--        );
+         );
 -
 -        let mut fence = 0u64;
 -        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
@@ -34281,7 +34288,11 @@ index 662199a..51770da 100644
 -        }
 -
 -        // Verify tiny (<16 KiB) explicit bindless slice is rejected cleanly.
--        assert_eq!(
++        assert_eq!(g_status, NM_V2_DESTROY_PENDING);
++        // Waiting for fence2 after generation bump still retires gen-1 lease & frees BO!
++        assert_eq!(nm_v2_wait_fence(dev, fence2, 1_000_000_000), NM_V2_OK);
++        g_status = 99u32;
+         assert_eq!(
 -            nm_v2_batch_set_compute_bindless_at(
 -                batch,
 -                0,
@@ -34297,9 +34308,17 @@ index 662199a..51770da 100644
 -                core::ptr::null(),
 -                core::ptr::null(),
 -                0,
--            ),
++            nm_v2_resource_destroy_ex(
++                dev,
++                gen_root.token_id,
++                gen_root.token_generation,
++                gen_root.token_kind,
++                gen_root.token_flags,
++                &mut g_status,
+             ),
 -            NM_V2_ERR_PLAN
--        );
++            NM_V2_OK
+         );
 -
 -        // Verify P0 pre-submit inflight validation: filling all 256 inflight slots rejects the
 -        // 257th commit BEFORE issuing any untracked kernel fence (out_fence stays 0!).
@@ -34337,7 +34356,6 @@ index 662199a..51770da 100644
 -        let _ = nm_v2_resource_destroy(dev, ssbo.token_id, ssbo.token_generation, ssbo.token_kind, ssbo.token_flags);
 -        let _ = nm_v2_resource_destroy(dev, data_arena.token_id, data_arena.token_generation, data_arena.token_kind, data_arena.token_flags);
 -        let _ = nm_v2_resource_destroy(dev, desc_arena.token_id, desc_arena.token_generation, desc_arena.token_kind, desc_arena.token_flags);
-+        );
 +        assert_eq!(g_status, NM_V2_DESTROY_FREED);
 +
 +        let _ = nm_v2_resource_destroy(dev, dst.token_id, dst.token_generation, dst.token_kind, dst.token_flags);
@@ -35928,10 +35946,11 @@ index 662199a..51770da 100644
          assert_eq!(
              nm_v2_resource_alloc(
                  dev,
-@@ -17520,3552 +21338,4007 @@ mod tests {
+@@ -17519,3553 +21337,4017 @@ mod tests {
+                 1,
                  4096,
                  0,
-                 &mut fs,
+-                &mut fs,
 -            ),
 -            NM_V2_OK
 -        );
@@ -36034,6 +36053,7 @@ index 662199a..51770da 100644
 -        );
 -        assert_eq!(
 -            nm_v2_batch_set_stencil_store_action(batch, StoreAction::Store as u32),
++                &mut fs,
 +            ),
              NM_V2_OK
          );
@@ -37963,20 +37983,32 @@ index 662199a..51770da 100644
 -            binning_vfd_attr_count: 0, binning_vfd_dst_regid: core::ptr::null(),
 -            binning_vs_id: 0, binning_vs_gen: 0, binning_vs_kind: 0, binning_vs_flags: 0,
 -            binning_sds_bo_id: 0, binning_sds_bo_gen: 0, binning_sds_bo_kind: 0, binning_sds_bo_flags: 0,
--        };
--        assert_eq!(nm_v2_batch_commit_draw_bundle(b_bundled, &bundle), NM_V2_OK);
--        assert_eq!(nm_v2_batch_end_render_pass(b_bundled), NM_V2_OK);
--
--        // 4. Freeze both plans & verify EXACT byte-identical CommandBatch (ignoring batch_id)!
 +        let tok = NmResourceToken {
 +            id: info.token_id,
 +            generation: info.token_generation,
 +            kind: info.token_kind,
 +            flags: info.token_flags,
-+        };
+         };
+-        assert_eq!(nm_v2_batch_commit_draw_bundle(b_bundled, &bundle), NM_V2_OK);
+-        assert_eq!(nm_v2_batch_end_render_pass(b_bundled), NM_V2_OK);
++        {
++            let d = unsafe { &*dev };
++            let mut g = d.inner.lock().unwrap();
++            g.lrz_scratch_bo = Some((1, tok, info.gpu_va, 4096));
++            g.lrz_last_used = Some(std::time::Instant::now());
++            g.lrz_commit_pins = 1;
++        }
+ 
+-        // 4. Freeze both plans & verify EXACT byte-identical CommandBatch (ignoring batch_id)!
++        // 1. While lrz_commit_pins == 1, purge_pools AND 0ms sweep MUST NOT free lrz_scratch_bo,
++        //    and sweep must report non-zero retry_ms so the ObjC timer re-arms.
++        assert_eq!(nm_v2_device_purge_pools(dev), NM_V2_OK);
++        let mut retry_ms = 0u64;
++        assert_eq!(nm_v2_device_sweep_idle_pools(dev, 0, &mut retry_ms), NM_V2_OK);
++        assert!(retry_ms >= 100, "expected retry_ms >= 100 while pin held, got {}", retry_ms);
          {
              let d = unsafe { &*dev };
--            let g = d.inner.lock().unwrap();
+             let g = d.inner.lock().unwrap();
 -            let as_gen = g.backend.address_space_generation();
 -            let mut p_a = unsafe { &*b_unbundled }.plan.lock().unwrap();
 -            let mut p_b = unsafe { &*b_bundled }.plan.lock().unwrap();
@@ -37993,10 +38025,7 @@ index 662199a..51770da 100644
 -                &frozen_b.batch_bytes[48..],
 -                "nm_v2_batch_commit_draw_bundle MUST produce byte-identical CommandBatch!"
 -            );
-+            let mut g = d.inner.lock().unwrap();
-+            g.lrz_scratch_bo = Some((1, tok, info.gpu_va, 4096));
-+            g.lrz_last_used = Some(std::time::Instant::now());
-+            g.lrz_commit_pins = 1;
++            assert!(g.lrz_scratch_bo.is_some(), "pinned LRZ BO must survive purge & sweep");
          }
  
 -        // 5b. #912 P1-5: Verify transactional rollback on mid-bundle error leaves ops & leases untouched!
@@ -38024,12 +38053,15 @@ index 662199a..51770da 100644
 -        assert_eq!(nm_v2_batch_commit_draw_bundle(b_tx, &bad_bundle), NM_V2_ERR_PLAN);
 -        // Batch MUST only contain BeginPass (zero partial BindPipeline/Viewport/Bindless0 ops or leases)!
 -        assert_eq!(nm_v2_batch_end_render_pass(b_tx), NM_V2_OK);
-+        // 1. While lrz_commit_pins == 1, purge_pools AND 0ms sweep MUST NOT free lrz_scratch_bo,
-+        //    and sweep must report non-zero retry_ms so the ObjC timer re-arms.
-+        assert_eq!(nm_v2_device_purge_pools(dev), NM_V2_OK);
-+        let mut retry_ms = 0u64;
-+        assert_eq!(nm_v2_device_sweep_idle_pools(dev, 0, &mut retry_ms), NM_V2_OK);
-+        assert!(retry_ms >= 100, "expected retry_ms >= 100 while pin held, got {}", retry_ms);
++        // 2. Release pin: 3000ms sweep sees unexpired LRZ BO -> retains it and reports retry_ms > 0.
++        {
++            let d = unsafe { &*dev };
++            let mut g = d.inner.lock().unwrap();
++            g.lrz_commit_pins = 0;
++        }
++        retry_ms = 0;
++        assert_eq!(nm_v2_device_sweep_idle_pools(dev, 3000, &mut retry_ms), NM_V2_OK);
++        assert!(retry_ms >= 100, "expected retry_ms > 0 for unexpired LRZ BO");
          {
              let d = unsafe { &*dev };
              let g = d.inner.lock().unwrap();
@@ -38038,7 +38070,7 @@ index 662199a..51770da 100644
 -            let mut c_tx = CacheOwnershipTracker::default();
 -            let f_tx = plan_tx.freeze_to_batch_inprocess(&g.registry, &mut c_tx, g.backend.address_space_generation()).unwrap();
 -            assert_eq!(f_tx.leases.len(), 1, "rollback MUST drop vs/fs/sds/pool/ubo leases added before mid-bundle error");
-+            assert!(g.lrz_scratch_bo.is_some(), "pinned LRZ BO must survive purge & sweep");
++            assert!(g.lrz_scratch_bo.is_some());
          }
 -        nm_v2_batch_destroy(b_tx);
  
@@ -38049,12 +38081,40 @@ index 662199a..51770da 100644
 -        assert_eq!(nm_v2_batch_commit_draw_bundle(b_commit, &bundle), NM_V2_OK);
 -        assert_eq!(nm_v2_batch_end_render_pass(b_commit), NM_V2_OK);
 -        let mut fence = 0u64;
-+        // 2. Release pin: 3000ms sweep sees unexpired LRZ BO -> retains it and reports retry_ms > 0.
++        // 3. Immediate 0ms sweep honors Duration::ZERO -> frees unpinned LRZ BO and reports retry_ms == 0.
++        retry_ms = 999;
++        assert_eq!(nm_v2_device_sweep_idle_pools(dev, 0, &mut retry_ms), NM_V2_OK);
++        assert_eq!(retry_ms, 0);
++        {
++            let d = unsafe { &*dev };
++            let g = d.inner.lock().unwrap();
++            assert!(g.lrz_scratch_bo.is_none());
++        }
++
++        // 4. Simulate as_gen bump replacing lrz_scratch_bo while a Phase-2 commit pin is active:
++        //    retry_pending_bo_frees() MUST NOT free the pinned old LRZ BO prematurely; freeing
++        //    only occurs once lrz_commit_pins drops to 0.
++        let mut info2 = NmV2ResourceInfo::default();
++        assert_eq!(
++            nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut info2),
++            NM_V2_OK
++        );
++        let old_lrz_tok = NmResourceToken {
++            id: info2.token_id,
++            generation: info2.token_generation,
++            kind: info2.token_kind,
++            flags: info2.token_flags,
++        };
          {
              let d = unsafe { &*dev };
              let mut g = d.inner.lock().unwrap();
 -            g.backend.transport_mut().auto_retire_status_page = false;
-+            g.lrz_commit_pins = 0;
++            g.lrz_commit_pins = 1;
++            g.queue_lrz_bo_free(old_lrz_tok);
++            g.retry_pending_bo_frees();
++            g.drain_pending_lrz_bo_frees();
++            assert_eq!(g.pending_lrz_bo_frees.len(), 1, "pinned old LRZ BO must remain deferred");
++            assert!(g.backend.bo_descriptor(old_lrz_tok).is_some(), "pinned old LRZ BO must stay mapped");
          }
 -        assert_eq!(nm_v2_batch_commit(dev, b_commit, &mut fence), NM_V2_OK);
 -        nm_v2_batch_destroy(b_commit);
@@ -38063,7 +38123,156 @@ index 662199a..51770da 100644
 -        assert_eq!(reusable, 0, "in-flight RT must NOT be reusable while GPU lease is active");
 +        retry_ms = 0;
 +        assert_eq!(nm_v2_device_sweep_idle_pools(dev, 3000, &mut retry_ms), NM_V2_OK);
-+        assert!(retry_ms >= 100, "expected retry_ms > 0 for unexpired LRZ BO");
++        assert!(retry_ms >= 100, "pending_lrz_bo_frees must request sweep retry while pinned");
++        {
++            let d = unsafe { &*dev };
++            let mut g = d.inner.lock().unwrap();
++            g.lrz_commit_pins = 0;
++            g.drain_pending_lrz_bo_frees();
++            assert!(g.pending_lrz_bo_frees.is_empty(), "old LRZ BO must free once pin drops");
++            assert!(g.backend.bo_descriptor(old_lrz_tok).is_none());
++        }
++
++        nm_v2_device_destroy(dev);
++    }
++
++    #[test]
++    fn test_r14_draw_indexed_multi_wire_pool_and_last_use_fences() {
++        // 1. Verify `LastUseFences` inline fast-path + multi-domain overflow & retirement.
++        let mut luf = metal_plan::LastUseFences::default();
++        assert!(luf.is_empty());
++        let f_d1_5 = NmFenceToken::new(BackendKind::XnuAdreno as u32, 1, 1, 5);
++        let f_d1_9 = NmFenceToken::new(BackendKind::XnuAdreno as u32, 1, 1, 9);
++        let f_d2_3 = NmFenceToken::new(BackendKind::XnuAdreno as u32, 2, 1, 3);
++        let f_d3_7 = NmFenceToken::new(BackendKind::XnuAdreno as u32, 3, 1, 7);
++        luf.record(1, f_d1_5);
++        luf.record(1, f_d1_9);
++        let mut seen = Vec::new();
++        luf.for_each_fence(|f| seen.push((f.ctx_id, f.value)));
++        assert_eq!(seen, vec![(1, 9)]);
++        luf.record(2, f_d2_3);
++        luf.record(3, f_d3_7);
++        seen.clear();
++        luf.for_each_fence(|f| seen.push((f.ctx_id, f.value)));
++        seen.sort();
++        assert_eq!(seen, vec![(1, 9), (2, 3), (3, 7)]);
++        luf.retain_unreached(&NmFenceToken::new(BackendKind::XnuAdreno as u32, 1, 1, 10));
++        luf.retain_unreached(&NmFenceToken::new(BackendKind::XnuAdreno as u32, 2, 1, 3));
++        assert!(!luf.is_empty());
++        seen.clear();
++        luf.for_each_fence(|f| seen.push((f.ctx_id, f.value)));
++        assert_eq!(seen, vec![(3, 7)]);
++        luf.retain_unreached(&NmFenceToken::new(BackendKind::XnuAdreno as u32, 3, 1, 7));
++        assert!(luf.is_empty());
++
++        // 2. Verify `nm_v2_batch_draw_indexed_multi` produces a byte-identical CommandBatch
++        //    to N single `nm_v2_batch_commit_draw_bundle` calls, rejects invalid items without
++        //    partial mutation, and exercises `PrepareScratch` + `wire_buf_pool` reuse across commits.
++        let mut dev: *mut NmV2Device = core::ptr::null_mut();
++        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++        let mut rt = NmV2ResourceInfo::default();
++        assert_eq!(
++            nm_v2_resource_alloc(
++                dev,
++                ResourceKind::Texture2D as u16,
++                64 * 64 * 4,
++                4096,
++                PixelFormat::Bgra8Unorm as u16,
++                64,
++                64,
++                64 * 4,
++                0,
++                &mut rt
++            ),
++            NM_V2_OK
++        );
++        let mut rp = NmV2RenderPassDesc::default();
++        rp.render_width = 64;
++        rp.render_height = 64;
++        rp.color_count = 1;
++        rp.sample_count = 1;
++        rp.render_mode = RenderMode::Gmem as u32;
++        rp.colors[0].token_id = rt.token_id;
++        rp.colors[0].token_generation = rt.token_generation;
++        rp.colors[0].token_kind = rt.token_kind;
++        rp.colors[0].token_flags = rt.token_flags;
++        rp.colors[0].load_action = LoadAction::Clear as u32;
++        rp.colors[0].store_action = StoreAction::Store as u32;
++        let mut ib_info = NmV2ResourceInfo::default();
++        assert_eq!(
++            nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut ib_info),
++            NM_V2_OK
++        );
++
++        let items = [
++            NmV2DrawIndexedItem {
++                primitive_type: 3, // TriangleList
++                index_count: 6,
++                index_type: 0, // UInt16
++                instance_count: 1,
++                base_vertex: 0,
++                base_instance: 0,
++                prim_restart_flags: 0,
++                prim_restart_index: 0xFFFF,
++                index_buffer_offset: 0,
++                index_token_id: ib_info.token_id,
++                index_token_gen: ib_info.token_generation,
++                index_token_kind: ib_info.token_kind,
++                index_token_flags: ib_info.token_flags,
++            },
++            NmV2DrawIndexedItem {
++                primitive_type: 3,
++                index_count: 12,
++                index_type: 1, // UInt32
++                instance_count: 2,
++                base_vertex: 4,
++                base_instance: 1,
++                prim_restart_flags: 1,
++                prim_restart_index: 0xFFFF_FFFF,
++                index_buffer_offset: 64,
++                index_token_id: ib_info.token_id,
++                index_token_gen: ib_info.token_generation,
++                index_token_kind: ib_info.token_kind,
++                index_token_flags: ib_info.token_flags,
++            },
++        ];
++
++        // Batch A: two single draw bundles
++        let mut b_a: *mut NmV2CommandBatch = core::ptr::null_mut();
++        assert_eq!(nm_v2_batch_create(dev, &mut b_a), NM_V2_OK);
++        assert_eq!(nm_v2_batch_begin_render_pass(b_a, &rp), NM_V2_OK);
++        for it in &items {
++            let mut bnd: NmV2DrawBundle = unsafe { core::mem::zeroed() };
++            bnd.flags = NM_V2_DRAW_BUNDLE_DRAW_INDEXED;
++            bnd.draw_prim_type = it.primitive_type;
++            bnd.draw_count = it.index_count;
++            bnd.draw_index_type = it.index_type;
++            bnd.draw_instance_count = it.instance_count;
++            bnd.draw_vertex_offset = it.base_vertex;
++            bnd.draw_base_instance = it.base_instance;
++            bnd.draw_prim_restart_flags = it.prim_restart_flags;
++            bnd.draw_prim_restart_index = it.prim_restart_index;
++            bnd.draw_idx_offset = it.index_buffer_offset;
++            bnd.draw_idx_id = it.index_token_id;
++            bnd.draw_idx_gen = it.index_token_gen;
++            bnd.draw_idx_kind = it.index_token_kind;
++            bnd.draw_idx_flags = it.index_token_flags;
++            assert_eq!(nm_v2_batch_commit_draw_bundle(b_a, &bnd), NM_V2_OK);
++        }
++        assert_eq!(nm_v2_batch_end_render_pass(b_a), NM_V2_OK);
++        let mut fence_a = 0u64;
++        assert_eq!(nm_v2_batch_commit(dev, b_a, &mut fence_a), NM_V2_OK);
++        let mut bytes_a = vec![0u8; 65536];
++        let mut len_a = 0usize;
++        let mut gen_a = 0u64;
++        assert_eq!(
++            nm_v2_host_test_copy_last_frozen_batch(dev, bytes_a.as_mut_ptr(), bytes_a.len(), &mut len_a, &mut gen_a),
++            NM_V2_OK
++        );
++        bytes_a.truncate(len_a);
++        nm_v2_batch_destroy(b_a);
++
++        // Verify wire_buf_pool AND prepared_vecs_pool now hold 1 warm entry after commit A!
          {
              let d = unsafe { &*dev };
 -            let mut g = d.inner.lock().unwrap();
@@ -38075,36 +38284,98 @@ index 662199a..51770da 100644
 -                0,
 -                0,
 -            );
-+            let g = d.inner.lock().unwrap();
-+            assert!(g.lrz_scratch_bo.is_some());
++            let p = d.pools.lock().unwrap();
++            assert_eq!(p.wire_buf_pool.len(), 1, "commit must return wire buffer to pool");
++            assert_eq!(p.prepared_vecs_pool.len(), 1, "commit must return prepared_vecs to pool");
          }
 -        assert_eq!(nm_v2_resource_try_retire_for_reuse(dev, rt.token_id, rt.token_generation, rt.token_kind, rt.token_flags, &mut reusable), NM_V2_OK);
 -        assert_eq!(reusable, 1, "retired RT MUST become reusable in 0 kernel traps via status page");
--        assert_eq!(
++
++        // Batch B: single `nm_v2_batch_draw_indexed_multi` call (plus bad-item rejection check)
++        let mut b_b: *mut NmV2CommandBatch = core::ptr::null_mut();
++        assert_eq!(nm_v2_batch_create(dev, &mut b_b), NM_V2_OK);
++        assert_eq!(nm_v2_batch_begin_render_pass(b_b, &rp), NM_V2_OK);
++        let mut bad_items = items;
++        bad_items[1].index_token_id = 0;
+         assert_eq!(
 -            nm_v2_resource_reset_ubwc_flags(
 -                dev, rt.token_id, rt.token_generation, rt.token_kind, rt.token_flags,
 -                256, 256, PixelFormat::Bgra8Unorm as u16, 1, 256 * 4,
 -            ),
--            NM_V2_OK
--        );
++            unsafe { nm_v2_batch_draw_indexed_multi(b_b, bad_items.as_ptr(), bad_items.len() as u32) },
++            NM_V2_ERR_INVALID_ARG
++        );
++        assert_eq!(
++            unsafe { nm_v2_batch_draw_indexed_multi(b_b, items.as_ptr(), items.len() as u32) },
++            NM_V2_OK
++        );
++        assert_eq!(nm_v2_batch_end_render_pass(b_b), NM_V2_OK);
++        let mut fence_b = 0u64;
++        assert_eq!(nm_v2_batch_commit(dev, b_b, &mut fence_b), NM_V2_OK);
++        let mut bytes_b = vec![0u8; 65536];
++        let mut len_b = 0usize;
++        let mut gen_b = 0u64;
++        assert_eq!(
++            nm_v2_host_test_copy_last_frozen_batch(dev, bytes_b.as_mut_ptr(), bytes_b.len(), &mut len_b, &mut gen_b),
+             NM_V2_OK
+         );
++        bytes_b.truncate(len_b);
++        nm_v2_batch_destroy(b_b);
  
 -        nm_v2_batch_destroy(b_unbundled);
 -        nm_v2_batch_destroy(b_bundled);
 -        for r in [idx_bo, ubo_bo, vb_bo, pool_bo, sds_bo, fs, vs, rt] {
 -            assert_eq!(nm_v2_resource_destroy(dev, r.token_id, r.token_generation, r.token_kind, r.token_flags), NM_V2_OK);
-+        // 3. Immediate 0ms sweep honors Duration::ZERO -> frees unpinned LRZ BO and reports retry_ms == 0.
-+        retry_ms = 999;
-+        assert_eq!(nm_v2_device_sweep_idle_pools(dev, 0, &mut retry_ms), NM_V2_OK);
-+        assert_eq!(retry_ms, 0);
-+        {
-+            let d = unsafe { &*dev };
-+            let g = d.inner.lock().unwrap();
-+            assert!(g.lrz_scratch_bo.is_none());
-         }
--        nm_v2_device_destroy(dev);
--    }
--
--    #[test]
+-        }
++        // Zero out batch_id (bytes 40..48 of NmCommandBatchHeader) so CommandBatch payload/cmds compare byte-for-byte!
++        assert_eq!(bytes_a.len(), bytes_b.len());
++        let id_off = core::mem::offset_of!(native_metal_schema::NmCommandBatchHeader, batch_id);
++        bytes_a[id_off..id_off + 8].fill(0);
++        bytes_b[id_off..id_off + 8].fill(0);
++        assert_eq!(bytes_a, bytes_b, "nm_v2_batch_draw_indexed_multi MUST match N single draws byte-for-byte");
++
++        // A changing direct constant offset must emit a real UBO command
++        // before every draw. A bad second offset must leave no partial run.
++        let mut constants = NmV2ResourceInfo::default();
++        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16,
++            4096, 4096, 0, 4096, 1, 4096, 0, &mut constants), NM_V2_OK);
++        let uniform = NmV2ShaderUboBinding {
++            stage: 0, ubo_idx: 3, buf_id: constants.token_id, buf_gen: constants.token_generation,
++            buf_kind: constants.token_kind, buf_flags: constants.token_flags,
++            offset: 0, size_bytes: 4096, patch_id: 0, _pad: 0,
++        };
++        let offsets = [256u64, 4080u64];
++        let record = |many: bool| {
++            let mut cb = core::ptr::null_mut();
++            assert_eq!(nm_v2_batch_create(dev, &mut cb), NM_V2_OK);
++            assert_eq!(nm_v2_batch_begin_render_pass(cb, &rp), NM_V2_OK);
++            if many {
++                for invalid in [[256u64, 4096], [256, 3], [256, u64::MAX]] {
++                    assert_ne!(unsafe { nm_v2_batch_draw_indexed_multi_ubo(
++                        cb, items.as_ptr(), 2, &uniform, invalid.as_ptr()) }, NM_V2_OK);
++                }
++                assert_eq!(unsafe { nm_v2_batch_draw_indexed_multi_ubo(
++                    cb, items.as_ptr(), 2, &uniform, offsets.as_ptr()) }, NM_V2_OK);
++            } else {
++                for (it, off) in items.iter().zip(offsets) {
++                    assert_eq!(nm_v2_batch_set_shader_ubo(cb, 0, 3, uniform.buf_id, uniform.buf_gen,
++                        uniform.buf_kind, uniform.buf_flags, off, 4096-off), NM_V2_OK);
++                    assert_eq!(unsafe { nm_v2_batch_draw_indexed_multi(cb, it, 1) }, NM_V2_OK);
++                }
++            }
++            assert_eq!(nm_v2_batch_end_render_pass(cb), NM_V2_OK);
++            let mut fence = 0;
++            assert_eq!(nm_v2_batch_commit(dev, cb, &mut fence), NM_V2_OK);
++            let mut bytes = unsafe { &*dev }.inner.lock().unwrap().last_frozen_batch_bytes.clone();
++            bytes[id_off..id_off+8].fill(0);
++            nm_v2_batch_destroy(cb);
++            bytes
++        };
++        assert_eq!(record(false),record(true));
+         nm_v2_device_destroy(dev);
+     }
+ 
+     #[test]
 -    fn committed_plans_are_pooled_and_reused_by_the_next_command_buffer() {
 -        let mut dev: *mut NmV2Device = core::ptr::null_mut();
 -        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
@@ -38119,6 +38390,12 @@ index 662199a..51770da 100644
 -        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut vb), NM_V2_OK);
 -        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::DescriptorPool as u16, 8192, 4096, 0, 8192, 1, 8192, 0, &mut pool), NM_V2_OK);
 -        let pool_len = |dev: *mut NmV2Device| unsafe { &*dev }.pools.lock().unwrap().plan_pool.len();
++    fn test_r15_managed_nocopy_dcache_skip_compute_bundle_and_lease_pool() {
++        let mut mock = backend_xnu_adreno::transport::MockXnuTransport::default();
++        mock.reject_rw_coherent_map = true;
++        let backend = XnuAdrenoBackend::new(mock, 1).expect("connect mock backend");
++        let dev = device_create_with_backend(backend);
++        assert!(!dev.is_null());
  
 -        let encode = |batch: *mut NmV2CommandBatch| {
 -            let mut rp = NmV2RenderPassDesc::default();
@@ -38178,392 +38455,8 @@ index 662199a..51770da 100644
 -                assert_eq!(nm_v2_batch_draw_primitives(batch, PrimitiveType::TriangleStrip as u32, d * 4, 4, 1, 0), NM_V2_OK);
 -            }
 -            assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
-+        // 4. Simulate as_gen bump replacing lrz_scratch_bo while a Phase-2 commit pin is active:
-+        //    retry_pending_bo_frees() MUST NOT free the pinned old LRZ BO prematurely; freeing
-+        //    only occurs once lrz_commit_pins drops to 0.
-+        let mut info2 = NmV2ResourceInfo::default();
-+        assert_eq!(
-+            nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut info2),
-+            NM_V2_OK
-+        );
-+        let old_lrz_tok = NmResourceToken {
-+            id: info2.token_id,
-+            generation: info2.token_generation,
-+            kind: info2.token_kind,
-+            flags: info2.token_flags,
-         };
--        let freeze = |batch: *mut NmV2CommandBatch| -> Vec<u8> {
-+        {
-             let d = unsafe { &*dev };
--            let g = d.inner.lock().unwrap();
--            let mut p = unsafe { &*batch }.plan.lock().unwrap();
--            let plan = core::mem::replace(&mut *p, CommandPlan::new(0, BackendKind::XnuAdreno, 0, 0));
--            let mut cache = CacheOwnershipTracker::default();
--            plan.freeze_to_batch_inprocess(&g.registry, &mut cache, g.backend.address_space_generation())
--                .unwrap()
--                .batch_bytes
 -        };
--
--        // 1. A committed plan goes back to the device's pool...
--        assert_eq!(pool_len(dev), 0);
--        let mut first: *mut NmV2CommandBatch = core::ptr::null_mut();
--        assert_eq!(nm_v2_batch_create(dev, &mut first), NM_V2_OK);
--        encode(first);
--        let mut fence = 0u64;
--        assert_eq!(nm_v2_batch_commit(dev, first, &mut fence), NM_V2_OK);
--        nm_v2_batch_destroy(first);
--        assert_eq!(pool_len(dev), 1);
--
--        // 2. ...the next command buffer takes it, and records the same batch a fresh plan would.
--        let mut reused: *mut NmV2CommandBatch = core::ptr::null_mut();
--        assert_eq!(nm_v2_batch_create(dev, &mut reused), NM_V2_OK);
--        assert_eq!(pool_len(dev), 0);
--        encode(reused);
--        let mut fresh: *mut NmV2CommandBatch = core::ptr::null_mut();
--        assert_eq!(nm_v2_batch_create(dev, &mut fresh), NM_V2_OK);
--        encode(fresh);
--        let a = freeze(reused);
--        let b = freeze(fresh);
--        assert_eq!(a.len(), b.len());
--        assert_eq!(&a[..40], &b[..40]);
--        assert_eq!(&a[48..], &b[48..], "a pooled plan must freeze byte-identically to a fresh one");
--        nm_v2_batch_destroy(reused);
--        nm_v2_batch_destroy(fresh);
-+            let mut g = d.inner.lock().unwrap();
-+            g.lrz_commit_pins = 1;
-+            g.queue_lrz_bo_free(old_lrz_tok);
-+            g.retry_pending_bo_frees();
-+            g.drain_pending_lrz_bo_frees();
-+            assert_eq!(g.pending_lrz_bo_frees.len(), 1, "pinned old LRZ BO must remain deferred");
-+            assert!(g.backend.bo_descriptor(old_lrz_tok).is_some(), "pinned old LRZ BO must stay mapped");
-+        }
-+        retry_ms = 0;
-+        assert_eq!(nm_v2_device_sweep_idle_pools(dev, 3000, &mut retry_ms), NM_V2_OK);
-+        assert!(retry_ms >= 100, "pending_lrz_bo_frees must request sweep retry while pinned");
-+        {
-+            let d = unsafe { &*dev };
-+            let mut g = d.inner.lock().unwrap();
-+            g.lrz_commit_pins = 0;
-+            g.drain_pending_lrz_bo_frees();
-+            assert!(g.pending_lrz_bo_frees.is_empty(), "old LRZ BO must free once pin drops");
-+            assert!(g.backend.bo_descriptor(old_lrz_tok).is_none());
-+        }
- 
--        // 3. Committing with an open pass rejects without dropping the active pass; closing and
--        //    committing (or failing freeze) returns the plan to the pool; purging drops the pool.
--        let mut open_pass: *mut NmV2CommandBatch = core::ptr::null_mut();
--        assert_eq!(nm_v2_batch_create(dev, &mut open_pass), NM_V2_OK);
-+        nm_v2_device_destroy(dev);
-+    }
-+
-+    #[test]
-+    fn test_r14_draw_indexed_multi_wire_pool_and_last_use_fences() {
-+        // 1. Verify `LastUseFences` inline fast-path + multi-domain overflow & retirement.
-+        let mut luf = metal_plan::LastUseFences::default();
-+        assert!(luf.is_empty());
-+        let f_d1_5 = NmFenceToken::new(BackendKind::XnuAdreno as u32, 1, 1, 5);
-+        let f_d1_9 = NmFenceToken::new(BackendKind::XnuAdreno as u32, 1, 1, 9);
-+        let f_d2_3 = NmFenceToken::new(BackendKind::XnuAdreno as u32, 2, 1, 3);
-+        let f_d3_7 = NmFenceToken::new(BackendKind::XnuAdreno as u32, 3, 1, 7);
-+        luf.record(1, f_d1_5);
-+        luf.record(1, f_d1_9);
-+        let mut seen = Vec::new();
-+        luf.for_each_fence(|f| seen.push((f.ctx_id, f.value)));
-+        assert_eq!(seen, vec![(1, 9)]);
-+        luf.record(2, f_d2_3);
-+        luf.record(3, f_d3_7);
-+        seen.clear();
-+        luf.for_each_fence(|f| seen.push((f.ctx_id, f.value)));
-+        seen.sort();
-+        assert_eq!(seen, vec![(1, 9), (2, 3), (3, 7)]);
-+        luf.retain_unreached(&NmFenceToken::new(BackendKind::XnuAdreno as u32, 1, 1, 10));
-+        luf.retain_unreached(&NmFenceToken::new(BackendKind::XnuAdreno as u32, 2, 1, 3));
-+        assert!(!luf.is_empty());
-+        seen.clear();
-+        luf.for_each_fence(|f| seen.push((f.ctx_id, f.value)));
-+        assert_eq!(seen, vec![(3, 7)]);
-+        luf.retain_unreached(&NmFenceToken::new(BackendKind::XnuAdreno as u32, 3, 1, 7));
-+        assert!(luf.is_empty());
-+
-+        // 2. Verify `nm_v2_batch_draw_indexed_multi` produces a byte-identical CommandBatch
-+        //    to N single `nm_v2_batch_commit_draw_bundle` calls, rejects invalid items without
-+        //    partial mutation, and exercises `PrepareScratch` + `wire_buf_pool` reuse across commits.
-+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
-+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
-+        let mut rt = NmV2ResourceInfo::default();
-+        assert_eq!(
-+            nm_v2_resource_alloc(
-+                dev,
-+                ResourceKind::Texture2D as u16,
-+                64 * 64 * 4,
-+                4096,
-+                PixelFormat::Bgra8Unorm as u16,
-+                64,
-+                64,
-+                64 * 4,
-+                0,
-+                &mut rt
-+            ),
-+            NM_V2_OK
-+        );
-         let mut rp = NmV2RenderPassDesc::default();
-+        rp.render_width = 64;
-+        rp.render_height = 64;
-         rp.color_count = 1;
--        rp.render_width = 256;
--        rp.render_height = 256;
-         rp.sample_count = 1;
-+        rp.render_mode = RenderMode::Gmem as u32;
-         rp.colors[0].token_id = rt.token_id;
-         rp.colors[0].token_generation = rt.token_generation;
-         rp.colors[0].token_kind = rt.token_kind;
-         rp.colors[0].token_flags = rt.token_flags;
--        assert_eq!(nm_v2_batch_begin_render_pass_mrt_ex(open_pass, &rp, core::ptr::null(), 0, 0), NM_V2_OK);
--        assert_eq!(nm_v2_batch_commit(dev, open_pass, &mut fence), NM_V2_ERR_PLAN);
--        assert_eq!(nm_v2_batch_end_render_pass(open_pass), NM_V2_OK);
--        assert_eq!(nm_v2_batch_commit(dev, open_pass, &mut fence), NM_V2_OK);
--        nm_v2_batch_destroy(open_pass);
--        assert_eq!(pool_len(dev), 1);
--        assert_eq!(nm_v2_device_purge_pools(dev), NM_V2_OK);
--        assert_eq!(pool_len(dev), 0);
--        nm_v2_device_destroy(dev);
--    }
-+        rp.colors[0].load_action = LoadAction::Clear as u32;
-+        rp.colors[0].store_action = StoreAction::Store as u32;
-+        let mut ib_info = NmV2ResourceInfo::default();
-+        assert_eq!(
-+            nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut ib_info),
-+            NM_V2_OK
-+        );
- 
--    #[test]
--    fn bc1_to_bc7_ffi_mapping_validation_and_views() {
--        let all_bc: &[(u64, PixelFormat, u32)] = &[
--            (130, PixelFormat::Bc1Rgba, 8),
--            (131, PixelFormat::Bc1RgbaSrgb, 8),
--            (132, PixelFormat::Bc2Rgba, 16),
--            (133, PixelFormat::Bc2RgbaSrgb, 16),
--            (134, PixelFormat::Bc3Rgba, 16),
--            (135, PixelFormat::Bc3RgbaSrgb, 16),
--            (140, PixelFormat::Bc4RUnorm, 8),
--            (141, PixelFormat::Bc4RSnorm, 8),
--            (142, PixelFormat::Bc5RgUnorm, 16),
--            (143, PixelFormat::Bc5RgSnorm, 16),
--            (150, PixelFormat::Bc6hRgbFloat, 16),
--            (151, PixelFormat::Bc6hRgbUfloat, 16),
--            (152, PixelFormat::Bc7RgbaUnorm, 16),
--            (153, PixelFormat::Bc7RgbaUnormSrgb, 16),
-+        let items = [
-+            NmV2DrawIndexedItem {
-+                primitive_type: 3, // TriangleList
-+                index_count: 6,
-+                index_type: 0, // UInt16
-+                instance_count: 1,
-+                base_vertex: 0,
-+                base_instance: 0,
-+                prim_restart_flags: 0,
-+                prim_restart_index: 0xFFFF,
-+                index_buffer_offset: 0,
-+                index_token_id: ib_info.token_id,
-+                index_token_gen: ib_info.token_generation,
-+                index_token_kind: ib_info.token_kind,
-+                index_token_flags: ib_info.token_flags,
-+            },
-+            NmV2DrawIndexedItem {
-+                primitive_type: 3,
-+                index_count: 12,
-+                index_type: 1, // UInt32
-+                instance_count: 2,
-+                base_vertex: 4,
-+                base_instance: 1,
-+                prim_restart_flags: 1,
-+                prim_restart_index: 0xFFFF_FFFF,
-+                index_buffer_offset: 64,
-+                index_token_id: ib_info.token_id,
-+                index_token_gen: ib_info.token_generation,
-+                index_token_kind: ib_info.token_kind,
-+                index_token_flags: ib_info.token_flags,
-+            },
-         ];
- 
--        for &(mtl_fmt, schema_fmt, bpb) in all_bc {
--            let code = nm_v2_map_mtl_pixel_format(mtl_fmt);
--            assert_eq!(code, schema_fmt as u16, "MTLPixelFormat {mtl_fmt}");
--            assert_eq!(nm_v2_bytes_per_pixel(code), 0, "BC {mtl_fmt} must have bpp=0");
--
--            let (mut bw, mut bh, mut out_bpb) = (0u32, 0u32, 0u32);
--            assert_eq!(nm_v2_format_block_info(code, &mut bw, &mut bh, &mut out_bpb), 1);
--            assert_eq!((bw, bh, out_bpb), (4, 4, bpb));
--
--            let exp_4080 = if bpb == 8 { 8192 } else { 16320 };
--            assert_eq!(nm_v2_required_linear_bytes_per_row(code, 4080), exp_4080);
--            assert_eq!(nm_v2_required_linear_bytes_per_row(code, 1), 64);
--            assert_eq!(nm_v2_required_linear_bytes_per_row_msaa(code, 4080, 4), 0);
-+        // Batch A: two single draw bundles
-+        let mut b_a: *mut NmV2CommandBatch = core::ptr::null_mut();
-+        assert_eq!(nm_v2_batch_create(dev, &mut b_a), NM_V2_OK);
-+        assert_eq!(nm_v2_batch_begin_render_pass(b_a, &rp), NM_V2_OK);
-+        for it in &items {
-+            let mut bnd: NmV2DrawBundle = unsafe { core::mem::zeroed() };
-+            bnd.flags = NM_V2_DRAW_BUNDLE_DRAW_INDEXED;
-+            bnd.draw_prim_type = it.primitive_type;
-+            bnd.draw_count = it.index_count;
-+            bnd.draw_index_type = it.index_type;
-+            bnd.draw_instance_count = it.instance_count;
-+            bnd.draw_vertex_offset = it.base_vertex;
-+            bnd.draw_base_instance = it.base_instance;
-+            bnd.draw_prim_restart_flags = it.prim_restart_flags;
-+            bnd.draw_prim_restart_index = it.prim_restart_index;
-+            bnd.draw_idx_offset = it.index_buffer_offset;
-+            bnd.draw_idx_id = it.index_token_id;
-+            bnd.draw_idx_gen = it.index_token_gen;
-+            bnd.draw_idx_kind = it.index_token_kind;
-+            bnd.draw_idx_flags = it.index_token_flags;
-+            assert_eq!(nm_v2_batch_commit_draw_bundle(b_a, &bnd), NM_V2_OK);
-+        }
-+        assert_eq!(nm_v2_batch_end_render_pass(b_a), NM_V2_OK);
-+        let mut fence_a = 0u64;
-+        assert_eq!(nm_v2_batch_commit(dev, b_a, &mut fence_a), NM_V2_OK);
-+        let mut bytes_a = vec![0u8; 65536];
-+        let mut len_a = 0usize;
-+        let mut gen_a = 0u64;
-+        assert_eq!(
-+            nm_v2_host_test_copy_last_frozen_batch(dev, bytes_a.as_mut_ptr(), bytes_a.len(), &mut len_a, &mut gen_a),
-+            NM_V2_OK
-+        );
-+        bytes_a.truncate(len_a);
-+        nm_v2_batch_destroy(b_a);
- 
--            let mut mip = NmV2LinearMipLayout::default();
--            assert_eq!(nm_v2_compute_linear_mip_layout(4080, 240, code, 4, 1, &mut mip), NM_V2_OK);
--            assert_eq!(mip.cpp, bpb);
--            assert_eq!(mip.level_pitch[0], exp_4080);
--            assert_eq!(mip.level_size[0], exp_4080 * 60);
-+        // Verify wire_buf_pool AND prepared_vecs_pool now hold 1 warm entry after commit A!
-+        {
-+            let d = unsafe { &*dev };
-+            let p = d.pools.lock().unwrap();
-+            assert_eq!(p.wire_buf_pool.len(), 1, "commit must return wire buffer to pool");
-+            assert_eq!(p.prepared_vecs_pool.len(), 1, "commit must return prepared_vecs to pool");
-         }
- 
--        // Uncompressed & unknown format_block_info checks.
--        let (mut bw, mut bh, mut out_bpb) = (0u32, 0u32, 0u32);
-+        // Batch B: single `nm_v2_batch_draw_indexed_multi` call (plus bad-item rejection check)
-+        let mut b_b: *mut NmV2CommandBatch = core::ptr::null_mut();
-+        assert_eq!(nm_v2_batch_create(dev, &mut b_b), NM_V2_OK);
-+        assert_eq!(nm_v2_batch_begin_render_pass(b_b, &rp), NM_V2_OK);
-+        let mut bad_items = items;
-+        bad_items[1].index_token_id = 0;
-         assert_eq!(
--            nm_v2_format_block_info(PixelFormat::Bgra8Unorm as u16, &mut bw, &mut bh, &mut out_bpb),
--            1
-+            unsafe { nm_v2_batch_draw_indexed_multi(b_b, bad_items.as_ptr(), bad_items.len() as u32) },
-+            NM_V2_ERR_INVALID_ARG
-         );
--        assert_eq!((bw, bh, out_bpb), (1, 1, 4));
--        assert_eq!(nm_v2_format_block_info(PixelFormat::None as u16, &mut bw, &mut bh, &mut out_bpb), 0);
--        assert_eq!((bw, bh, out_bpb), (0, 0, 0));
--        assert_eq!(nm_v2_format_block_info(PixelFormat::YCbCr420v as u16, &mut bw, &mut bh, &mut out_bpb), 0);
-+        assert_eq!(
-+            unsafe { nm_v2_batch_draw_indexed_multi(b_b, items.as_ptr(), items.len() as u32) },
-+            NM_V2_OK
-+        );
-+        assert_eq!(nm_v2_batch_end_render_pass(b_b), NM_V2_OK);
-+        let mut fence_b = 0u64;
-+        assert_eq!(nm_v2_batch_commit(dev, b_b, &mut fence_b), NM_V2_OK);
-+        let mut bytes_b = vec![0u8; 65536];
-+        let mut len_b = 0usize;
-+        let mut gen_b = 0u64;
-+        assert_eq!(
-+            nm_v2_host_test_copy_last_frozen_batch(dev, bytes_b.as_mut_ptr(), bytes_b.len(), &mut len_b, &mut gen_b),
-+            NM_V2_OK
-+        );
-+        bytes_b.truncate(len_b);
-+        nm_v2_batch_destroy(b_b);
- 
--        let mut dev: *mut NmV2Device = core::ptr::null_mut();
--        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
-+        // Zero out batch_id (bytes 40..48 of NmCommandBatchHeader) so CommandBatch payload/cmds compare byte-for-byte!
-+        assert_eq!(bytes_a.len(), bytes_b.len());
-+        let id_off = core::mem::offset_of!(native_metal_schema::NmCommandBatchHeader, batch_id);
-+        bytes_a[id_off..id_off + 8].fill(0);
-+        bytes_b[id_off..id_off + 8].fill(0);
-+        assert_eq!(bytes_a, bytes_b, "nm_v2_batch_draw_indexed_multi MUST match N single draws byte-for-byte");
-+
-+        // A changing direct constant offset must emit a real UBO command
-+        // before every draw. A bad second offset must leave no partial run.
-+        let mut constants = NmV2ResourceInfo::default();
-+        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16,
-+            4096, 4096, 0, 4096, 1, 4096, 0, &mut constants), NM_V2_OK);
-+        let uniform = NmV2ShaderUboBinding {
-+            stage: 0, ubo_idx: 3, buf_id: constants.token_id, buf_gen: constants.token_generation,
-+            buf_kind: constants.token_kind, buf_flags: constants.token_flags,
-+            offset: 0, size_bytes: 4096, patch_id: 0, _pad: 0,
-+        };
-+        let offsets = [256u64, 4080u64];
-+        let record = |many: bool| {
-+            let mut cb = core::ptr::null_mut();
-+            assert_eq!(nm_v2_batch_create(dev, &mut cb), NM_V2_OK);
-+            assert_eq!(nm_v2_batch_begin_render_pass(cb, &rp), NM_V2_OK);
-+            if many {
-+                for invalid in [[256u64, 4096], [256, 3], [256, u64::MAX]] {
-+                    assert_ne!(unsafe { nm_v2_batch_draw_indexed_multi_ubo(
-+                        cb, items.as_ptr(), 2, &uniform, invalid.as_ptr()) }, NM_V2_OK);
-+                }
-+                assert_eq!(unsafe { nm_v2_batch_draw_indexed_multi_ubo(
-+                    cb, items.as_ptr(), 2, &uniform, offsets.as_ptr()) }, NM_V2_OK);
-+            } else {
-+                for (it, off) in items.iter().zip(offsets) {
-+                    assert_eq!(nm_v2_batch_set_shader_ubo(cb, 0, 3, uniform.buf_id, uniform.buf_gen,
-+                        uniform.buf_kind, uniform.buf_flags, off, 4096-off), NM_V2_OK);
-+                    assert_eq!(unsafe { nm_v2_batch_draw_indexed_multi(cb, it, 1) }, NM_V2_OK);
-+                }
-+            }
-+            assert_eq!(nm_v2_batch_end_render_pass(cb), NM_V2_OK);
-+            let mut fence = 0;
-+            assert_eq!(nm_v2_batch_commit(dev, cb, &mut fence), NM_V2_OK);
-+            let mut bytes = unsafe { &*dev }.inner.lock().unwrap().last_frozen_batch_bytes.clone();
-+            bytes[id_off..id_off+8].fill(0);
-+            nm_v2_batch_destroy(cb);
-+            bytes
-+        };
-+        assert_eq!(record(false),record(true));
-+        nm_v2_device_destroy(dev);
-+    }
- 
--        let bc7_unorm = PixelFormat::Bc7RgbaUnorm as u16;
--        let bc7_srgb = PixelFormat::Bc7RgbaUnormSrgb as u16;
--        let bc1_unorm = PixelFormat::Bc1Rgba as u16;
--        let bc7_pitch = nm_v2_required_linear_bytes_per_row(bc7_unorm, 4080);
--        assert_eq!(bc7_pitch, 16320);
--        let bc7_bytes = u64::from(bc7_pitch) * 60; // 979,200 B
-+    #[test]
-+    fn test_r15_managed_nocopy_dcache_skip_compute_bundle_and_lease_pool() {
-+        let mut mock = backend_xnu_adreno::transport::MockXnuTransport::default();
-+        mock.reject_rw_coherent_map = true;
-+        let backend = XnuAdrenoBackend::new(mock, 1).expect("connect mock backend");
-+        let dev = device_create_with_backend(backend);
-+        assert!(!dev.is_null());
- 
--        // 1. UBWC_4 MUST be rejected for compressed BC1..BC7.
--        let mut bad_res = NmV2ResourceInfo::default();
--        assert_eq!(
--            nm_v2_resource_alloc_with_layout(
--                dev,
--                ResourceKind::Texture2D as u16,
--                bc7_bytes,
--                4096,
--                bc7_unorm,
--                ImageLayout::Ubwc4 as u16,
--                4080,
--                240,
--                bc7_pitch,
--                0,
--                &mut bad_res,
--            ),
--            NM_V2_ERR_UNSUPPORTED
--        );
+-        let freeze = |batch: *mut NmV2CommandBatch| -> Vec<u8> {
 +        // Allocate two host-imported buffers (one Managed NoCopy, one Shared NoCopy), plus a
 +        // compute shader + descriptor pool for `nm_v2_batch_commit_compute_bundle`.
 +        #[repr(align(4096))]
@@ -38575,164 +38468,64 @@ index 662199a..51770da 100644
 +        let mut res_view = NmV2ResourceInfo::default();
 +        let mut res_cs = NmV2ResourceInfo::default();
 +        let mut res_pool = NmV2ResourceInfo::default();
- 
--        // 2. Undersized stride (4080 < 16320), non-64B stride (16336), and undersized BO must fail.
-         assert_eq!(
-             nm_v2_resource_alloc(
-                 dev,
--                ResourceKind::Texture2D as u16,
--                bc7_bytes,
++
++        assert_eq!(
++            nm_v2_resource_alloc(
++                dev,
 +                ResourceKind::Buffer as u16,
-                 4096,
--                bc7_unorm,
--                4080,
--                240,
--                4080,
--                0,
--                &mut bad_res,
--            ),
--            NM_V2_ERR_INVALID_ARG
--        );
--        assert_eq!(
--            nm_v2_resource_alloc(
--                dev,
--                ResourceKind::Texture2D as u16,
--                bc7_bytes,
-                 4096,
--                bc7_unorm,
--                4080,
--                240,
--                16336,
-                 0,
--                &mut bad_res,
++                4096,
++                4096,
++                0,
 +                4096,
 +                1,
 +                4096,
 +                backing_m.0.as_mut_ptr() as u64,
 +                &mut res_managed,
-             ),
--            NM_V2_ERR_INVALID_ARG
++            ),
 +            NM_V2_OK
-         );
-         assert_eq!(
--            nm_v2_resource_alloc(
++        );
++        assert_eq!(
 +            nm_v2_resource_create_view(
-                 dev,
--                ResourceKind::Texture2D as u16,
--                bc7_bytes - 4096,
++                dev,
 +                res_managed.token_id,
 +                res_managed.token_generation,
 +                res_managed.token_kind,
 +                res_managed.token_flags,
 +                ResourceKind::Buffer as u16,
 +                0,
-                 4096,
--                bc7_unorm,
--                4080,
--                240,
--                bc7_pitch,
-                 0,
--                &mut bad_res,
++                4096,
++                0,
 +                4096,
 +                1,
 +                4096,
 +                &mut res_view,
-             ),
--            NM_V2_ERR_INVALID_ARG
++            ),
 +            NM_V2_OK
-         );
--
--        // 3. Valid 4080x240 BC7_RGBA_UNORM Linear allocation + stripped GMEM/UBWC/scanout flags.
--        let mut bc7_tex = NmV2ResourceInfo::default();
-         assert_eq!(
-             nm_v2_resource_alloc(
-                 dev,
--                ResourceKind::Texture2D as u16,
--                bc7_bytes,
++        );
++        assert_eq!(
++            nm_v2_resource_alloc(
++                dev,
 +                ResourceKind::Buffer as u16,
 +                4096,
-                 4096,
--                bc7_unorm,
--                4080,
--                240,
--                bc7_pitch,
-                 0,
--                &mut bc7_tex,
++                4096,
++                0,
 +                4096,
 +                1,
 +                4096,
 +                backing_s.0.as_mut_ptr() as u64,
 +                &mut res_shared,
-             ),
-             NM_V2_OK
-         );
--        {
--            let d = unsafe { &*dev };
--            let g = d.inner.lock().unwrap();
--            let desc = g
--                .registry
--                .get_live(token_from_raw(
--                    bc7_tex.token_id,
--                    bc7_tex.token_generation,
--                    bc7_tex.token_kind,
--                    bc7_tex.token_flags,
--                ))
--                .unwrap()
--                .descriptor;
--            assert_eq!(
--                desc.visibility.capability_flags
--                    & (native_metal_schema::visibility_flags::GMEM_APPROVED_BY_BACKEND
--                        | native_metal_schema::visibility_flags::UBWC_APPROVED_BY_BACKEND
--                        | native_metal_schema::visibility_flags::SCANOUT_COMPATIBLE),
--                0
--            );
--        }
--
--        // 4. BC7_UNORM -> BC7_SRGB Linear view works; undersized Linear view rejected.
--        let mut bc7_srgb_view = NmV2ResourceInfo::default();
-         assert_eq!(
--            nm_v2_resource_create_view(
--                dev,
--                bc7_tex.token_id,
--                bc7_tex.token_generation,
--                bc7_tex.token_kind,
--                bc7_tex.token_flags,
--                ResourceKind::TextureView as u16,
--                0,
--                bc7_bytes,
--                bc7_srgb,
--                4080,
--                240,
--                bc7_pitch,
--                &mut bc7_srgb_view,
--            ),
++            ),
++            NM_V2_OK
++        );
++        assert_eq!(
 +            nm_v2_resource_alloc(dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut res_cs),
-             NM_V2_OK
-         );
-         assert_eq!(
--            nm_v2_resource_create_view(
--                dev,
--                bc7_tex.token_id,
--                bc7_tex.token_generation,
--                bc7_tex.token_kind,
--                bc7_tex.token_flags,
--                ResourceKind::TextureView as u16,
--                0,
--                4096,
--                bc7_srgb,
--                4080,
--                240,
--                bc7_pitch,
--                &mut bad_res,
--            ),
--            NM_V2_ERR_INVALID_ARG
++            NM_V2_OK
++        );
++        assert_eq!(
 +            nm_v2_resource_alloc(dev, ResourceKind::DescriptorPool as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut res_pool),
 +            NM_V2_OK
-         );
- 
--        // 5. Valid TILE6_3 BC7_UNORM allocation + BC7_SRGB view works; BC1 (8B/blk) view rejected.
--        let t63 = metal_plan::compute_tiled63_layout(256, 256, bc7_unorm, 1, 1).unwrap();
--        let mut bc7_t63 = NmV2ResourceInfo::default();
++        );
++
 +        let managed_seed = [NmV2ImportSeed {
 +            token_id: res_managed.token_id,
 +            seed: 1,
@@ -38799,103 +38592,182 @@ index 662199a..51770da 100644
 +            );
 +            assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000_000), NM_V2_OK);
 +            nm_v2_batch_destroy(b);
-+            let d = unsafe { &*dev };
-+            let g = d.inner.lock().unwrap();
+             let d = unsafe { &*dev };
+             let g = d.inner.lock().unwrap();
+-            let mut p = unsafe { &*batch }.plan.lock().unwrap();
+-            let plan = core::mem::replace(&mut *p, CommandPlan::new(0, BackendKind::XnuAdreno, 0, 0));
+-            let mut cache = CacheOwnershipTracker::default();
+-            plan.freeze_to_batch_inprocess(&g.registry, &mut cache, g.backend.address_space_generation())
+-                .unwrap()
+-                .batch_bytes
 +            g.telemetry.cache_clean_calls
-+        };
-+
+         };
+ 
+-        // 1. A committed plan goes back to the device's pool...
+-        assert_eq!(pool_len(dev), 0);
+-        let mut first: *mut NmV2CommandBatch = core::ptr::null_mut();
+-        assert_eq!(nm_v2_batch_create(dev, &mut first), NM_V2_OK);
+-        encode(first);
+-        let mut fence = 0u64;
+-        assert_eq!(nm_v2_batch_commit(dev, first, &mut fence), NM_V2_OK);
+-        nm_v2_batch_destroy(first);
+-        assert_eq!(pool_len(dev), 1);
+-
+-        // 2. ...the next command buffer takes it, and records the same batch a fresh plan would.
+-        let mut reused: *mut NmV2CommandBatch = core::ptr::null_mut();
+-        assert_eq!(nm_v2_batch_create(dev, &mut reused), NM_V2_OK);
+-        assert_eq!(pool_len(dev), 0);
+-        encode(reused);
+-        let mut fresh: *mut NmV2CommandBatch = core::ptr::null_mut();
+-        assert_eq!(nm_v2_batch_create(dev, &mut fresh), NM_V2_OK);
+-        encode(fresh);
+-        let a = freeze(reused);
+-        let b = freeze(fresh);
+-        assert_eq!(a.len(), b.len());
+-        assert_eq!(&a[..40], &b[..40]);
+-        assert_eq!(&a[48..], &b[48..], "a pooled plan must freeze byte-identically to a fresh one");
+-        nm_v2_batch_destroy(reused);
+-        nm_v2_batch_destroy(fresh);
+-
+-        // 3. Committing with an open pass rejects without dropping the active pass; closing and
+-        //    committing (or failing freeze) returns the plan to the pool; purging drops the pool.
+-        let mut open_pass: *mut NmV2CommandBatch = core::ptr::null_mut();
+-        assert_eq!(nm_v2_batch_create(dev, &mut open_pass), NM_V2_OK);
+-        let mut rp = NmV2RenderPassDesc::default();
+-        rp.color_count = 1;
+-        rp.render_width = 256;
+-        rp.render_height = 256;
+-        rp.sample_count = 1;
+-        rp.colors[0].token_id = rt.token_id;
+-        rp.colors[0].token_generation = rt.token_generation;
+-        rp.colors[0].token_kind = rt.token_kind;
+-        rp.colors[0].token_flags = rt.token_flags;
+-        assert_eq!(nm_v2_batch_begin_render_pass_mrt_ex(open_pass, &rp, core::ptr::null(), 0, 0), NM_V2_OK);
+-        assert_eq!(nm_v2_batch_commit(dev, open_pass, &mut fence), NM_V2_ERR_PLAN);
+-        assert_eq!(nm_v2_batch_end_render_pass(open_pass), NM_V2_OK);
+-        assert_eq!(nm_v2_batch_commit(dev, open_pass, &mut fence), NM_V2_OK);
+-        nm_v2_batch_destroy(open_pass);
+-        assert_eq!(pool_len(dev), 1);
+-        assert_eq!(nm_v2_device_purge_pools(dev), NM_V2_OK);
+-        assert_eq!(pool_len(dev), 0);
+-        nm_v2_device_destroy(dev);
+-    }
+-
+-    #[test]
+-    fn bc1_to_bc7_ffi_mapping_validation_and_views() {
+-        let all_bc: &[(u64, PixelFormat, u32)] = &[
+-            (130, PixelFormat::Bc1Rgba, 8),
+-            (131, PixelFormat::Bc1RgbaSrgb, 8),
+-            (132, PixelFormat::Bc2Rgba, 16),
+-            (133, PixelFormat::Bc2RgbaSrgb, 16),
+-            (134, PixelFormat::Bc3Rgba, 16),
+-            (135, PixelFormat::Bc3RgbaSrgb, 16),
+-            (140, PixelFormat::Bc4RUnorm, 8),
+-            (141, PixelFormat::Bc4RSnorm, 8),
+-            (142, PixelFormat::Bc5RgUnorm, 16),
+-            (143, PixelFormat::Bc5RgSnorm, 16),
+-            (150, PixelFormat::Bc6hRgbFloat, 16),
+-            (151, PixelFormat::Bc6hRgbUfloat, 16),
+-            (152, PixelFormat::Bc7RgbaUnorm, 16),
+-            (153, PixelFormat::Bc7RgbaUnormSrgb, 16),
+-        ];
+-
+-        for &(mtl_fmt, schema_fmt, bpb) in all_bc {
+-            let code = nm_v2_map_mtl_pixel_format(mtl_fmt);
+-            assert_eq!(code, schema_fmt as u16, "MTLPixelFormat {mtl_fmt}");
+-            assert_eq!(nm_v2_bytes_per_pixel(code), 0, "BC {mtl_fmt} must have bpp=0");
+-
+-            let (mut bw, mut bh, mut out_bpb) = (0u32, 0u32, 0u32);
+-            assert_eq!(nm_v2_format_block_info(code, &mut bw, &mut bh, &mut out_bpb), 1);
+-            assert_eq!((bw, bh, out_bpb), (4, 4, bpb));
+-
+-            let exp_4080 = if bpb == 8 { 8192 } else { 16320 };
+-            assert_eq!(nm_v2_required_linear_bytes_per_row(code, 4080), exp_4080);
+-            assert_eq!(nm_v2_required_linear_bytes_per_row(code, 1), 64);
+-            assert_eq!(nm_v2_required_linear_bytes_per_row_msaa(code, 4080, 4), 0);
 +        // 1st Managed NoCopy submit (via view) MUST clean initial host import once!
 +        let c1 = run_cs(res_view, &managed_seed);
 +        assert_eq!(c1, 1, "initial Managed NoCopy host import must clean once on first submit");
-+
+ 
+-            let mut mip = NmV2LinearMipLayout::default();
+-            assert_eq!(nm_v2_compute_linear_mip_layout(4080, 240, code, 4, 1, &mut mip), NM_V2_OK);
+-            assert_eq!(mip.cpp, bpb);
+-            assert_eq!(mip.level_pitch[0], exp_4080);
+-            assert_eq!(mip.level_size[0], exp_4080 * 60);
+-        }
 +        // 2nd unmodified Managed NoCopy submit MUST skip redundant userspace dcache clean!
 +        let c2 = run_cs(res_view, &managed_seed);
 +        assert_eq!(c2, 1, "unmodified Managed NoCopy root/view must skip redundant make_gpu_visible");
-+
+ 
+-        // Uncompressed & unknown format_block_info checks.
+-        let (mut bw, mut bh, mut out_bpb) = (0u32, 0u32, 0u32);
 +        // After `didModifyRange:` -> `nm_v2_resource_mark_cpu_written`, next submit MUST clean once!
          assert_eq!(
--            nm_v2_resource_alloc_with_layout(
+-            nm_v2_format_block_info(PixelFormat::Bgra8Unorm as u16, &mut bw, &mut bh, &mut out_bpb),
+-            1
 +            nm_v2_resource_mark_cpu_written(
-                 dev,
--                ResourceKind::Texture2D as u16,
--                t63.total_bo_bytes,
--                4096,
--                bc7_unorm,
--                ImageLayout::Tiled6_3 as u16,
--                256,
--                256,
--                t63.pixel_pitch,
--                0,
--                &mut bc7_t63,
++                dev,
 +                res_view.token_id,
 +                res_view.token_generation,
 +                res_view.token_kind,
 +                res_view.token_flags,
-             ),
-             NM_V2_OK
++            ),
++            NM_V2_OK
          );
--        let mut bc7_t63_view = NmV2ResourceInfo::default();
+-        assert_eq!((bw, bh, out_bpb), (1, 1, 4));
+-        assert_eq!(nm_v2_format_block_info(PixelFormat::None as u16, &mut bw, &mut bh, &mut out_bpb), 0);
+-        assert_eq!((bw, bh, out_bpb), (0, 0, 0));
+-        assert_eq!(nm_v2_format_block_info(PixelFormat::YCbCr420v as u16, &mut bw, &mut bh, &mut out_bpb), 0);
 +        let c3 = run_cs(res_view, &managed_seed);
 +        assert_eq!(c3, 2, "didModifyRange: must re-trigger make_gpu_visible on next submit");
-+
+ 
+-        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+-        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
 +        // Unflagged Shared NoCopy MUST continue cleaning on EVERY submit!
 +        let c4 = run_cs(res_shared, &managed_seed);
 +        assert_eq!(c4, 3, "Shared NoCopy 1st submit must clean");
 +        let c5 = run_cs(res_shared, &managed_seed);
 +        assert_eq!(c5, 4, "Shared NoCopy 2nd submit must still clean unconditionally");
-+
+ 
+-        let bc7_unorm = PixelFormat::Bc7RgbaUnorm as u16;
+-        let bc7_srgb = PixelFormat::Bc7RgbaUnormSrgb as u16;
+-        let bc1_unorm = PixelFormat::Bc1Rgba as u16;
+-        let bc7_pitch = nm_v2_required_linear_bytes_per_row(bc7_unorm, 4080);
+-        assert_eq!(bc7_pitch, 16320);
+-        let bc7_bytes = u64::from(bc7_pitch) * 60; // 979,200 B
 +        // Verify lease_set_pool recycled at least one ResourceLeaseSet across retirements.
 +        {
 +            let d = unsafe { &*dev };
 +            let p = d.pools.lock().unwrap();
 +            assert!(!p.lease_set_pool.is_empty(), "R15-3 lease_set_pool must recycle retired leases");
 +        }
-+
+ 
+-        // 1. UBWC_4 MUST be rejected for compressed BC1..BC7.
+-        let mut bad_res = NmV2ResourceInfo::default();
 +        // MUST-FIX #2a: Injected Phase 2 failure (or mid-Phase 3 clean failure) MUST NOT mark
 +        // `root_cleaned_cpu_gen`, so the next read-only submit still runs `make_gpu_visible`!
          assert_eq!(
--            nm_v2_resource_create_view_with_layout(
+-            nm_v2_resource_alloc_with_layout(
 +            nm_v2_resource_mark_cpu_written(
                  dev,
--                bc7_t63.token_id,
--                bc7_t63.token_generation,
--                bc7_t63.token_kind,
--                bc7_t63.token_flags,
--                ResourceKind::TextureView as u16,
--                ImageLayout::Tiled6_3 as u16,
+-                ResourceKind::Texture2D as u16,
+-                bc7_bytes,
+-                4096,
+-                bc7_unorm,
+-                ImageLayout::Ubwc4 as u16,
+-                4080,
+-                240,
+-                bc7_pitch,
 -                0,
--                bc7_t63.size_bytes,
--                bc7_srgb,
--                256,
--                256,
--                t63.pixel_pitch,
--                &mut bc7_t63_view,
+-                &mut bad_res,
 +                res_view.token_id,
 +                res_view.token_generation,
 +                res_view.token_kind,
 +                res_view.token_flags,
              ),
-             NM_V2_OK
-         );
--        assert_eq!(
--            nm_v2_resource_create_view_with_layout(
--                dev,
--                bc7_t63.token_id,
--                bc7_t63.token_generation,
--                bc7_t63.token_kind,
--                bc7_t63.token_flags,
--                ResourceKind::TextureView as u16,
--                ImageLayout::Tiled6_3 as u16,
--                0,
--                bc7_t63.size_bytes,
--                bc1_unorm,
--                256,
--                256,
--                t63.pixel_pitch,
--                &mut bad_res,
--            ),
 -            NM_V2_ERR_UNSUPPORTED
--        );
++            NM_V2_OK
+         );
 +        {
 +            // Simulate CB1 running Phase 1 (`prepare_inprocess_in_place_with_scratch`) and aborting
 +            // in Phase 2 (never reaching Phase 3 `make_gpu_visible`).
@@ -38936,31 +38808,45 @@ index 662199a..51770da 100644
 +        let c6 = run_cs(res_view, &managed_seed);
 +        assert_eq!(c6, c5 + 1, "aborted Phase 2 commit must NOT suppress clean on next read-only submit");
  
--        // 6. Heap sub-allocation validates BC7 block stride & size.
--        let mut heap = NmV2ResourceInfo::default();
+-        // 2. Undersized stride (4080 < 16320), non-64B stride (16336), and undersized BO must fail.
+-        assert_eq!(
+-            nm_v2_resource_alloc(
+-                dev,
+-                ResourceKind::Texture2D as u16,
+-                bc7_bytes,
+-                4096,
+-                bc7_unorm,
+-                4080,
+-                240,
+-                4080,
+-                0,
+-                &mut bad_res,
+-            ),
+-            NM_V2_ERR_INVALID_ARG
+-        );
 +        // MUST-FIX #2b: Two interleaved commits (CB1 runs Phase 1 & pauses; CB2 runs full commit
 +        // and cleans before GPU submit; CB1 resumes and commits without double-cleaning).
          assert_eq!(
 -            nm_v2_resource_alloc(
 +            nm_v2_resource_mark_cpu_written(
                  dev,
--                ResourceKind::Heap as u16,
--                2 * 1024 * 1024,
+-                ResourceKind::Texture2D as u16,
+-                bc7_bytes,
 -                4096,
+-                bc7_unorm,
+-                4080,
+-                240,
+-                16336,
 -                0,
--                2 * 1024 * 1024,
--                1,
--                2 * 1024 * 1024,
--                0,
--                &mut heap,
+-                &mut bad_res,
 +                res_view.token_id,
 +                res_view.token_generation,
 +                res_view.token_kind,
 +                res_view.token_flags,
              ),
-             NM_V2_OK
+-            NM_V2_ERR_INVALID_ARG
++            NM_V2_OK
          );
--        let mut heap_bc7 = NmV2ResourceInfo::default();
 +        {
 +            let d = unsafe { &*dev };
 +            let mut g = d.inner.lock().unwrap();
@@ -39000,8 +38886,282 @@ index 662199a..51770da 100644
 +            g.telemetry.cache_clean_bytes
 +        };
          assert_eq!(
--            nm_v2_resource_alloc_in_heap(
+-            nm_v2_resource_alloc(
 -                dev,
+-                ResourceKind::Texture2D as u16,
+-                bc7_bytes - 4096,
+-                4096,
+-                bc7_unorm,
+-                4080,
+-                240,
+-                bc7_pitch,
+-                0,
+-                &mut bad_res,
+-            ),
+-            NM_V2_ERR_INVALID_ARG
++            unsafe {
++                nm_v2_resource_mark_cpu_written_range(
++                    dev,
++                    res_view.token_id,
++                    res_view.token_generation,
++                    res_view.token_kind,
++                    res_view.token_flags,
++                    256,
++                    256,
++                )
++            },
++            NM_V2_OK
+         );
+-
+-        // 3. Valid 4080x240 BC7_RGBA_UNORM Linear allocation + stripped GMEM/UBWC/scanout flags.
+-        let mut bc7_tex = NmV2ResourceInfo::default();
+         assert_eq!(
+-            nm_v2_resource_alloc(
+-                dev,
+-                ResourceKind::Texture2D as u16,
+-                bc7_bytes,
+-                4096,
+-                bc7_unorm,
+-                4080,
+-                240,
+-                bc7_pitch,
+-                0,
+-                &mut bc7_tex,
+-            ),
++            unsafe {
++                nm_v2_resource_mark_cpu_written_range(
++                    dev,
++                    res_view.token_id,
++                    res_view.token_generation,
++                    res_view.token_kind,
++                    res_view.token_flags,
++                    1024,
++                    256,
++                )
++            },
+             NM_V2_OK
+         );
++        let c9 = run_cs(res_view, &managed_seed);
++        assert_eq!(c9, c8 + 1);
+         {
+             let d = unsafe { &*dev };
+             let g = d.inner.lock().unwrap();
+-            let desc = g
+-                .registry
+-                .get_live(token_from_raw(
+-                    bc7_tex.token_id,
+-                    bc7_tex.token_generation,
+-                    bc7_tex.token_kind,
+-                    bc7_tex.token_flags,
+-                ))
+-                .unwrap()
+-                .descriptor;
+             assert_eq!(
+-                desc.visibility.capability_flags
+-                    & (native_metal_schema::visibility_flags::GMEM_APPROVED_BY_BACKEND
+-                        | native_metal_schema::visibility_flags::UBWC_APPROVED_BY_BACKEND
+-                        | native_metal_schema::visibility_flags::SCANOUT_COMPATIBLE),
+-                0
++                g.telemetry.cache_clean_bytes - prev_bytes,
++                1280 - 256,
++                "R16-1 must clean only merged dirty subrange [256, 1280) = 1024 bytes"
+             );
++            assert!(!g.root_dirty_byte_range.contains_key(&res_managed.token_id));
+         }
+ 
+-        // 4. BC7_UNORM -> BC7_SRGB Linear view works; undersized Linear view rejected.
+-        let mut bc7_srgb_view = NmV2ResourceInfo::default();
++        // R16-1 MUST-FIX #1: Sub-view at non-zero offset (512..1536): in-bounds cleans 128B,
++        // while view-OOB (off=512, len=1024 > view_sz=1024) conservatively falls back to full 4096B BO!
++        let mut res_sub = NmV2ResourceInfo::default();
+         assert_eq!(
+             nm_v2_resource_create_view(
+                 dev,
+-                bc7_tex.token_id,
+-                bc7_tex.token_generation,
+-                bc7_tex.token_kind,
+-                bc7_tex.token_flags,
+-                ResourceKind::TextureView as u16,
++                res_managed.token_id,
++                res_managed.token_generation,
++                res_managed.token_kind,
++                res_managed.token_flags,
++                ResourceKind::Buffer as u16,
++                512,
++                1024,
+                 0,
+-                bc7_bytes,
+-                bc7_srgb,
+-                4080,
+-                240,
+-                bc7_pitch,
+-                &mut bc7_srgb_view,
++                1024,
++                1,
++                1024,
++                &mut res_sub,
+             ),
+             NM_V2_OK
+         );
++        let prev_sub = {
++            let d = unsafe { &*dev };
++            let g = d.inner.lock().unwrap();
++            g.telemetry.cache_clean_bytes
++        };
+         assert_eq!(
+-            nm_v2_resource_create_view(
+-                dev,
+-                bc7_tex.token_id,
+-                bc7_tex.token_generation,
+-                bc7_tex.token_kind,
+-                bc7_tex.token_flags,
+-                ResourceKind::TextureView as u16,
+-                0,
+-                4096,
+-                bc7_srgb,
+-                4080,
+-                240,
+-                bc7_pitch,
+-                &mut bad_res,
+-            ),
+-            NM_V2_ERR_INVALID_ARG
+-        );
+-
+-        // 5. Valid TILE6_3 BC7_UNORM allocation + BC7_SRGB view works; BC1 (8B/blk) view rejected.
+-        let t63 = metal_plan::compute_tiled63_layout(256, 256, bc7_unorm, 1, 1).unwrap();
+-        let mut bc7_t63 = NmV2ResourceInfo::default();
+-        assert_eq!(
+-            nm_v2_resource_alloc_with_layout(
+-                dev,
+-                ResourceKind::Texture2D as u16,
+-                t63.total_bo_bytes,
+-                4096,
+-                bc7_unorm,
+-                ImageLayout::Tiled6_3 as u16,
+-                256,
+-                256,
+-                t63.pixel_pitch,
+-                0,
+-                &mut bc7_t63,
+-            ),
++            unsafe {
++                nm_v2_resource_mark_cpu_written_range(
++                    dev,
++                    res_sub.token_id,
++                    res_sub.token_generation,
++                    res_sub.token_kind,
++                    res_sub.token_flags,
++                    64,
++                    128,
++                )
++            },
+             NM_V2_OK
+         );
+-        let mut bc7_t63_view = NmV2ResourceInfo::default();
+-        assert_eq!(
+-            nm_v2_resource_create_view_with_layout(
+-                dev,
+-                bc7_t63.token_id,
+-                bc7_t63.token_generation,
+-                bc7_t63.token_kind,
+-                bc7_t63.token_flags,
+-                ResourceKind::TextureView as u16,
+-                ImageLayout::Tiled6_3 as u16,
+-                0,
+-                bc7_t63.size_bytes,
+-                bc7_srgb,
+-                256,
+-                256,
+-                t63.pixel_pitch,
+-                &mut bc7_t63_view,
+-            ),
++        let c10 = run_cs(res_sub, &managed_seed);
++        assert_eq!(c10, c9 + 1);
++        {
++            let d = unsafe { &*dev };
++            let g = d.inner.lock().unwrap();
++            assert_eq!(g.telemetry.cache_clean_bytes - prev_sub, 128);
++        }
++        let prev_oob = {
++            let d = unsafe { &*dev };
++            let g = d.inner.lock().unwrap();
++            g.telemetry.cache_clean_bytes
++        };
++        assert_eq!(
++            unsafe {
++                nm_v2_resource_mark_cpu_written_range(
++                    dev,
++                    res_sub.token_id,
++                    res_sub.token_generation,
++                    res_sub.token_kind,
++                    res_sub.token_flags,
++                    512,
++                    1024, // exceeds view_sz=1024 even though 512+512+1024 <= root_sz=4096!
++                )
++            },
+             NM_V2_OK
+         );
++        let c11 = run_cs(res_sub, &managed_seed);
++        assert_eq!(c11, c10 + 1);
++        {
++            let d = unsafe { &*dev };
++            let g = d.inner.lock().unwrap();
++            assert_eq!(g.telemetry.cache_clean_bytes - prev_oob, 4096, "view-OOB must fall back to full BO clean");
++        }
+         assert_eq!(
+-            nm_v2_resource_create_view_with_layout(
++            nm_v2_resource_destroy(
+                 dev,
+-                bc7_t63.token_id,
+-                bc7_t63.token_generation,
+-                bc7_t63.token_kind,
+-                bc7_t63.token_flags,
+-                ResourceKind::TextureView as u16,
+-                ImageLayout::Tiled6_3 as u16,
+-                0,
+-                bc7_t63.size_bytes,
+-                bc1_unorm,
+-                256,
+-                256,
+-                t63.pixel_pitch,
+-                &mut bad_res,
++                res_sub.token_id,
++                res_sub.token_generation,
++                res_sub.token_kind,
++                res_sub.token_flags,
+             ),
+-            NM_V2_ERR_UNSUPPORTED
++            NM_V2_OK
+         );
+ 
+-        // 6. Heap sub-allocation validates BC7 block stride & size.
+-        let mut heap = NmV2ResourceInfo::default();
++        // Verify destroy cleans up `root_cleaned_cpu_gen` and `root_dirty_byte_range`.
+         assert_eq!(
+-            nm_v2_resource_alloc(
++            nm_v2_resource_destroy(
+                 dev,
+-                ResourceKind::Heap as u16,
+-                2 * 1024 * 1024,
+-                4096,
+-                0,
+-                2 * 1024 * 1024,
+-                1,
+-                2 * 1024 * 1024,
+-                0,
+-                &mut heap,
++                res_view.token_id,
++                res_view.token_generation,
++                res_view.token_kind,
++                res_view.token_flags,
+             ),
+             NM_V2_OK
+         );
+-        let mut heap_bc7 = NmV2ResourceInfo::default();
+         assert_eq!(
+-            nm_v2_resource_alloc_in_heap(
++            nm_v2_resource_destroy(
+                 dev,
 -                heap.token_id,
 -                heap.token_generation,
 -                heap.token_kind,
@@ -39016,102 +39176,87 @@ index 662199a..51770da 100644
 -                240,
 -                bc7_pitch,
 -                &mut heap_bc7,
--            ),
-+            unsafe {
-+                nm_v2_resource_mark_cpu_written_range(
-+                    dev,
-+                    res_view.token_id,
-+                    res_view.token_generation,
-+                    res_view.token_kind,
-+                    res_view.token_flags,
-+                    256,
-+                    256,
-+                )
-+            },
++                res_managed.token_id,
++                res_managed.token_generation,
++                res_managed.token_kind,
++                res_managed.token_flags,
+             ),
              NM_V2_OK
          );
++        {
++            let d = unsafe { &*dev };
++            let g = d.inner.lock().unwrap();
++            assert!(!g.root_cleaned_cpu_gen.contains_key(&res_managed.token_id));
++        }
++
++        nm_v2_device_destroy(dev);
++    }
++
++    #[test]
++    fn ffi_oq_render_pass_visibility_and_zero_overhead_contract() {
++        assert_eq!(core::mem::size_of::<NmPm4OqConfig>(), 32);
++        assert_eq!(core::mem::size_of::<NmV2VisibilityPassDesc>(), 56);
++        assert!(build_nm_pm4_oq_config(None).is_none());
++
++        let mut dev: *mut NmV2Device = core::ptr::null_mut();
++        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++
++        let mut rt = NmV2ResourceInfo::default();
          assert_eq!(
 -            nm_v2_resource_alloc_in_heap(
--                dev,
++            nm_v2_resource_alloc(
+                 dev,
 -                heap.token_id,
 -                heap.token_generation,
 -                heap.token_kind,
 -                heap.token_flags,
--                ResourceKind::Texture2D as u16,
+                 ResourceKind::Texture2D as u16,
 -                0,
 -                bc7_bytes,
--                4096,
++                256 * 256 * 4,
+                 4096,
 -                bc7_unorm,
 -                ImageLayout::Linear as u16,
 -                4080,
 -                240,
 -                4080,
 -                &mut bad_res,
--            ),
++                PixelFormat::Bgra8Unorm as u16,
++                256,
++                256,
++                256 * 4,
++                0,
++                &mut rt,
+             ),
 -            NM_V2_ERR_INVALID_ARG
-+            unsafe {
-+                nm_v2_resource_mark_cpu_written_range(
-+                    dev,
-+                    res_view.token_id,
-+                    res_view.token_generation,
-+                    res_view.token_kind,
-+                    res_view.token_flags,
-+                    1024,
-+                    256,
-+                )
-+            },
 +            NM_V2_OK
          );
-+        let c9 = run_cs(res_view, &managed_seed);
-+        assert_eq!(c9, c8 + 1);
-+        {
-+            let d = unsafe { &*dev };
-+            let g = d.inner.lock().unwrap();
-+            assert_eq!(
-+                g.telemetry.cache_clean_bytes - prev_bytes,
-+                1280 - 256,
-+                "R16-1 must clean only merged dirty subrange [256, 1280) = 1024 bytes"
-+            );
-+            assert!(!g.root_dirty_byte_range.contains_key(&res_managed.token_id));
-+        }
- 
+-
 -        // 7. Blit B2T into BC7 freezes cleanly, while using BC7 as a render-pass color RT is rejected.
 -        let mut staging = NmV2ResourceInfo::default();
-+        // R16-1 MUST-FIX #1: Sub-view at non-zero offset (512..1536): in-bounds cleans 128B,
-+        // while view-OOB (off=512, len=1024 > view_sz=1024) conservatively falls back to full 4096B BO!
-+        let mut res_sub = NmV2ResourceInfo::default();
++        let mut vis_buf = NmV2ResourceInfo::default();
++        let mut oq_scratch = NmV2ResourceInfo::default();
          assert_eq!(
--            nm_v2_resource_alloc(
-+            nm_v2_resource_create_view(
+             nm_v2_resource_alloc(
                  dev,
-+                res_managed.token_id,
-+                res_managed.token_generation,
-+                res_managed.token_kind,
-+                res_managed.token_flags,
                  ResourceKind::Buffer as u16,
 -                bc7_bytes,
--                4096,
-+                512,
-+                1024,
++                64,
+                 4096,
                  0,
 -                bc7_bytes as u32,
-+                1024,
++                64,
                  1,
 -                bc7_bytes as u32,
--                0,
++                64,
+                 0,
 -                &mut staging,
-+                1024,
-+                &mut res_sub,
++                &mut vis_buf,
              ),
              NM_V2_OK
          );
 -        let mut b_ok: *mut NmV2CommandBatch = core::ptr::null_mut();
 -        assert_eq!(nm_v2_batch_create(dev, &mut b_ok), NM_V2_OK);
-+        let prev_sub = {
-+            let d = unsafe { &*dev };
-+            let g = d.inner.lock().unwrap();
-+            g.telemetry.cache_clean_bytes
-+        };
          assert_eq!(
 -            nm_v2_batch_blit_copy_buffer_to_texture(
 -                b_ok,
@@ -39129,22 +39274,20 @@ index 662199a..51770da 100644
 -                4080,
 -                240,
 -                bc7_pitch,
--                0,
--                0,
++            nm_v2_resource_alloc(
++                dev,
++                ResourceKind::Buffer as u16,
++                4096,
++                4096,
+                 0,
++                4096,
++                1,
++                4096,
+                 0,
 -                4080,
 -                240,
--            ),
-+            unsafe {
-+                nm_v2_resource_mark_cpu_written_range(
-+                    dev,
-+                    res_sub.token_id,
-+                    res_sub.token_generation,
-+                    res_sub.token_kind,
-+                    res_sub.token_flags,
-+                    64,
-+                    128,
-+                )
-+            },
++                &mut oq_scratch,
+             ),
              NM_V2_OK
          );
 -        let mut fence = 0u64;
@@ -39152,34 +39295,31 @@ index 662199a..51770da 100644
 -        assert!(fence > 0);
 -        nm_v2_batch_destroy(b_ok);
 -        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
--
+ 
 -        let mut b_bad_rp: *mut NmV2CommandBatch = core::ptr::null_mut();
 -        assert_eq!(nm_v2_batch_create(dev, &mut b_bad_rp), NM_V2_OK);
--        let mut rp = NmV2RenderPassDesc::default();
+         let mut rp = NmV2RenderPassDesc::default();
 -        rp.color_count = 1;
 -        rp.render_width = 4080;
 -        rp.render_height = 240;
--        rp.sample_count = 1;
++        rp.render_width = 256;
++        rp.render_height = 256;
+         rp.sample_count = 1;
 -        rp.render_mode = RenderMode::Sysmem as u32;
--        rp.colors[0] = NmV2RenderAttachmentDesc {
++        rp.render_mode = RenderMode::Gmem as u32;
++        rp.color_count = 1;
+         rp.colors[0] = NmV2RenderAttachmentDesc {
 -            token_id: bc7_tex.token_id,
 -            token_generation: bc7_tex.token_generation,
 -            token_kind: bc7_tex.token_kind,
 -            token_flags: bc7_tex.token_flags,
--            load_action: LoadAction::Clear as u32,
--            store_action: StoreAction::Store as u32,
--            clear_value: [0; 4],
-+        let c10 = run_cs(res_sub, &managed_seed);
-+        assert_eq!(c10, c9 + 1);
-+        {
-+            let d = unsafe { &*dev };
-+            let g = d.inner.lock().unwrap();
-+            assert_eq!(g.telemetry.cache_clean_bytes - prev_sub, 128);
-+        }
-+        let prev_oob = {
-+            let d = unsafe { &*dev };
-+            let g = d.inner.lock().unwrap();
-+            g.telemetry.cache_clean_bytes
++            token_id: rt.token_id,
++            token_generation: rt.token_generation,
++            token_kind: rt.token_kind,
++            token_flags: rt.token_flags,
+             load_action: LoadAction::Clear as u32,
+             store_action: StoreAction::Store as u32,
+             clear_value: [0; 4],
          };
 -        assert_eq!(nm_v2_batch_begin_render_pass(b_bad_rp, &rp), NM_V2_OK);
 -        assert_eq!(nm_v2_batch_end_render_pass(b_bad_rp), NM_V2_OK);
@@ -39198,10 +39338,7 @@ index 662199a..51770da 100644
 -        ] {
 -            assert_eq!(
 -                nm_v2_resource_destroy(
-+        assert_eq!(
-+            unsafe {
-+                nm_v2_resource_mark_cpu_written_range(
-                     dev,
+-                    dev,
 -                    res.token_id,
 -                    res.token_generation,
 -                    res.token_kind,
@@ -39209,38 +39346,66 @@ index 662199a..51770da 100644
 -                ),
 -                NM_V2_OK
 -            );
-+                    res_sub.token_id,
-+                    res_sub.token_generation,
-+                    res_sub.token_kind,
-+                    res_sub.token_flags,
-+                    512,
-+                    1024, // exceeds view_sz=1024 even though 512+512+1024 <= root_sz=4096!
-+                )
-+            },
-+            NM_V2_OK
-+        );
-+        let c11 = run_cs(res_sub, &managed_seed);
-+        assert_eq!(c11, c10 + 1);
-+        {
-+            let d = unsafe { &*dev };
-+            let g = d.inner.lock().unwrap();
-+            assert_eq!(g.telemetry.cache_clean_bytes - prev_oob, 4096, "view-OOB must fall back to full BO clean");
-         }
+-        }
 -        nm_v2_device_destroy(dev);
 -    }
--
+ 
 -    #[test]
 -    fn r1c_draw_bundle_fb_fetch_barrier_sets_fb_fetch_only() {
 -        let mock = backend_xnu_adreno::transport::MockXnuTransport::default();
 -        let backend = XnuAdrenoBackend::new(mock, 1).expect("connect mock backend");
 -        let dev = device_create_with_backend(backend);
 -        assert!(!dev.is_null());
--
++        // 1. Null visibility descriptor preserves zero OQ overhead.
++        let mut batch_plain: *mut NmV2CommandBatch = core::ptr::null_mut();
++        assert_eq!(nm_v2_batch_create(dev, &mut batch_plain), NM_V2_OK);
++        assert_eq!(
++            nm_v2_batch_begin_render_pass_mrt_with_visibility(
++                batch_plain,
++                &rp,
++                core::ptr::null(),
++                0,
++                0,
++                core::ptr::null(),
++            ),
++            NM_V2_OK
++        );
++        assert!({
++            let b = unsafe { &*batch_plain };
++            b.plan.lock().unwrap().oq_scratch().is_none()
++        });
++        assert_eq!(
++            nm_v2_batch_draw_primitives(batch_plain, PrimitiveType::TriangleList as u32, 0, 3, 1, 0),
++            NM_V2_OK
++        );
++        assert_eq!(nm_v2_batch_end_render_pass(batch_plain), NM_V2_OK);
++        let mut fence0 = 0u64;
++        assert_eq!(nm_v2_batch_commit(dev, batch_plain, &mut fence0), NM_V2_OK);
++        assert_eq!(nm_v2_wait_fence(dev, fence0, 1_000_000), NM_V2_OK);
++        nm_v2_batch_destroy(batch_plain);
+ 
 -        let mut rt = NmV2ResourceInfo::default();
++        // 2. Active OQ pass + Counting/Disabled + NmPm4OqConfig forwarding.
++        let mut batch_oq: *mut NmV2CommandBatch = core::ptr::null_mut();
++        assert_eq!(nm_v2_batch_create(dev, &mut batch_oq), NM_V2_OK);
++        let vis_desc = NmV2VisibilityPassDesc {
++            buffer_id: vis_buf.token_id,
++            buffer_gen: vis_buf.token_generation,
++            buffer_kind: vis_buf.token_kind,
++            buffer_flags: vis_buf.token_flags,
++            visibility_result_type: 0, // Reset
++            reserved: 0,
++            scratch_id: oq_scratch.token_id,
++            scratch_gen: oq_scratch.token_generation,
++            scratch_kind: oq_scratch.token_kind,
++            scratch_flags: oq_scratch.token_flags,
++            scratch_va: oq_scratch.gpu_va,
++            scratch_bytes: 4096,
++            scratch_reserved: 0,
++        };
          assert_eq!(
 -            nm_v2_resource_alloc_with_layout(
-+            nm_v2_resource_destroy(
-                 dev,
+-                dev,
 -                ResourceKind::Texture2D as u16,
 -                256 * 256 * 4,
 -                4096,
@@ -39249,12 +39414,14 @@ index 662199a..51770da 100644
 -                256,
 -                256,
 -                256 * 4,
--                0,
++            nm_v2_batch_begin_render_pass_mrt_with_visibility(
++                batch_oq,
++                &rp,
++                core::ptr::null(),
+                 0,
 -                &mut rt,
-+                res_sub.token_id,
-+                res_sub.token_generation,
-+                res_sub.token_kind,
-+                res_sub.token_flags,
++                0,
++                &vis_desc,
              ),
              NM_V2_OK
          );
@@ -39304,32 +39471,10 @@ index 662199a..51770da 100644
 -        bnd.draw_instance_count = 1;
 -        assert_eq!(nm_v2_batch_commit_draw_bundle(batch, &bnd), NM_V2_OK);
 -        assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
- 
+-
 -        let (frozen, as_gen) = {
-+        // Verify destroy cleans up `root_cleaned_cpu_gen` and `root_dirty_byte_range`.
-+        assert_eq!(
-+            nm_v2_resource_destroy(
-+                dev,
-+                res_view.token_id,
-+                res_view.token_generation,
-+                res_view.token_kind,
-+                res_view.token_flags,
-+            ),
-+            NM_V2_OK
-+        );
-+        assert_eq!(
-+            nm_v2_resource_destroy(
-+                dev,
-+                res_managed.token_id,
-+                res_managed.token_generation,
-+                res_managed.token_kind,
-+                res_managed.token_flags,
-+            ),
-+            NM_V2_OK
-+        );
-+        {
-             let d = unsafe { &*dev };
-             let g = d.inner.lock().unwrap();
+-            let d = unsafe { &*dev };
+-            let g = d.inner.lock().unwrap();
 -            let as_gen = g.backend.address_space_generation();
 -            let mut p = unsafe { &*batch }.plan.lock().unwrap();
 -            let plan = core::mem::replace(&mut *p, CommandPlan::new(0, BackendKind::XnuAdreno, 0, 0));
@@ -39337,7 +39482,11 @@ index 662199a..51770da 100644
 -            let f = plan.freeze_to_batch(&g.registry, &mut cache, as_gen)
 -                .expect("freeze GMEM batch with draw-bundle FB-fetch barrier");
 -            (f, as_gen)
--        };
++        let oq_cfg = {
++            let b = unsafe { &*batch_oq };
++            let p = b.plan.lock().unwrap();
++            build_nm_pm4_oq_config(p.oq_scratch()).expect("oq_scratch must be populated")
+         };
 -        let hdr = native_metal_schema::validate_command_batch(&frozen.batch_bytes, as_gen)
 -            .expect("validate batch");
 -        let rec_sz = core::mem::size_of::<native_metal_schema::NmCommandRecord>();
@@ -39350,80 +39499,33 @@ index 662199a..51770da 100644
 -            if rec.opcode == native_metal_schema::CommandOpcode::Barrier as u16 {
 -                barrier_flags.push(rec.inline_args[0]);
 -            }
-+            assert!(!g.root_cleaned_cpu_gen.contains_key(&res_managed.token_id));
-         }
+-        }
 -        assert!(!barrier_flags.is_empty(), "expected NM_CMD_BARRIER from NM_V2_DRAW_BUNDLE_FB_FETCH_BARRIER");
 -        assert!(
 -            barrier_flags.iter().all(|&v| v == 1),
 -            "every draw-bundle FB-fetch barrier must set inline_args[0] == 1 (fb_fetch_only=true), got {:?}",
 -            barrier_flags
 -        );
- 
+-
 -        nm_v2_batch_destroy(batch);
-         nm_v2_device_destroy(dev);
-     }
- 
+-        nm_v2_device_destroy(dev);
+-    }
+-
 -    #[test]
 -    fn r5_lrz_pin_blocks_premature_free_and_sweep_reports_retry_ms() {
-+    #[test]
-+    fn ffi_oq_render_pass_visibility_and_zero_overhead_contract() {
-+        assert_eq!(core::mem::size_of::<NmPm4OqConfig>(), 32);
-+        assert_eq!(core::mem::size_of::<NmV2VisibilityPassDesc>(), 56);
-+        assert!(build_nm_pm4_oq_config(None).is_none());
-+
-         let mut dev: *mut NmV2Device = core::ptr::null_mut();
-         assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+-        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+-        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
 -        assert!(!dev.is_null());
++        assert_eq!(oq_cfg.scratch_va, oq_scratch.gpu_va);
++        assert_eq!(oq_cfg.scratch_bytes, 4096);
++        assert_eq!(oq_cfg.scratch_token.id, oq_scratch.token_id);
  
 -        // Allocate a real mock BO to serve as a synthetic lrz_scratch_bo.
 -        let mut info = NmV2ResourceInfo::default();
-+        let mut rt = NmV2ResourceInfo::default();
++        assert_eq!(nm_v2_batch_set_visibility_result(batch_oq, 2, 8), NM_V2_OK);
          assert_eq!(
 -            nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut info),
-+            nm_v2_resource_alloc(
-+                dev,
-+                ResourceKind::Texture2D as u16,
-+                256 * 256 * 4,
-+                4096,
-+                PixelFormat::Bgra8Unorm as u16,
-+                256,
-+                256,
-+                256 * 4,
-+                0,
-+                &mut rt,
-+            ),
-+            NM_V2_OK
-+        );
-+        let mut vis_buf = NmV2ResourceInfo::default();
-+        let mut oq_scratch = NmV2ResourceInfo::default();
-+        assert_eq!(
-+            nm_v2_resource_alloc(
-+                dev,
-+                ResourceKind::Buffer as u16,
-+                64,
-+                4096,
-+                0,
-+                64,
-+                1,
-+                64,
-+                0,
-+                &mut vis_buf,
-+            ),
-+            NM_V2_OK
-+        );
-+        assert_eq!(
-+            nm_v2_resource_alloc(
-+                dev,
-+                ResourceKind::Buffer as u16,
-+                4096,
-+                4096,
-+                0,
-+                4096,
-+                1,
-+                4096,
-+                0,
-+                &mut oq_scratch,
-+            ),
++            nm_v2_batch_draw_primitives(batch_oq, PrimitiveType::TriangleList as u32, 0, 3, 1, 0),
              NM_V2_OK
          );
 -        let tok = NmResourceToken {
@@ -39451,6 +39553,11 @@ index 662199a..51770da 100644
 -            let g = d.inner.lock().unwrap();
 -            assert!(g.lrz_scratch_bo.is_some(), "pinned LRZ BO must survive purge & sweep");
 -        }
++        assert_eq!(nm_v2_batch_set_visibility_result(batch_oq, 0, 0), NM_V2_OK);
++        // Validation negatives.
++        assert_eq!(nm_v2_batch_set_visibility_result(batch_oq, 3, 0), NM_V2_ERR_INVALID_ARG);
++        assert_eq!(nm_v2_batch_set_visibility_result(batch_oq, 1, 4), NM_V2_ERR_INVALID_ARG);
++        assert_eq!(nm_v2_batch_end_render_pass(batch_oq), NM_V2_OK);
  
 -        // 2. Release pin: 3000ms sweep sees unexpired LRZ BO -> retains it and reports retry_ms > 0.
 -        {
@@ -39466,118 +39573,6 @@ index 662199a..51770da 100644
 -            let g = d.inner.lock().unwrap();
 -            assert!(g.lrz_scratch_bo.is_some());
 -        }
-+        let mut rp = NmV2RenderPassDesc::default();
-+        rp.render_width = 256;
-+        rp.render_height = 256;
-+        rp.sample_count = 1;
-+        rp.render_mode = RenderMode::Gmem as u32;
-+        rp.color_count = 1;
-+        rp.colors[0] = NmV2RenderAttachmentDesc {
-+            token_id: rt.token_id,
-+            token_generation: rt.token_generation,
-+            token_kind: rt.token_kind,
-+            token_flags: rt.token_flags,
-+            load_action: LoadAction::Clear as u32,
-+            store_action: StoreAction::Store as u32,
-+            clear_value: [0; 4],
-+        };
- 
--        // 3. Immediate 0ms sweep honors Duration::ZERO -> frees unpinned LRZ BO and reports retry_ms == 0.
--        retry_ms = 999;
--        assert_eq!(nm_v2_device_sweep_idle_pools(dev, 0, &mut retry_ms), NM_V2_OK);
--        assert_eq!(retry_ms, 0);
--        {
--            let d = unsafe { &*dev };
--            let g = d.inner.lock().unwrap();
--            assert!(g.lrz_scratch_bo.is_none());
--        }
-+        // 1. Null visibility descriptor preserves zero OQ overhead.
-+        let mut batch_plain: *mut NmV2CommandBatch = core::ptr::null_mut();
-+        assert_eq!(nm_v2_batch_create(dev, &mut batch_plain), NM_V2_OK);
-+        assert_eq!(
-+            nm_v2_batch_begin_render_pass_mrt_with_visibility(
-+                batch_plain,
-+                &rp,
-+                core::ptr::null(),
-+                0,
-+                0,
-+                core::ptr::null(),
-+            ),
-+            NM_V2_OK
-+        );
-+        assert!({
-+            let b = unsafe { &*batch_plain };
-+            b.plan.lock().unwrap().oq_scratch().is_none()
-+        });
-+        assert_eq!(
-+            nm_v2_batch_draw_primitives(batch_plain, PrimitiveType::TriangleList as u32, 0, 3, 1, 0),
-+            NM_V2_OK
-+        );
-+        assert_eq!(nm_v2_batch_end_render_pass(batch_plain), NM_V2_OK);
-+        let mut fence0 = 0u64;
-+        assert_eq!(nm_v2_batch_commit(dev, batch_plain, &mut fence0), NM_V2_OK);
-+        assert_eq!(nm_v2_wait_fence(dev, fence0, 1_000_000), NM_V2_OK);
-+        nm_v2_batch_destroy(batch_plain);
- 
--        // 4. Simulate as_gen bump replacing lrz_scratch_bo while a Phase-2 commit pin is active:
--        //    retry_pending_bo_frees() MUST NOT free the pinned old LRZ BO prematurely; freeing
--        //    only occurs once lrz_commit_pins drops to 0.
--        let mut info2 = NmV2ResourceInfo::default();
-+        // 2. Active OQ pass + Counting/Disabled + NmPm4OqConfig forwarding.
-+        let mut batch_oq: *mut NmV2CommandBatch = core::ptr::null_mut();
-+        assert_eq!(nm_v2_batch_create(dev, &mut batch_oq), NM_V2_OK);
-+        let vis_desc = NmV2VisibilityPassDesc {
-+            buffer_id: vis_buf.token_id,
-+            buffer_gen: vis_buf.token_generation,
-+            buffer_kind: vis_buf.token_kind,
-+            buffer_flags: vis_buf.token_flags,
-+            visibility_result_type: 0, // Reset
-+            reserved: 0,
-+            scratch_id: oq_scratch.token_id,
-+            scratch_gen: oq_scratch.token_generation,
-+            scratch_kind: oq_scratch.token_kind,
-+            scratch_flags: oq_scratch.token_flags,
-+            scratch_va: oq_scratch.gpu_va,
-+            scratch_bytes: 4096,
-+            scratch_reserved: 0,
-+        };
-         assert_eq!(
--            nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut info2),
-+            nm_v2_batch_begin_render_pass_mrt_with_visibility(
-+                batch_oq,
-+                &rp,
-+                core::ptr::null(),
-+                0,
-+                0,
-+                &vis_desc,
-+            ),
-             NM_V2_OK
-         );
--        let old_lrz_tok = NmResourceToken {
--            id: info2.token_id,
--            generation: info2.token_generation,
--            kind: info2.token_kind,
--            flags: info2.token_flags,
-+        let oq_cfg = {
-+            let b = unsafe { &*batch_oq };
-+            let p = b.plan.lock().unwrap();
-+            build_nm_pm4_oq_config(p.oq_scratch()).expect("oq_scratch must be populated")
-         };
-+        assert_eq!(oq_cfg.scratch_va, oq_scratch.gpu_va);
-+        assert_eq!(oq_cfg.scratch_bytes, 4096);
-+        assert_eq!(oq_cfg.scratch_token.id, oq_scratch.token_id);
-+
-+        assert_eq!(nm_v2_batch_set_visibility_result(batch_oq, 2, 8), NM_V2_OK);
-+        assert_eq!(
-+            nm_v2_batch_draw_primitives(batch_oq, PrimitiveType::TriangleList as u32, 0, 3, 1, 0),
-+            NM_V2_OK
-+        );
-+        assert_eq!(nm_v2_batch_set_visibility_result(batch_oq, 0, 0), NM_V2_OK);
-+        // Validation negatives.
-+        assert_eq!(nm_v2_batch_set_visibility_result(batch_oq, 3, 0), NM_V2_ERR_INVALID_ARG);
-+        assert_eq!(nm_v2_batch_set_visibility_result(batch_oq, 1, 4), NM_V2_ERR_INVALID_ARG);
-+        assert_eq!(nm_v2_batch_end_render_pass(batch_oq), NM_V2_OK);
-+
 +        let mut bad_vis = vis_desc;
 +        bad_vis.scratch_va += 4;
 +        assert_eq!(
@@ -39591,31 +39586,18 @@ index 662199a..51770da 100644
 +            ),
 +            NM_V2_ERR_INVALID_ARG
 +        );
-+
+ 
+-        // 3. Immediate 0ms sweep honors Duration::ZERO -> frees unpinned LRZ BO and reports retry_ms == 0.
+-        retry_ms = 999;
+-        assert_eq!(nm_v2_device_sweep_idle_pools(dev, 0, &mut retry_ms), NM_V2_OK);
+-        assert_eq!(retry_ms, 0);
 +        let mut fence1 = 0u64;
 +        assert_eq!(nm_v2_batch_commit(dev, batch_oq, &mut fence1), NM_V2_OK);
 +        assert_eq!(nm_v2_wait_fence(dev, fence1, 1_000_000), NM_V2_OK);
          {
              let d = unsafe { &*dev };
--            let mut g = d.inner.lock().unwrap();
--            g.lrz_commit_pins = 1;
--            g.queue_lrz_bo_free(old_lrz_tok);
--            g.retry_pending_bo_frees();
--            g.drain_pending_lrz_bo_frees();
--            assert_eq!(g.pending_lrz_bo_frees.len(), 1, "pinned old LRZ BO must remain deferred");
--            assert!(g.backend.bo_descriptor(old_lrz_tok).is_some(), "pinned old LRZ BO must stay mapped");
--        }
--        retry_ms = 0;
--        assert_eq!(nm_v2_device_sweep_idle_pools(dev, 3000, &mut retry_ms), NM_V2_OK);
--        assert!(retry_ms >= 100, "pending_lrz_bo_frees must request sweep retry while pinned");
--        {
--            let d = unsafe { &*dev };
--            let mut g = d.inner.lock().unwrap();
--            g.lrz_commit_pins = 0;
--            g.drain_pending_lrz_bo_frees();
--            assert!(g.pending_lrz_bo_frees.is_empty(), "old LRZ BO must free once pin drops");
--            assert!(g.backend.bo_descriptor(old_lrz_tok).is_none());
-+            let g = d.inner.lock().unwrap();
+             let g = d.inner.lock().unwrap();
+-            assert!(g.lrz_scratch_bo.is_none());
 +            let bytes = &g.last_frozen_batch_bytes;
 +            let hdr = unsafe { &*(bytes.as_ptr().cast::<native_metal_schema::NmCommandBatchHeader>()) };
 +            let cmds = unsafe {
@@ -39643,12 +39625,47 @@ index 662199a..51770da 100644
          }
 +        nm_v2_batch_destroy(batch_oq);
  
+-        // 4. Simulate as_gen bump replacing lrz_scratch_bo while a Phase-2 commit pin is active:
+-        //    retry_pending_bo_frees() MUST NOT free the pinned old LRZ BO prematurely; freeing
+-        //    only occurs once lrz_commit_pins drops to 0.
+-        let mut info2 = NmV2ResourceInfo::default();
+-        assert_eq!(
+-            nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut info2),
+-            NM_V2_OK
+-        );
+-        let old_lrz_tok = NmResourceToken {
+-            id: info2.token_id,
+-            generation: info2.token_generation,
+-            kind: info2.token_kind,
+-            flags: info2.token_flags,
+-        };
+-        {
+-            let d = unsafe { &*dev };
+-            let mut g = d.inner.lock().unwrap();
+-            g.lrz_commit_pins = 1;
+-            g.queue_lrz_bo_free(old_lrz_tok);
+-            g.retry_pending_bo_frees();
+-            g.drain_pending_lrz_bo_frees();
+-            assert_eq!(g.pending_lrz_bo_frees.len(), 1, "pinned old LRZ BO must remain deferred");
+-            assert!(g.backend.bo_descriptor(old_lrz_tok).is_some(), "pinned old LRZ BO must stay mapped");
+-        }
+-        retry_ms = 0;
+-        assert_eq!(nm_v2_device_sweep_idle_pools(dev, 3000, &mut retry_ms), NM_V2_OK);
+-        assert!(retry_ms >= 100, "pending_lrz_bo_frees must request sweep retry while pinned");
+-        {
+-            let d = unsafe { &*dev };
+-            let mut g = d.inner.lock().unwrap();
+-            g.lrz_commit_pins = 0;
+-            g.drain_pending_lrz_bo_frees();
+-            assert!(g.pending_lrz_bo_frees.is_empty(), "old LRZ BO must free once pin drops");
+-            assert!(g.backend.bo_descriptor(old_lrz_tok).is_none());
 +        for r in [oq_scratch, vis_buf, rt] {
 +            assert_eq!(
 +                nm_v2_resource_destroy(dev, r.token_id, r.token_generation, r.token_kind, r.token_flags),
 +                NM_V2_OK
 +            );
-+        }
+         }
+-
          nm_v2_device_destroy(dev);
      }
  
@@ -41244,12 +41261,7 @@ index 662199a..51770da 100644
          );
 -        assert_eq!(nm_v2_batch_draw_primitives(batch, PrimitiveType::TriangleList as u32, 0, 3, 1, 0), NM_V2_OK);
 -        assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
-+        let mut f2 = 0u64;
-+        assert_eq!(nm_v2_batch_commit(dev, b2, &mut f2), NM_V2_OK);
-+        assert_eq!(f2, 2);
-+        assert_eq!(nm_v2_wait_fence(dev, f2, 1_000_000_000), NM_V2_OK);
-+        nm_v2_batch_destroy(b2);
- 
+-
 -        let frozen = {
 -            let b = unsafe { &*batch };
 -            let mut p = b.plan.lock().unwrap();
@@ -41306,6 +41318,12 @@ index 662199a..51770da 100644
 -            }
 -        }
 -        assert!(saw_vp_gl_flag && saw_db_flags && saw_ext2_gl_flag);
++        let mut f2 = 0u64;
++        assert_eq!(nm_v2_batch_commit(dev, b2, &mut f2), NM_V2_OK);
++        assert_eq!(f2, 2);
++        assert_eq!(nm_v2_wait_fence(dev, f2, 1_000_000_000), NM_V2_OK);
++        nm_v2_batch_destroy(b2);
++
 +        // 4. Another empty batch after fence 2 reuses fence 2.
 +        let mut b3: *mut NmV2CommandBatch = core::ptr::null_mut();
 +        assert_eq!(nm_v2_batch_create(dev, &mut b3), NM_V2_OK);
@@ -41830,6 +41848,15 @@ index 662199a..51770da 100644
  
 -        nm_v2_device_destroy(dev);
 +    #[test]
++    fn occlusion_is_on_unless_disabled() {
++        assert!(parse_nm_occlude_mode(""));
++        assert!(parse_nm_occlude_mode("gta4l-nm-occlude=1 debug=0"));
++        assert!(parse_nm_occlude_mode("xgta4l-nm-occlude=0"));
++        assert!(!parse_nm_occlude_mode("debug=0 gta4l-nm-occlude=0"));
+     }
+ 
+     #[test]
+-    fn heap_ubwc_alloc_inits_flags_when_unaliased_and_preserves_live_overlap() {
 +    fn prof_dcap_reports_planner_trace_indices_and_generation() {
 +        use metal_plan::draw_occlude::{
 +            AliasHit, OccludePassTrace, OccludeTrace, ALIAS_BINDLESS_REF, ALIAS_SAME_TOKEN, PASS_ALIAS, PASS_MSAA,
@@ -41883,10 +41910,9 @@ index 662199a..51770da 100644
 +        // No agreeing pass at all.
 +        let none = OccludeTrace { passes: vec![OccludePassTrace { w: 1, h: 1, ..Default::default() }], codes: vec![] };
 +        assert!(prof_dcap_match_occl(&none, &[blit, a, b], 1).is_none());
-     }
- 
-     #[test]
--    fn heap_ubwc_alloc_inits_flags_when_unaliased_and_preserves_live_overlap() {
++    }
++
++    #[test]
 +    fn pass_profile_effect_attribution_and_chains() {
 +        assert_eq!(core::mem::size_of::<NmPm4PassProfileExt>(), 192);
 +        // All 12 classes by name (case-insensitive, vblur before blur, specific before ca_).
@@ -42856,7 +42882,8 @@ index 662199a..51770da 100644
 +}
  
 -        nm_v2_device_destroy(dev);
-+/// `gta4l-nm-occlude=1` in Darwin `kern.bootargs` (`NATIVE_METAL_A610_OCCLUDE=0|1` overrides).
++/// Hidden-draw elimination: on unless Darwin `kern.bootargs` has `gta4l-nm-occlude=0` (default on since gpu143;
++/// `NATIVE_METAL_A610_OCCLUDE=0|1` overrides).
 +fn nm_occlude_mode_enabled() -> bool {
 +    match std::env::var("NATIVE_METAL_A610_OCCLUDE").as_deref() {
 +        Ok("1") => return true,
@@ -42870,7 +42897,7 @@ index 662199a..51770da 100644
 -    fn wait_spin_budget_timeout_and_status_page_guards() {
 -        use backend_xnu_adreno::abi::status_page::{FLAG_IRQ_RETIRE, FLAG_POISONED};
 +fn parse_nm_occlude_mode(bootargs: &str) -> bool {
-+    bootargs.split_ascii_whitespace().any(|tok| tok == "gta4l-nm-occlude=1")
++    !bootargs.split_ascii_whitespace().any(|tok| tok == "gta4l-nm-occlude=0")
 +}
  
 -        assert_eq!(parse_wait_spin_budget_ns(None), 15_000);
