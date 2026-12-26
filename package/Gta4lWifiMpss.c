@@ -900,6 +900,20 @@ wp_w2_rpm_init(struct wp_w2_state *w2)
 volatile uint32_t gta4l_wifi_cx_level_voted;
 
 static int
+wp_w2_rpm_vote_both(struct wp_w2_state *w2, const char *label,
+    uint32_t type, uint32_t id, uint32_t key, uint32_t value)
+{
+	int sleep;
+	int active;
+
+	sleep = wp_w2_rpm_vote(w2, label, GTA4L_WIFI_RPM_STATE_SLEEP,
+	    type, id, key, value);
+	active = wp_w2_rpm_vote(w2, label, GTA4L_WIFI_RPM_STATE_ACTIVE,
+	    type, id, key, value);
+	return sleep == 1 && active == 1;
+}
+
+static int
 wp_w2_rpm_votes(struct wp_w2_state *w2)
 {
 	static const uint32_t ldos[4] = {
@@ -938,24 +952,80 @@ wp_w2_rpm_votes(struct wp_w2_state *w2)
 	    GTA4L_WIFI_RPM_STATE_SLEEP, GTA4L_WIFI_RPM_RES_RWCX,
 	    GTA4L_WIFI_RPM_RES_ID_CX, GTA4L_WIFI_RPM_KEY_LEVEL,
 	    GTA4L_WIFI_RPM_LEVEL_CX);
-	if (wp_ddr_max != 0) {
-		(void)wp_w2_rpm_vote(w2, "scaling-sleep",
-		    GTA4L_WIFI_RPM_STATE_SLEEP, GTA4L_WIFI_RPM_RES_MISC_CLK,
-		    GTA4L_WIFI_RPM_RES_ID_SCALING,
-		    GTA4L_WIFI_RPM_KEY_ENABLE, 1u);
-		(void)wp_w2_rpm_vote(w2, "scaling-active",
-		    GTA4L_WIFI_RPM_STATE_ACTIVE, GTA4L_WIFI_RPM_RES_MISC_CLK,
-		    GTA4L_WIFI_RPM_RES_ID_SCALING,
-		    GTA4L_WIFI_RPM_KEY_ENABLE, 1u);
-		(void)wp_w2_rpm_vote(w2, "bimc-max",
-		    GTA4L_WIFI_RPM_STATE_ACTIVE, GTA4L_WIFI_RPM_RES_MEM_CLK,
-		    GTA4L_WIFI_RPM_RES_ID_BIMC, GTA4L_WIFI_RPM_KEY_RATE,
-		    GTA4L_WIFI_RPM_DDR_MAX_KHZ);
-	}
 	for (i = 0u; i < 4u; i++) {
 		(void)wp_w2_rpm_vote(w2, "ldo-active",
 		    GTA4L_WIFI_RPM_STATE_ACTIVE, GTA4L_WIFI_RPM_RES_LDOA,
 		    ldos[i], GTA4L_WIFI_RPM_KEY_SWEN, 1u);
+	}
+	if (wp_ddr_max != 0) {
+		/* Linux clk-smd-rpm.c handoff votes every RPM clock active and
+		 * sleep before making the MISC_CLK id 2 scaling-enable vote, or
+		 * unvoted buses drop to their minimum/0 kHz floor. */
+		static const struct {
+			const char *label;
+			uint32_t type, id, key, value;
+		} handoff[] = {
+			{ "handoff-qdss", GTA4L_WIFI_RPM_RES_MISC_CLK,
+			    GTA4L_WIFI_RPM_RES_ID_QDSS,
+			    GTA4L_WIFI_RPM_KEY_ENABLE, 1u },
+			{ "handoff-snoc-periph", GTA4L_WIFI_RPM_RES_BUS_CLK,
+			    GTA4L_WIFI_RPM_RES_ID_SNOC_PERIPH,
+			    GTA4L_WIFI_RPM_KEY_RATE,
+			    GTA4L_WIFI_RPM_RATE_MAX },
+			{ "handoff-cnoc", GTA4L_WIFI_RPM_RES_BUS_CLK,
+			    GTA4L_WIFI_RPM_RES_ID_CNOC,
+			    GTA4L_WIFI_RPM_KEY_RATE,
+			    GTA4L_WIFI_RPM_RATE_MAX },
+			{ "handoff-snoc", GTA4L_WIFI_RPM_RES_BUS_CLK,
+			    GTA4L_WIFI_RPM_RES_ID_SNOC,
+			    GTA4L_WIFI_RPM_KEY_RATE,
+			    GTA4L_WIFI_RPM_RATE_MAX },
+			{ "handoff-snoc-lpass", GTA4L_WIFI_RPM_RES_BUS_CLK,
+			    GTA4L_WIFI_RPM_RES_ID_SNOC_LPASS,
+			    GTA4L_WIFI_RPM_KEY_RATE,
+			    GTA4L_WIFI_RPM_RATE_MAX },
+			{ "handoff-mmnrt", GTA4L_WIFI_RPM_RES_MMAXI_CLK,
+			    GTA4L_WIFI_RPM_RES_ID_MMNRT,
+			    GTA4L_WIFI_RPM_KEY_RATE,
+			    GTA4L_WIFI_RPM_RATE_MAX },
+			{ "handoff-mmrt", GTA4L_WIFI_RPM_RES_MMAXI_CLK,
+			    GTA4L_WIFI_RPM_RES_ID_MMRT,
+			    GTA4L_WIFI_RPM_KEY_RATE,
+			    GTA4L_WIFI_RPM_RATE_MAX },
+			{ "handoff-qup", GTA4L_WIFI_RPM_RES_QUP_CLK,
+			    GTA4L_WIFI_RPM_RES_ID_QUP,
+			    GTA4L_WIFI_RPM_KEY_RATE,
+			    GTA4L_WIFI_RPM_RATE_MAX },
+			{ "handoff-ipa", GTA4L_WIFI_RPM_RES_IPA_CLK,
+			    GTA4L_WIFI_RPM_RES_ID_IPA,
+			    GTA4L_WIFI_RPM_KEY_RATE,
+			    GTA4L_WIFI_RPM_RATE_MAX },
+			{ "handoff-ce1", GTA4L_WIFI_RPM_RES_CE_CLK,
+			    GTA4L_WIFI_RPM_RES_ID_CE,
+			    GTA4L_WIFI_RPM_KEY_RATE,
+			    GTA4L_WIFI_RPM_RATE_MAX },
+			{ "handoff-bimc", GTA4L_WIFI_RPM_RES_MEM_CLK,
+			    GTA4L_WIFI_RPM_RES_ID_BIMC,
+			    GTA4L_WIFI_RPM_KEY_RATE,
+			    GTA4L_WIFI_RPM_DDR_MAX_KHZ },
+		};
+		int handoff_ok = 1;
+
+		for (i = 0u; i < sizeof(handoff) / sizeof(handoff[0]); i++) {
+			if (wp_w2_rpm_vote_both(w2, handoff[i].label,
+			    handoff[i].type, handoff[i].id, handoff[i].key,
+			    handoff[i].value) != 1) {
+				handoff_ok = 0;
+			}
+		}
+		if (handoff_ok != 0) {
+			(void)wp_w2_rpm_vote_both(w2, "scaling",
+			    GTA4L_WIFI_RPM_RES_MISC_CLK,
+			    GTA4L_WIFI_RPM_RES_ID_SCALING,
+			    GTA4L_WIFI_RPM_KEY_ENABLE, 1u);
+		} else {
+			GTA4L_WIFI_LOG("ddr-max handoff failed scaling=off");
+		}
 	}
 	return critical;
 }

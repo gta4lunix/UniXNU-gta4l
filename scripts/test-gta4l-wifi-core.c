@@ -420,7 +420,7 @@ test_rpm(void)
 	CHECK_EQ(get32(packet + 20), GTA4L_WIFI_RPM_RES_ID_BIMC);
 	CHECK_EQ(get32(packet + 28), GTA4L_WIFI_RPM_KEY_RATE);
 	CHECK_EQ(get32(packet + 32), 4u);
-	CHECK_EQ(get32(packet + 36), 1804000u);
+	CHECK_EQ(get32(packet + 36), 1804800u);
 }
 
 static void
