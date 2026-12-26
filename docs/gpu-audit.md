@@ -2764,3 +2764,45 @@ python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu170/log.log" --test "74
 ```
 
 **Reading.** The bounded audit removed the continuous audit overhead and restored the measured swipe rate to 40.00 FPS with `fa=0/0/0` in loops 8–21. The NativeMetal geometry skip cut occlusion batch time from 3.10–3.14 ms to 2.43–2.54 ms without increasing cache maintenance; keep occlusion enabled. The +0.97 FPS against gpu165 is below the 1.5 FPS isolation threshold and the run still enabled timing flags, so the frame-rate difference is not attributed to one change. The next boot enables `gta4l-nm-batch=6` to measure split cache cleaning, with per-gesture logging from `16bfc85` breaking down the four gestures.
+
+#### gpu172, split cache cleaning and per-gesture pacing [H]
+
+The macOS 26 artifact from run `51992456928` used NativeMetal `7b8620c`, patch `bafa14f4`, signed binary `f372c780` and CDHash `d5a10d79` (a3d62), packaged on board revision `440346f`; the kernel carried the per-gesture logging from `16bfc85`. The tree kernel was `b9c21a82`, the patched input `0083c0f2` and the embedded kernel `06fcbeec`. The image at `out/gta4l/combined2/boot-18-gpu172.img` (BOOT `a7ed3c01`, payload `b612eeb8`) passed 18 gates with 996 effective argument bytes, BOOT readback and protected checks; p69 changed from `540e4873` to `70ae6d03`. The SM-T505N reached Apple USB at 190 s and returned to TWRP at 764 s. Generation 404 had all 22 loops with zero missing or torn blocks (decoded log SHA-256 prefix `86adf40e0ceaa01d`).
+
+The boot matched gpu171 except for `gta4l-nm-batch=6` in place of `=2`, the new a3d62 bundle and the gesture-logging kernel. Loops 8–21 measured 744.994–745.004 MHz with no thermal cap (peak 55.4 °C), fault, rejection, recovery or timeout. All 5,294 flips used exact fences with `back_reuse=0`, `gpu_timeouts=0`, `latch_timeouts=0` and `fails=0`.
+
+**Split cache cleaning.** Both batch reports used the split path on every recorded batch (`p1964` with `n1964`, `p2636` with `n2636`). Cache-clean stage `bs c` fell from gpu171's 2,167–2,190 µs to 1,639–1,905 µs with the same roots and bytes (27 roots, 5,207 KiB vs 25 roots, 5,335 KiB), saving 0.28–0.53 ms per batch. Occlusion (`o` 2,401–2,530 µs), pin (`p` 115–117 µs), PM4 emission (`e` 1,128 µs) and submit (`k` 635 µs) stayed in range. Commit wall time fell from gpu171's mean/median 8,178/8,108 µs to 7,742/7,671 µs.
+
+**Bounded audit.** The fifth summary at 439.4 s covered `frames=1280 flip_frames=85 flip_tiles=334 same_surface=3 copybacks=1278`, with `black frames=1280 returns=0 tiles=0 peak=0`. Loop 6 still sampled 63 frames (`fa=63/4449/9509`); loop 7 through loop 21 reported `fa=0/0/0`, so measured loops 8–21 had no audit overhead.
+
+| Loops 8–21 | gpu171 | gpu172 | Δ |
+| --- | ---: | ---: | ---: |
+| Swipe rate | 40.00 FPS | 41.05 FPS | +1.06 FPS |
+| One-refresh share | 54.33% | 57.15% | +2.82 pp |
+| Flip gap over 34 ms | 5.33% | 5.88% | +0.55 pp |
+| Flip gap p95 | 33.94 ms | 34.08 ms | +0.14 ms |
+| Compositor GPU job | 11.05 ms | 11.49 ms | +0.44 ms |
+| Motion WS job | 14.68 ms | 14.75 ms | +0.07 ms |
+| Motion kernel job | 3.89 ms | 4.03 ms | +0.14 ms |
+| Input p95 | 237.54 ms | 239.09 ms | +1.56 ms |
+| First response | 182.74 ms | 190.62 ms | +7.88 ms |
+| Home large redraw | 126.36 ms | 124.64 ms | −1.72 ms |
+| Cache clean stage (`bs c`) | 2.17–2.19 ms | 1.64–1.91 ms | −0.28 to −0.53 ms |
+| Commit wall mean / median | 8.18 / 8.11 ms | 7.74 / 7.67 ms | −0.44 ms |
+
+Per-gesture medians over loops 8–21 (each reconciles with the loop motion totals):
+
+| Gesture | Swipe FPS | WS job | Kernel job |
+| --- | ---: | ---: | ---: |
+| Widgets | 37.50 | 19.79 ms | 4.61 ms |
+| Back | 43.45 | 15.43 ms | 3.59 ms |
+| Search | 38.40 | 15.55 ms | 5.00 ms |
+| Home | 44.35 | 10.06 ms | 3.41 ms |
+
+Replay:
+
+```sh
+python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu171/log.log" --test "745:$LOGS/gpu172/log.log"
+```
+
+**Reading.** Split cleaning did not halve the stage or frame time, but the `bs c` stage fell by 0.28–0.53 ms and commit wall by 0.44 ms on every split batch, with no fault or ordering regression; keep `gta4l-nm-batch=6` as a candidate pending a second run. The +1.06 FPS gain is below the 1.5 FPS isolation threshold. The gesture split shows where the remaining budget goes: the widget page has a 19.8 ms compositor job and Search has a 15.5 ms compositor plus 5.0 ms kernel job, while Home already reaches 44.35 FPS with a 10.1 ms compositor job. The next optimization should target the widget-page compositor job and the per-batch CPU stages, not the GPU clock.
