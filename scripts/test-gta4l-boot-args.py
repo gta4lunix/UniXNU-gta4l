@@ -19,6 +19,13 @@ diagnostic/logging controls. This gate pins:
   - the archive, defconfig force-load, patch series entries and XNU patch;
   - the unchanged 17.7.11 command line and diagnostic budget.
 
+With --effective PAYLOAD_JSON it instead replays the boot-time merge for
+the kernel_args a built payload actually carries (the configured line,
+then the longest supported panel token, then each missing default only
+if it still fits) and fails if any compiled default would be dropped.
+Gta4lBootArgs.c skips such a default silently; losing
+offline-mobile-graphics-load=1 this way stopped two diagnostic boots.
+
 No kernel, image or device is touched.
 """
 import argparse
@@ -83,6 +90,37 @@ def defaults_list():
     return args
 
 
+LONGEST_PANEL = 'gta4l-touch-nt-panel=hx83102e_tianma_tianma_al'
+
+
+def merge(command_line, defaults, limit=1024):
+    """Replay gta4l_boot_args_effective: (line, dropped defaults)."""
+    line = command_line[:limit - 1]
+    dropped = []
+    for arg in defaults:
+        key = arg.partition('=')[0]
+        if key in {a.partition('=')[0] for a in line.split()}:
+            continue
+        if len(line) + 1 + len(arg) < limit:
+            line += ' ' + arg
+        else:
+            dropped.append(arg)
+    return line, dropped
+
+
+def check_effective(report):
+    import json
+    args = json.loads(Path(report).read_text())['kernel_args']
+    configured = args if isinstance(args, str) else ' '.join(args)
+    line, dropped = merge(configured + ' ' + LONGEST_PANEL, defaults_list())
+    print(f'boot args effective: configured {len(configured)} B, with the '
+          f'longest panel token {len(line)} B, headroom {1023 - len(line)} B, '
+          f'dropped {" ".join(dropped) or "none"}')
+    if dropped:
+        raise SystemExit('boot-args budget failed: the kernel would drop ' +
+                         ' '.join(dropped) + '; shorten the configured line')
+
+
 def lookup(pairs, key):
     """XNU boot-arg lookup: exact key name, first list wins."""
     for pair in pairs:
@@ -95,7 +133,12 @@ def lookup(pairs, key):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--require', action='store_true')
+    parser.add_argument('--effective', type=Path, metavar='PAYLOAD_JSON',
+                        help='check the kernel_args of a built payload report')
     args = parser.parse_args()
+    if args.effective:
+        check_effective(args.effective)
+        return
     paths = [BOARD, DEFAULTS, DEFCONFIG, PATCH, SOURCE, BUILD, *SERIES]
     for path in paths:
         if not path.is_file():

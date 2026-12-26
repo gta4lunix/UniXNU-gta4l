@@ -15,6 +15,16 @@ are reserved for shared system policy and diagnostic/logging controls. For
 arguments, 246 bytes) and is compiled into `libGta4lBootArgs.a` by
 `scripts/build-gta4l-boot-args.py`.
 
+At boot `Gta4lBootArgs.c` builds a 1,024-byte effective line. It starts with
+the configured arguments, then the live `gta4l-touch-nt-panel=<panel>` token,
+then every default whose key is absent. A default that no longer fits is
+skipped without a message. Losing `offline-mobile-graphics-load=1` this way
+stops the boot before the persistent log starts (`gpu143`, `gpu145`). Keep the
+configured line short enough that every default still fits with the longest
+supported panel token: at most 729 bytes. `scripts/test-gta4l-boot-args.py
+--effective <payload.json>` replays the merge for a built payload and fails if
+any default would be dropped. Run it before flashing a diagnostic image.
+
 | Argument | Owner | Effect |
 | --- | --- | --- |
 | `disable-watchdogd=1` | XNU | Disable the userspace watchdog job |
