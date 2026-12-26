@@ -4,10 +4,12 @@
 // walk, and every refusal. The 141 words were checked against NativeMetal's IbWriter::emit_a610_a2d_copy (identical apart from
 // the leading CACHE_INVALIDATE and the trailing WFI) and against Mesa 85fda3b's generated pack functions (docs/gpu-audit.md).
 #include <stdio.h>
+#include <stdbool.h>
 #include <string.h>
 
 #include "Gta4lGpuHw.h"
 #include "Gta4lGpuPresent.h"
+#include "frame-pulse.h"
 
 static unsigned checks, failures;
 #define CHECK(cond) do { ++checks; if (!(cond)) { ++failures; printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #cond); } } while (0)
@@ -116,6 +118,19 @@ build(uint32_t *w, uint32_t capacity, struct gta4l_present_copy a, int two, stru
 int
 main(void)
 {
+	CHECK(gta4lNearBlack(0xff0f0f0fu) && gta4lNearBlack(0));
+	CHECK(!gta4lNearBlack(0x00100000u) && !gta4lNearBlack(0x1000u) && !gta4lNearBlack(0x10u));
+	uint8_t state = 0;
+	CHECK(!gta4lBlackPulse(&state, 950, 950));
+	CHECK(!gta4lBlackPulse(&state, 0, 950));
+	for (unsigned n = 1; n <= 5; n++) {
+		for (unsigned i = 0; i < n; i++) CHECK(!gta4lBlackPulse(&state, 713, 950));
+		CHECK(gta4lBlackPulse(&state, 237, 950) == (n <= 3));
+	}
+	CHECK(!gta4lBlackPulse(&state, 712, 950));
+	CHECK(!gta4lBlackPulse(&state, 0, 950));
+	CHECK(!gta4lBlackPulse(&state, 0, 0) && state == 0);
+
 	// One long frame may miss several refreshes at different stages.
 	CHECK(gta4l_present_stage_at(100, 200, 250, 350, 450, 600) == GTA4L_WAIT_REQUEST);
 	CHECK(gta4l_present_stage_at(100, 300, 250, 350, 450, 600) == GTA4L_WAIT_SWAP);

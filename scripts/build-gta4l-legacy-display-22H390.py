@@ -2559,6 +2559,27 @@ void
 // (gpu53-gpu58: parts of the screen showing an earlier frame). The event names the tiles, the frame gaps and the
 // surfaces of N, N-1 and N-2: the same surface as N-2 means the compositor did not redraw the region in a reused
 // buffer; a different one means the GPU drew stale content.
+// A black interval during motion can have different images on both sides.
+// State 1 is a light tile, 2..4 count one to three dark samples after it.
+// Mixed, sustained dark and initial dark tiles cannot complete a pulse.
+static inline bool gta4lNearBlack(uint32_t pixel)
+{
+	return (pixel & 0x00f0f0f0u) == 0;
+}
+
+static inline bool gta4lBlackPulse(uint8_t *state, uint32_t dark, uint32_t samples)
+{
+	const uint8_t before = *state;
+	if (samples && dark <= samples / 4) {
+		*state = 1;
+		return before >= 2 && before <= 4;
+	}
+	*state = samples && dark >= samples - samples / 4 && before && before < 4 ? before + 1 : 0;
+	return false;
+}
+
+static uint8_t gta4lBlackState[80];
+static uint32_t gta4lBlackFrames, gta4lBlackTiles, gta4lBlackPeak;
 static uint32_t gta4lAuditHash[2][80];
 static uint64_t gta4lAuditTime[2];
 static uint32_t gta4lAuditSurf[2];
@@ -2574,6 +2595,8 @@ gta4lFrameAudit(const void *pixels, uint64_t stride, uint32_t width, uint32_t he
 	if (!gta4lAudit || !pixels || width < 64 || height < 80) return;
 	uint32_t hash[80];
 	const uint32_t tileW = width / 8, tileH = height / 10;
+	const uint32_t samples = ((tileW + 7) / 8) * ((tileH + 3) / 4);
+	uint32_t pulses = 0;
 	// The A610 presented this frame, so the source's cached mapping was not invalidated: drop the sampled rows' lines first (a
 	// quarter of the frame), or the hash could read an earlier frame's lines.
 	for (uint32_t ty = 0; invalidate && ty < 10; ++ty) {
@@ -2582,17 +2605,27 @@ gta4lFrameAudit(const void *pixels, uint64_t stride, uint32_t width, uint32_t he
 	}
 	for (uint32_t ty = 0; ty < 10; ++ty) {
 		for (uint32_t tx = 0; tx < 8; ++tx) {
-			uint32_t h = 2166136261u;
+			uint32_t h = 2166136261u, dark = 0;
 			for (uint32_t y = ty * tileH; y < (ty + 1) * tileH; y += 4) {
 				const uint32_t *row = reinterpret_cast<const uint32_t *>(
 				    reinterpret_cast<const uint8_t *>(pixels) + (uint64_t)y * stride);
 				for (uint32_t x = tx * tileW; x < (tx + 1) * tileW; x += 8) {
-					h ^= row[x];
+					const uint32_t pixel = row[x];
+					dark += gta4lNearBlack(pixel);
+					h ^= pixel;
 					h *= 16777619u;
 				}
 			}
 			hash[ty * 8 + tx] = h;
+			pulses += gta4lBlackPulse(&gta4lBlackState[ty * 8 + tx], dark, samples);
 		}
+	}
+	if (pulses) {
+		++gta4lBlackFrames;
+		gta4lBlackTiles += pulses;
+		if (pulses > gta4lBlackPeak) gta4lBlackPeak = pulses;
+		if (gta4lBlackFrames <= 64)
+			IOLog("GTA4L-FA pulse f=%u tiles=%u\n", gta4lAuditFrames, pulses);
 	}
 	const uint64_t now = mach_absolute_time();
 	const uint32_t surf = (uint32_t)(((uintptr_t)surface >> 4) & 0xffffu);
@@ -2630,6 +2663,8 @@ gta4lFrameAudit(const void *pixels, uint64_t stride, uint32_t width, uint32_t he
 	gta4lAuditSurf[1] = gta4lAuditSurf[0];
 	gta4lAuditSurf[0] = surf;
 	if ((++gta4lAuditFrames & 255u) == 0) {
+		IOLog("GTA4L-FA black frames=%u returns=%u tiles=%u peak=%u\n", gta4lAuditFrames,
+		    gta4lBlackFrames, gta4lBlackTiles, gta4lBlackPeak);
 		IOLog("GTA4L-FA sum frames=%u flip_frames=%u flip_tiles=%u same_surface=%u copybacks=%u\n", gta4lAuditFrames,
 		    gta4lAuditFlipFrames, gta4lAuditFlipTiles, gta4lAuditSameSurf, gta4lCopyBacks);
 		// Presentation cost per frame (us) since the previous summary, and the frame rate over that span. This frame's own

@@ -503,9 +503,14 @@ def check_hw(scratch):
 
 
 def check_present(scratch):
+    # Compile the generated display's actual diagnostic helpers.
+    display = DISPLAY.read_text()
+    start = display.index('static inline bool gta4lNearBlack(')
+    end = display.index('static uint8_t gta4lBlackState[', start)
+    (scratch / 'frame-pulse.h').write_text(display[start:end])
     out = compile_run(scratch, 'test-gpu-present',
                       [CORE, HW, WIFI_CORE, PRESENT_TEST],
-                      r'^PASS gta4l gpu present \((\d+) checks\)$')
+                      r'^PASS gta4l gpu present \((\d+) checks\)$', include=scratch)
     assert int(re.search(r'\((\d+) checks\)', out).group(1)) >= 1000
 
 
