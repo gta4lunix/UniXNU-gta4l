@@ -2452,3 +2452,10 @@ NativeAdrenoSubmit then drops the guilty job and replays the rest. `gta4l-gpu-ha
 - **Per gesture:** 44 gesture pairs, first response −1.0 ms paired median, 600 MHz faster in 24/44. gpu147's +14 ms first-response difference did not repeat.
 - **Screenshots:** within 11 pixels of gpu146 at every checkpoint.
 - **Reading:** two boots agree: 600 MHz shortens backboardd's GPU job by 13–15% and raises the swipe frame rate by about 8.6%, with no first-response cost. The settle-tail gap stays slightly longer (+15 ms).
+- **Audit (second model) of gpu147+gpu148:** over all 22 pairs the GPU job is −2.1 ms (21/22) and the corrected swipe frame rate +8.45% (20/22; frame rate now from the exact refresh misses). First response stays inconclusive (+4.8 ms, 8/22 faster). `tail_max` measures gaps between presentation requests in the 650 ms settle phase, so it follows sparse redraws after motion, not dropped refreshes; it stays a diagnostic. Gesture 1's first response of about 330 ms is the 300 ms horizontal swipe itself. The audit also found that a refused raise from XO left the thermal tick treating a possibly running clock as parked (fixed in `21d4835`).
+
+**`gpu149`: thermal qualification** (600 MHz, `gta4l-gpu-thermal-dc=500`, 28 loops so the last loop asks for 600 MHz; kernel `21d4835`, bundle `a3d55`) `[H]`:
+- **Run:** booted (Apple USB at 194 s), all 28 loops, back in TWRP at 928 s. No VM fault, rejection, timeout, recovery, clock failure or stale selection; no invalid reading.
+- **Cap:** `metal thermal capped: gpu=50.1C` at 357 s, as loop 0 ended. Every later loop scheduled for 600 MHz selected and measured 465.0 MHz (loops 1–27), while the GPU stayed between 42 and 52.9 °C, inside the hysteresis band.
+- **Release:** `metal thermal released: gpu=39.8C ... gfx3d 600 MHz` at 754 s, after the loops, with loop 27's 600 MHz request pending. The selected source went back to 600 MHz; no load followed to measure it.
+- **Reading:** the cap, the hold through the band and the release threshold work on hardware. Restoring 600 MHz under load after a release is not yet measured.
