@@ -966,15 +966,14 @@ extern "C" void native_adreno_submit_will_kick(void)
 // the idle thread, while gfx3d is parked on XO under gClockLock (clk_alpha_pll_disable / set rate / enable order); the next
 // submission's raise then selects PLL1 at its new rate.
 extern "C" volatile uint32_t gta4l_wifi_cx_level_voted __attribute__((weak));
-// 600 MHz (gta4l-gpu-mhz=600, default 465; the owner approved a 465/600 MHz A/B on 2026-12-24): the next OPP, for every
-// speed bin, at VDDCX svs_plus (RPM level 192; the Wi-Fi stack's vote is 416). Power-up writes PLL0's Linux configuration (L 0x3e, alpha_hi 0x80: 1200 MHz, VCO 1000-2000 MHz) and
-// leaves it off; pll0Enable() starts it with those values (clk_alpha_pll_enable order) once the 465 MHz retune is done, and
-// touch mode 5 then alternates 465 and 600 MHz loop by loop. gGpuMhzState: 0 not tried, 1 PLL0 locked, 2 it did not lock.
-// 745 MHz (gta4l-gpu-mhz=745, diagnostic only, touch mode 5 without A/B): the nom OPP at VDDCX level 256 (the Wi-Fi
-// vote is 416). Only a known speed bin that supports it, a valid temperature below the ceiling (capped at 70 C) and the
-// actual CX vote allow retuning PLL0's disabled configuration to a 1490 MHz VCO (aux2 / 2). After the loops, or on any
-// invalid sample or trip, gfx3d returns to 465 and PLL0 is turned off and restored to the 1200 MHz values.
-uint32_t gGpuMhz = 465;
+// 600 MHz (gta4l-gpu-mhz=600, opt-in): the next OPP, for every speed bin, at VDDCX svs_plus (RPM level 192; the Wi-Fi
+// stack's vote is 416). Touch mode 5 with gta4l-gpu-mhz-ab=1 alternates 465 and 600 MHz loop by loop.
+// 745 MHz (default; gta4l-gpu-mhz=465 opts out): the nom OPP at VDDCX level 256 (the Wi-Fi vote is 416). A known speed
+// bin that supports it, a valid temperature below the ceiling (clamped to 70 C) and the actual CX vote allow retuning
+// PLL0's disabled configuration to a 1490 MHz VCO (aux2 / 2). A thermal cap or invalid sample switches gfx3d to 465;
+// cooling 10 C below the ceiling selects 745 again. PLL0 is locked once and stays configured while capped.
+// gGpuMhzState: 0 not tried, 1 PLL0 locked, 2 it did not lock.
+uint32_t gGpuMhz = 745;
 volatile uint32_t gGpuMhzState;
 // gta4l-gpu-mhz-ab=1 (default 0; touch mode 5 only): touch mode 5 alternates 465 and 600 MHz loop by loop and restores the
 // target after the loops. Without it the touch loops run at the target clock the idle thread selects, like any other boot.
@@ -1027,40 +1026,19 @@ static bool pll0Enable(bool test745)
     reg(GTA4L_GPU_PLL_MODE) = reg(GTA4L_GPU_PLL_MODE) & ~(GTA4L_GPU_PLL_MODE_BYPASSNL | GTA4L_GPU_PLL_MODE_RESET_N);
     return false;
 }
-// Turn the diagnostic PLL0 off and put back the power-up L/alpha values. Caller holds gClockLock and gfx3d is known
-// not to use PLL0.
-static bool pll0Restore()
-{
-    const gta4l_gpu_native_io *io = gSession.io;
-    if (!io || !io->gpucc || GTA4L_GPU_CC_PLL0 + GTA4L_GPU_PLL_STATUS + 4 > io->gpucc_bytes) return false;
-    volatile uint32_t *pll = reinterpret_cast<volatile uint32_t *>(io->gpucc + GTA4L_GPU_CC_PLL0);
-    auto reg = [&](uint32_t off) -> volatile uint32_t & {return pll[off / 4];};
-    const uint32_t mode = reg(GTA4L_GPU_PLL_MODE);
-    if (mode & GTA4L_GPU_PLL_MODE_VOTE_FSM_ENA) return false;
-    reg(GTA4L_GPU_PLL_MODE) = mode & ~GTA4L_GPU_PLL_MODE_OUTCTRL;
-    IODelay(1);
-    reg(GTA4L_GPU_PLL_MODE) = reg(GTA4L_GPU_PLL_MODE) & ~(GTA4L_GPU_PLL_MODE_BYPASSNL | GTA4L_GPU_PLL_MODE_RESET_N);
-    reg(GTA4L_GPU_PLL_L_VAL) = GTA4L_GPU_PLL0_L;
-    reg(GTA4L_GPU_PLL_ALPHA_VAL_U) = GTA4L_GPU_PLL0_ALPHA_U;
-    reg(GTA4L_GPU_PLL_ALPHA_VAL) = 0u;
-    __asm__ volatile("dsb sy" ::: "memory");
-    return !(reg(GTA4L_GPU_PLL_MODE) & (GTA4L_GPU_PLL_MODE_OUTCTRL | GTA4L_GPU_PLL_MODE_BYPASSNL |
-                                        GTA4L_GPU_PLL_MODE_RESET_N)) &&
-           reg(GTA4L_GPU_PLL_L_VAL) == GTA4L_GPU_PLL0_L &&
-           reg(GTA4L_GPU_PLL_ALPHA_VAL_U) == GTA4L_GPU_PLL0_ALPHA_U && reg(GTA4L_GPU_PLL_ALPHA_VAL) == 0u;
-}
 // GPU thermal ceiling (gta4l-gpu-thermal=1, default 0). TSENS v2 controller 0's TM block (0x04411000, the ADT tsens0 and the
 // S5z36 kernel monitor, patches/xnu/gta4l-s5z36-timing.patch): Sn_STATUS at 0xa0 + 4n, a signed 12-bit deci-Celsius value in
 // bits 11:0 and VALID in bit 21. Sensor 15 is the GPU (the downstream Bengal DTB's gpu-usr and gpu-step zones, whose step_wise
 // throttle trips at 95 C). Read only. Once a second, while the idle thread runs, at or above gta4l-gpu-thermal-dc (deci-C,
-// default 850) gfx3d leaves the 600 MHz source for the 465 MHz one, the switch gpuMhzSelect makes; 10 C below it the selected
-// clock comes back. Without 600 MHz the temperature is only logged. gGpuMhzWant is the clock last selected.
-// Fail safe: gta4l-gpu-mhz=600 always turns the ceiling on, three invalid readings in a row (no mapping, VALID clear) cap as
-// a hot reading does, only a valid reading 10 C below the ceiling releases, and a refused switch down is retried every second.
-// gGfx3dStale: the RCG refused gGfx3dCfg (a selection while clocked, or a raise from XO, which may still land late), so the
-// hardware source is unknown until a switch lands (a retry, a park on XO or the next raise). The thermal tick retries it
-// whether or not gClockLow says parked; a retry that lands leaves the GPU clocked at gGfx3dCfg, and the idle drop parks it. A cap always selects 465 MHz and marks it stale while clocked, whatever the
-// selected source was, so a refused earlier selection cannot leave 600 MHz running past the ceiling.
+// default 850; 745 MHz clamps it to 700) gfx3d leaves PLL0 for the 465 MHz source; 10 C below it the selected clock comes
+// back (745 or 600). Without a high-rate selection the temperature is only logged. gGpuMhzWant is the clock last selected.
+// Fail safe: a high-rate selection always turns the ceiling on, 745 MHz caps on the first invalid reading and other rates
+// after three in a row (no mapping, VALID clear), only a valid non-negative reading 10 C below the ceiling releases, and a
+// refused switch down is retried every second. gGfx3dStale: the RCG refused gGfx3dCfg (a selection while clocked, or a
+// raise from XO, which may still land late), so the hardware source is unknown until a switch lands (a retry, a park on XO
+// or the next raise). The thermal tick retries it whether or not gClockLow says parked; a retry that lands leaves the GPU
+// clocked at gGfx3dCfg, and the idle drop parks it. A cap always selects 465 MHz and marks it stale while clocked, whatever
+// the selected source was, so a refused earlier selection cannot leave a high rate running past the ceiling.
 uint32_t gGpuThermal, gGpuThermalDc = 850, gGpuMhzWant;
 volatile uint32_t gGpuThermalCapped, gGpuThermalCaps, gGpuThermalBad, gGpuThermalDownFails, gGfx3dStale;
 volatile int32_t gGpuTempDc = -1, gGpuTempMaxDc = -1;
@@ -1079,7 +1057,8 @@ void gpuMhzSelect(uint32_t mhz)
     if (!gClockLock) return;
     IOSimpleLockLock(gClockLock);
     gGpuMhzWant = mhz;
-    gGfx3dCfg = mhz == 600 && gGpuMhz == 600 && gGpuMhzState == 1 && !gGpuThermalCapped ? kGfx3dCfgPll0 : GTA4L_GPU_G2_GFX3D_CFG;
+    const bool high = (mhz == 600 && gGpuMhz == 600) || (mhz == 745 && gGpuMhz == 745);
+    gGfx3dCfg = high && gGpuMhzState == 1 && !gGpuThermalCapped ? kGfx3dCfgPll0 : GTA4L_GPU_G2_GFX3D_CFG;
     if (!(gClockLow && !gGfx3dStale)) gfx3dApplyLocked();   // known parked on XO: the next raise applies gGfx3dCfg
     IOSimpleLockUnlock(gClockLock);
 }
@@ -1127,12 +1106,12 @@ void idleClock(void *, wait_result_t)
     if (&thread_soft_bind_cluster_type) thread_soft_bind_cluster_type(current_thread(), 'E');
     PE_parse_boot_argn("gta4l-gpu-fast", &gGpuFast, sizeof gGpuFast);
     PE_parse_boot_argn("gta4l-gpu-fast-at", &gGpuFastAt, sizeof gGpuFastAt);
-    PE_parse_boot_argn("gta4l-gpu-mhz", &gGpuMhz, sizeof gGpuMhz);
     {
-        uint32_t ab = 0, script = 0;
+        uint32_t mhz = 0, ab = 0, script = 0;
+        if (PE_parse_boot_argn("gta4l-gpu-mhz", &mhz, sizeof mhz))
+            gGpuMhz = (mhz == 465 || mhz == 600 || mhz == 745) ? mhz : 465;
         PE_parse_boot_argn("gta4l-gpu-mhz-ab", &ab, sizeof ab);
         PE_parse_boot_argn("gta4l-touch-script", &script, sizeof script);
-        if (gGpuMhz != 600 && !(gGpuMhz == 745 && script == 5 && !ab)) gGpuMhz = 465;
         gGpuMhzAb = ab == 1 && script == 5 && gGpuMhz == 600 ? 1u : 0u;
     }
     PE_parse_boot_argn("gta4l-gpu-idle-ondemand", &gIdleOnDemand, sizeof gIdleOnDemand);
@@ -1173,7 +1152,7 @@ void idleClock(void *, wait_result_t)
                 gGfx3dStale = 1;   // XO may still land late: the next kick (or this drop, retried) settles it
             }
         }
-        bool retuned = false, tried = false, pll0 = false, pll0Allowed = true, restored = false;
+        bool retuned = false, tried = false, pll0 = false, pll0Allowed = true;
         // An unknown source (a refused raise, selection or drop) is settled here whether or not the thermal ceiling runs: a
         // refused raise or a busy GPU gets gGfx3dCfg again (at most every 100 ms); an idle clocked one is left to the drop.
         if (gGfx3dStale && (gClockLow || !idle) && naNow(nullptr) - staleRetryUs >= 100000) {
@@ -1182,22 +1161,19 @@ void idleClock(void *, wait_result_t)
         }
         // Both PLL preparations need gfx3d known to be parked on XO (never a PLL a refused switch may have left it on).
         const bool knownXo = gClockLow && !gGfx3dStale;
-        const bool test745 = gGpuMhz == 745 && gGpuMhzWant == 745 && !gGpuThermalCapped;
-        if ((gGpuMhz == 600 || test745) && gGpuFastState == 1 && !gGpuMhzState && knownXo && &gta4l_wifi_cx_level_voted &&
-            gta4l_wifi_cx_level_voted >= 192u) {
-            pll0Allowed = !test745 || gta4l_gpu_test_745_allowed(gta4l_gpu_probe_supported_hw,
+        const bool want745 = gGpuMhz == 745 && !gGpuThermalCapped;
+        if ((gGpuMhz == 600 || want745) && gGpuFastState == 1 && !gGpuMhzState && knownXo &&
+            &gta4l_wifi_cx_level_voted && gta4l_wifi_cx_level_voted >= 192u) {
+            pll0Allowed = !want745 || gta4l_gpu_test_745_allowed(gta4l_gpu_probe_supported_hw,
                 gta4l_wifi_cx_level_voted, gpuTempDc(), gGpuThermalDc);
-            gGpuMhzState = pll0Allowed && pll0Enable(test745) ? 1u : 2u;
-            if (gGpuMhzState == 1 && !gGpuMhzAb) {
-                gGpuMhzWant = gGpuMhz;
-                if (!gGpuThermalCapped) gGfx3dCfg = kGfx3dCfgPll0;
+            if (pll0Allowed) {
+                gGpuMhzState = pll0Enable(want745) ? 1u : 2u;
+                if (gGpuMhzState == 1 && !gGpuMhzAb) {
+                    gGpuMhzWant = gGpuMhz;
+                    if (!gGpuThermalCapped) gGfx3dCfg = kGfx3dCfgPll0;
+                }
+                pll0 = true;
             }
-            pll0 = true;
-        }
-        if (gGpuMhz == 745 && gGpuMhzState == 1 && gGpuMhzWant != 745 &&
-            gGfx3dCfg == GTA4L_GPU_G2_GFX3D_CFG && !gGfx3dStale) {
-            restored = pll0Restore();
-            if (restored) gGpuMhzState = 0;
         }
         if (gGpuFast && !gGpuFastState && knownXo && &gta4l_wifi_cx_level_voted && gta4l_wifi_cx_level_voted >= 128u &&
             naNow(nullptr) >= uint64_t(gGpuFastAt) * 1000000ull) {
@@ -1213,12 +1189,6 @@ void idleClock(void *, wait_result_t)
                    io ? ccRead(io->gpucc, io->gpucc_bytes, GTA4L_GPU_CC_PLL0 + GTA4L_GPU_PLL_MODE) : 0u,
                    io ? ccRead(io->gpucc, io->gpucc_bytes, GTA4L_GPU_CC_PLL0 + GTA4L_GPU_PLL_L_VAL) : 0u,
                    gGpuMhz, gGpuMhzAb ? ", touch loops alternate" : "");
-        }
-        if (restored) {
-            const gta4l_gpu_native_io *io = gSession.io;
-            GN_LOG("metal clock pll0 restored: mode=%08x l=%x (off, 1200 MHz config)",
-                   io ? ccRead(io->gpucc, io->gpucc_bytes, GTA4L_GPU_CC_PLL0 + GTA4L_GPU_PLL_MODE) : 0u,
-                   io ? ccRead(io->gpucc, io->gpucc_bytes, GTA4L_GPU_CC_PLL0 + GTA4L_GPU_PLL_L_VAL) : 0u);
         }
         if (tried) {
             const gta4l_gpu_native_io *io = gSession.io;
@@ -1243,22 +1213,18 @@ void idleClock(void *, wait_result_t)
             }
             int step = 0;   // 1 capped, 2 released, 3 capped on invalid readings
             IOSimpleLockLock(gClockLock);
-            // The 745 MHz diagnostic stops on the first invalid sample or
-            // trip during the test, and stays at 465 for the rest of the run.
-            const bool stopTest = gGpuMhz == 745 && gGpuMhzWant == 745 &&
-                (!valid || t < 0 || t >= int32_t(gGpuThermalDc));
-            if (stopTest) gGpuMhzWant = 465;
-            if (!gGpuThermalCapped && (stopTest || (valid ? t >= int32_t(gGpuThermalDc) : badRun >= 3))) {
+            const bool badSample = !valid || t < 0;
+            if (!gGpuThermalCapped && ((gGpuMhz == 745 && badSample) || (valid ? t >= int32_t(gGpuThermalDc) : badRun >= 3))) {
                 gGpuThermalCapped = 1;
                 gGpuThermalCaps = gGpuThermalCaps + 1;
                 step = valid ? 1 : 3;
                 gGfx3dCfg = GTA4L_GPU_G2_GFX3D_CFG;   // unconditionally: the selected source may not be what runs
                 if (!gClockLow) gGfx3dStale = 1;   // applied just below (a stale raise from XO stays stale and retries)
 
-            } else if (valid && gGpuThermalCapped && t <= int32_t(gGpuThermalDc) - 100) {
+            } else if (!badSample && gGpuThermalCapped && t <= int32_t(gGpuThermalDc) - 100) {
                 gGpuThermalCapped = 0;
                 step = 2;
-                if (gGpuMhzWant == 600 && gGpuMhzState == 1) {
+                if ((gGpuMhz == 600 || gGpuMhz == 745) && gGpuMhzState == 1) {
                     gGfx3dCfg = kGfx3dCfgPll0;
                     if (!gClockLow) gGfx3dStale = 1;   // applied just below
                 }
@@ -3752,9 +3718,6 @@ void touchScript(void *, wait_result_t)
         // else (with gpu-timeline=1 the CP's own execution time), the tear-free wait, the present copies and the fence waits.
         const uint32_t wideBoot = gFbWide;
         if (gGpuMhzAb && gGpuMhzState == 1) gpuMhzSelect(600u);
-        // Request only. The idle thread must find an XO park, check the
-        // actual voltage vote, bin and temperature, and lock PLL0 first.
-        if (gGpuMhz == 745) gpuMhzSelect(745u);
         PE_parse_boot_argn("gta4l-fb-noback-ab", &gNoBackAb, sizeof gNoBackAb);
         uint32_t deferAb = 0;
         PE_parse_boot_argn("gta4l-fb-defer-ab", &deferAb, sizeof deferAb);
@@ -4008,7 +3971,6 @@ void touchScript(void *, wait_result_t)
         gFbGpuAsync = 1;
         gFbVsync = 1;
         gFbWide = wideBoot;
-        if (gGpuMhz == 745) gpuMhzSelect(465u);
         gNoBack = 0;
         gDeferOff = 0;
         if (gGpuMhzAb) {   // the A/B is over: back to the target clock; a PLL0 that locks later selects it normally

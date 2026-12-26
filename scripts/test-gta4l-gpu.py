@@ -203,25 +203,30 @@ def check_wiring():
 
 
 def check_clock_policy():
-    # gpu152–159 kept the higher OPP opt-in. Even an explicit thermal=0
-    # must not disable the ceiling at either higher rate.
+    # 745 MHz is the normal default; 465 opts out and 600 stays opt-in.
+    # Even an explicit thermal=0 must not disable the ceiling above 465.
     native = NATIVE.read_text()
-    assert re.search(r'^uint32_t gGpuMhz = 465;$', native, flags=re.M)
+    assert re.search(r'^uint32_t gGpuMhz = 745;$', native, flags=re.M)
     idle = native[native.index('void idleClock(void *, wait_result_t)'):]
     setup = idle[:idle.index('for (;;)')]
-    assert setup.index('PE_parse_boot_argn("gta4l-gpu-mhz", &gGpuMhz,') < \
-        setup.index('if (gGpuMhz != 600 && !(gGpuMhz == 745 && script == 5 && !ab)) gGpuMhz = 465;')
+    assert 'if (PE_parse_boot_argn("gta4l-gpu-mhz", &mhz, sizeof mhz))' in setup
+    assert 'gGpuMhz = (mhz == 465 || mhz == 600 || mhz == 745) ? mhz : 465;' in setup
+    assert 'gGpuMhzAb = ab == 1 && script == 5 && gGpuMhz == 600 ? 1u : 0u;' in setup
     assert setup.index('PE_parse_boot_argn("gta4l-gpu-thermal", &gGpuThermal,') < \
         setup.index('if (gGpuMhz > 465) gGpuThermal = 1;') < setup.index('if (gGpuThermal) gTsensTm')
+    assert 'if (gGpuMhz == 745) {' in setup
     assert 'if (gGpuThermalDc > 700) gGpuThermalDc = 700;' in setup
-    assert 'gGpuMhz == 745 && gGpuMhzWant == 745 && !gGpuThermalCapped' in idle
+    assert 'const bool want745 = gGpuMhz == 745 && !gGpuThermalCapped;' in idle
     assert 'gGpuFastState == 1 && !gGpuMhzState && knownXo' in idle
-    assert idle.index('gta4l_gpu_test_745_allowed(') < idle.index('pll0Allowed && pll0Enable(test745)')
-    assert 'if (stopTest) gGpuMhzWant = 465;' in idle
-    assert idle.index('restored = pll0Restore();') < idle.index('if (restored) gGpuMhzState = 0;')
-    assert 'gGfx3dCfg == GTA4L_GPU_G2_GFX3D_CFG && !gGfx3dStale' in idle
-    assert 'metal clock pll0 restored' in idle
-    assert idle.index('gpuMhzSelect(745u);') < idle.index('GN_LOG("touch motion loop') < idle.index('gpuMhzSelect(465u);')
+    assert idle.index('gta4l_gpu_test_745_allowed(') < idle.index('if (pll0Allowed) {')
+    assert 'pll0Enable(want745)' in idle
+    assert 'const bool badSample = !valid || t < 0;' in idle
+    assert 'gGpuMhz == 745 && badSample' in idle
+    assert 'else if (!badSample && gGpuThermalCapped && t <= int32_t(gGpuThermalDc) - 100)' in idle
+    assert '(gGpuMhz == 600 || gGpuMhz == 745) && gGpuMhzState == 1' in idle
+    assert 'stopTest' not in idle and 'pll0Restore' not in idle
+    touch = native[native.index('void touchScript'):]
+    assert 'gpuMhzSelect(745u)' not in touch and 'gpuMhzSelect(465u)' not in touch
 
 
 def check_present_static():
