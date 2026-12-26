@@ -2929,3 +2929,31 @@ python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu174/log.log" --test "95
 ```
 
 **Reading.** 950 MHz locks and runs safely for a full boot, cutting the compositor GPU job by 0.81 ms and motion WS job by 1.56 ms, but the 0.27 FPS aggregate gain is below the 1.5 FPS isolation threshold and the owner saw no smoothness change. The remaining cost is CPU/WS serialization and fixed per-frame work, not the GPU clock; keep 745 MHz as default and 950 MHz opt-in. Next, gpu176 adds the opt-in `gta4l-ddr-max=1` BIMC 1804 MHz RPM vote at 950 MHz (dropping `gta4l-nm-pt2=1` to stay inside the argument budget) to test whether memory bandwidth limits the GPU and copy-back jobs.
+
+#### gpu176, BIMC 1804 MHz vote acknowledged but DDR unchanged [H]
+
+The boot used source `6ca9991` (kernel input `8b93078b`, patched `ed80701c`), bundle a3d64, and gpu175's command line minus `gta4l-nm-pt2=1` plus `gta4l-ddr-max=1` (payload `145b8e44`, BOOT `9432f7e7`, 1,015 effective argument bytes). All 18 gates passed, BOOT readback and protected checks matched; p69 changed from `0862741f` to `15ac110a`. The SM-T505N reached Apple USB at 188 s and returned to TWRP at 769 s. Generation 408 had all 22 loops with zero missing or torn blocks (decoded log SHA-256 prefix `f170576ce6811d63`).
+
+PLL0 locked at 950 MHz (`l=62`); loops 8–21 measured 949.994–950.006 MHz with no thermal cap (peak 56.6 °C), fault, rejection, recovery or timeout. All 5,431 flips used exact fences with `back_reuse=0`, `gpu_timeouts=0`, `latch_timeouts=0` and `fails=0`. The bounded audit's fifth summary covered 1,280 frames with `black returns=0`, `flip_frames=103`, `flip_tiles=252`, `same_surface=1`; `fa=0/0/0` from loop 6 through loop 21.
+
+The RPM acknowledged the new vote: `rpm-vote bimc-max state=0 type=0x326b6c63 id=0 key=0x7a484b value=1804000 sent=1 got=1 result=1`. However every `metal cpu` sample from t=0 through t=40 still read `ddr=1555MHz`, so the memory-controller clock never changed. The likely cause is that Linux `clk-smd-rpm.c` enables RPM clock scaling (`QCOM_SMD_RPM_MISC_CLK`, id `2`, key `ENABLE`, active and sleep sets) before rate votes take effect; this boot sent no scaling-enable vote.
+
+| Loops 8–21 | gpu175 (950) | gpu176 (950 + vote) | Δ |
+| --- | ---: | ---: | ---: |
+| Swipe rate | 41.52 FPS | 40.57 FPS | −0.95 FPS |
+| One-refresh share | 59.85% | 58.07% | −1.77 pp |
+| Flip gap p95 | 34.68 ms | 35.71 ms | +1.02 ms |
+| Compositor GPU job | 10.09 ms | 9.95 ms | −0.15 ms |
+| Motion WS job | 12.90 ms | 12.97 ms | +0.07 ms |
+| Commit wall mean / median | 7.04 / 6.96 ms | 7.13 / 7.05 ms | +0.08 / +0.09 ms |
+| Missed refreshes on GPU fence | 365 | 362 | −3 |
+
+Per-gesture medians over loops 8–21: Widgets 34.64 FPS, Back 46.00, Search 38.40, Home 40.36; Home's tiny-redraw share was 42.9% versus 14.3% on gpu175. The 0.95 FPS change is single-run/workload variation and cannot be attributed to the DDR vote because the DDR clock remained at 1555 MHz. The owner reported somewhat noticeable smoothness during this boot, but the aggregate numbers do not confirm a frame-rate gain; the next boot must verify the actual DDR clock before drawing conclusions.
+
+Replay:
+
+```sh
+python3 scripts/gta4l_gpu_pacing.py --base "950:$LOGS/gpu175/log.log" --test "950:$LOGS/gpu176/log.log"
+```
+
+**Reading.** The RPM accepted the BIMC rate request but did not apply it: DDR stayed at 1555 MHz. gpu177 will first send the two scaling-enable votes (`MISC_CLK` id 2, key `ENABLE`=1, active and sleep) and then the BIMC 1804 MHz active vote; success requires `metal cpu` to report `ddr=1804MHz`.
