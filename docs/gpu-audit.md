@@ -2545,3 +2545,17 @@ python3 scripts/gta4l_gpu_pacing.py \
 ```
 
 **Decision.** All 84 loops qualified. At 600 MHz the six-boot result was +2.65 FPS, +6.72 percentage points for a single refresh, −1.84 ms per compositor job and −3.69 ms input p95. The original overall first response increased from 174.99 to 184.41 ms (+9.42 ms), above the agreed 8 ms limit. Only the last pair has damage attribution. Keep 465 MHz as the default and 600 MHz opt-in. The comparison ends here. The next test changes Core Animation buffering alone against gpu158.
+
+#### gpu160, Core Animation triple buffering [H]
+
+`ca-triple-buffer=1` was the only added argument relative to gpu158. Both used the same kernel, NativeMetal `a3d56`, 465 MHz and 22 loops. `out/gta4l/combined2/boot-18-gpu160.img` (BOOT `b2e997ea`, payload `23bcde0c`, kernel `19075a33`) passed all 18 gates and readback. USB enumerated at 193 s and TWRP returned at 766 s. Generation 392 had no missing or torn blocks. No GPU fault, timeout, fallback, clock failure or thermal cap occurred. Peak temperature was 56.0 °C. The widget bands varied as before. Control Center and the keyboard rendered.
+
+```sh
+python3 scripts/gta4l_gpu_pacing.py --base "465:$LOGS/gpu158/log.log" --test "465:$LOGS/gpu160/log.log"
+```
+
+backboardd reported `ca t1n2i181 f0h0`, confirming the call to set `CA_FORCE_TRIPLE_BUFFERING` at index 181. This does not prove the queue depth changed. Swipe FPS fell from 35.95 to 34.60, one-refresh share from 44.74% to 40.91%, and input p95 rose from 236.83 to 242.41 ms. The share of flip gaps over 34 ms rose in 14/14 matched loops (medians 14.63% and 21.86%). Only 13/14 home gestures showed a large redraw within three flips. This single comparison gives no reason to enable triple buffering. Leave it off.
+
+Two distinctions matter when interpreting the earlier results. The `touch active` gaps are between driver entries for successful flips (`presentPace`), downstream of the display queue. They do not measure when Core Animation requested each frame. Also, `act_ws` includes the 650 ms settle tail and a short retirement allowance, whereas the refresh histogram stops 250 ms after the swipe.
+
+Host checks on the 465 MHz source (`876f7cc`) included the GPU, pacing and boot argument tests, the 18.7.12 defconfig, tree and kernel build (output `kernel/kernel.macho` under the profile, SHA-256 prefix `fc9a9a50`). The linked `_gGpuMhz` value was 465 in both the rebuilt kernel and the gpu160 image input. The rebuild was host-only.

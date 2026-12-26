@@ -80,8 +80,8 @@ def metrics(loop, mhz):
     return {
         "swipe FPS": 60 * intervals / (intervals + misses),
         "one refresh %": 100 * counts[0] / intervals,
-        "request >34ms %": 100 * int(active["over34"]) / gaps,
-        "request p95 ms": int(active["p95"]) / 1000,
+        "flip gap >34ms %": 100 * int(active["over34"]) / gaps,
+        "flip gap p95 ms": int(active["p95"]) / 1000,
         "GPU job ms": duration / 1000,
         "input p95 ms": int(latch["in_p95"]) / 1000,
         "first ms": raw / 1000,
