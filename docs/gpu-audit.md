@@ -2374,3 +2374,20 @@ NativeAdrenoSubmit then drops the guilty job and replays the rest. `gta4l-gpu-ha
 - **Heaviest remaining passes:** a 29-draw full-screen pass (8.2–8.8 ms) and a 3-draw pass (7.8–7.9 ms) whose one full-screen draw blends (ONE, ONE_MINUS_SRC_ALPHA) a texture sampled over about 480×800 texels across the screen. That looks like the 483×803 blurred backdrop scaled up.
 - **Reading:** gpu139's gain reproduces. Occlusion takes backboardd's GPU frame from about 18 ms to about 13 ms.
 - **What is left, and why:** filling the linear 1200×2000 BGRA8 target is the limit. The GPU runs at 465 MHz (`gta4l-gpu-fast=1`, `metal clock fast 930 MHz (gfx3d 465 MHz)`) and DDR at 1555 MHz. An opaque full-screen fill took 3.1 ms (gpu136), and a blended full-screen draw takes about 8 ms. The 600 MHz operating point is available on every speed bin, but clock changes need the owner's approval.
+
+**`gpu142`: occlusion on, with the new planner and capture telemetry (bundle `a3d54`, CDHash `e601f018`, patch `e3d07fdc`, built on macos-26)** `[H]`:
+- **Run:** all 30 loops, returned to TWRP on its own at 924 s, no hang or submit error. 40 `oa` windows, 15 draw captures (13 closed by their `pe` line; the first and the last were cut off).
+- **Occlusion:** 113,863 passes, 644,475 draws, 73,046 occluders, 25,996 draws (34,163 Mpx) removed. `tot` 12.5 ms (gpu141 12.8, gpu140 off 17.5, same method). Against gpu140, at most 7 sampled pixels differ per screenshot checkpoint (status bar).
+- **Planner records match the captures:** in all 14 captures with a `po` line, the planner pass at the same render-pass ordinal had the same size and kept-draw count (`mo0`).
+- **The heavy composite pass, draw by draw** (21 draws in the plan):
+  - The opaque-gradient variant (captures 1, 5, 6): the first three full-screen fills are removed (`RO RO RO`), and the gradient (`O`) takes 6.8 ms.
+  - The blended variant (captures 2, 9): both black fills are removed (`RO RO`), the slate fill stays as an occluder (2.7–2.8 ms), and the blended gradient is refused at check 39 (6.4–6.7 ms).
+  - This is the outcome the audit's acceptance criteria asked for. The 17 small draws after it are refused at 39 (blending) or 40 (shader/raster flags) and take 10–200 µs each.
+- **What remains:** each heavy pass ends in one full-screen draw that nothing covers:
+  - the 29-draw pass ends in a blended draw of 7.1–7.7 ms;
+  - the 3-draw passes start with one draw of 7.5–8.0 ms (opaque or blended);
+  - one single-draw pass takes 9.6 ms (blended).
+
+  Occlusion cannot remove these. Their cost is fill and blend bandwidth.
+- **Alias skips:** all 14,123 alias-skipped passes match through a bindless texture reference that has the same backing (root BO) as the colour target but a disjoint GPU address range (`r14123 d14123`, `t0 o0 k0 w0`). None are the target itself, none overlap, and none of the matching references may write. These look like other textures of the same heap. They are false positives of the `backing_key` comparison, which `batch_builder.rs` `pass_body_references_any_target` avoids by comparing VA ranges. The skipped passes are small (1–3 draws, `a1`/`a2` in the `pq` lists). Not changed yet.
+- **Indices:** the indexed draws use uint16 indices: `i0,1,3,3,2,0` or `i0,1,2,2,3,0` from offsets 1,024–18,688 in the index buffer, base vertex 0. The `pv` vertices are now read through them.
