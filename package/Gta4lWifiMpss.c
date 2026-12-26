@@ -939,6 +939,14 @@ wp_w2_rpm_votes(struct wp_w2_state *w2)
 	    GTA4L_WIFI_RPM_RES_ID_CX, GTA4L_WIFI_RPM_KEY_LEVEL,
 	    GTA4L_WIFI_RPM_LEVEL_CX);
 	if (wp_ddr_max != 0) {
+		(void)wp_w2_rpm_vote(w2, "scaling-sleep",
+		    GTA4L_WIFI_RPM_STATE_SLEEP, GTA4L_WIFI_RPM_RES_MISC_CLK,
+		    GTA4L_WIFI_RPM_RES_ID_SCALING,
+		    GTA4L_WIFI_RPM_KEY_ENABLE, 1u);
+		(void)wp_w2_rpm_vote(w2, "scaling-active",
+		    GTA4L_WIFI_RPM_STATE_ACTIVE, GTA4L_WIFI_RPM_RES_MISC_CLK,
+		    GTA4L_WIFI_RPM_RES_ID_SCALING,
+		    GTA4L_WIFI_RPM_KEY_ENABLE, 1u);
 		(void)wp_w2_rpm_vote(w2, "bimc-max",
 		    GTA4L_WIFI_RPM_STATE_ACTIVE, GTA4L_WIFI_RPM_RES_MEM_CLK,
 		    GTA4L_WIFI_RPM_RES_ID_BIMC, GTA4L_WIFI_RPM_KEY_RATE,
