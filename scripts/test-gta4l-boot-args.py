@@ -19,12 +19,12 @@ diagnostic/logging controls. This gate pins:
   - the archive, defconfig force-load, patch series entries and XNU patch;
   - the unchanged 17.7.11 command line and diagnostic budget.
 
-With --effective PAYLOAD_JSON it instead replays the boot-time merge for
-the kernel_args a built payload actually carries (the configured line,
-then the longest supported panel token, then each missing default only
-if it still fits) and fails if any compiled default would be dropped.
-Gta4lBootArgs.c skips such a default silently; losing
-offline-mobile-graphics-load=1 this way stopped two diagnostic boots.
+With --effective PAYLOAD_JSON it instead sizes the boot-time line for the
+kernel_args a built payload actually carries: the configured line, the
+longest supported panel token and every missing default. It fails above
+1,022 bytes. Gta4lBootArgs.c silently skips a default that does not fit
+in 1,023 (losing offline-mobile-graphics-load=1 this way stopped two
+diagnostic boots), and NativeMetal's kern.bootargs readers fail at 1,023.
 
 No kernel, image or device is touched.
 """
@@ -91,6 +91,10 @@ def defaults_list():
 
 
 LONGEST_PANEL = 'gta4l-touch-nt-panel=hx83102e_tianma_tianma_al'
+# The kernel keeps 1,023 bytes plus the NUL, but NativeMetal's
+# sysctlbyname("kern.bootargs") readers pass 1,023 bytes for the line and its
+# NUL, so at 1,023 bytes they get ENOMEM and all their options read as unset.
+NATIVE_METAL_LIMIT = 1022
 
 
 def merge(command_line, defaults, limit=1024):
@@ -112,13 +116,20 @@ def check_effective(report):
     import json
     args = json.loads(Path(report).read_text())['kernel_args']
     configured = args if isinstance(args, str) else ' '.join(args)
-    line, dropped = merge(configured + ' ' + LONGEST_PANEL, defaults_list())
+    command_line = configured + ' ' + LONGEST_PANEL
+    keys = {a.partition('=')[0] for a in command_line.split()}
+    needed = len(command_line) + sum(
+        1 + len(d) for d in defaults_list() if d.partition('=')[0] not in keys)
+    line, dropped = merge(command_line, defaults_list())
     print(f'boot args effective: configured {len(configured)} B, with the '
-          f'longest panel token {len(line)} B, headroom {1023 - len(line)} B, '
-          f'dropped {" ".join(dropped) or "none"}')
-    if dropped:
-        raise SystemExit('boot-args budget failed: the kernel would drop ' +
-                         ' '.join(dropped) + '; shorten the configured line')
+          f'longest panel token and every default {needed} B, limit '
+          f'{NATIVE_METAL_LIMIT} B, headroom {NATIVE_METAL_LIMIT - needed} B')
+    if needed > NATIVE_METAL_LIMIT:
+        raise SystemExit(
+            f'boot-args budget failed: {needed} B > {NATIVE_METAL_LIMIT} B '
+            f'(kernel drops {" ".join(dropped) or "nothing yet"}, panel token '
+            f'{"intact" if LONGEST_PANEL in line else "truncated"}); shorten the '
+            'configured line')
 
 
 def lookup(pairs, key):

@@ -952,16 +952,19 @@ static bool pll0Enable()
 // throttle trips at 95 C). Read only. Once a second, while the idle thread runs, at or above gta4l-gpu-thermal-dc (deci-C,
 // default 850) gfx3d leaves the 600 MHz source for the 465 MHz one, the switch gpuMhzSelect makes; 10 C below it the selected
 // clock comes back. Without 600 MHz the temperature is only logged. gGpuMhzWant is the clock last selected.
+// Fail safe: gta4l-gpu-mhz=600 always turns the ceiling on, three invalid readings in a row (no mapping, VALID clear) cap as
+// a hot reading does, only a valid reading 10 C below the ceiling releases, and a refused switch down is retried every second.
 uint32_t gGpuThermal, gGpuThermalDc = 850, gGpuMhzWant;
-volatile uint32_t gGpuThermalCapped, gGpuThermalCaps;
+volatile uint32_t gGpuThermalCapped, gGpuThermalCaps, gGpuThermalBad, gGpuThermalDownFails;
 volatile int32_t gGpuTempDc = -1, gGpuTempMaxDc = -1;
 extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 vm_offset_t gTsensTm;
+static constexpr int32_t kTempInvalid = -0x7fffffff - 1;   // outside the signed 12-bit range
 static int32_t gpuTempDc()
 {
-    if (!gTsensTm) return -1;
+    if (!gTsensTm) return kTempInvalid;
     const uint32_t v = *reinterpret_cast<volatile uint32_t *>(gTsensTm + 0xa0u + 4u * 15u);
-    return (v & (1u << 21)) ? int32_t(v << 20) >> 20 : -1;
+    return (v & (1u << 21)) ? int32_t(v << 20) >> 20 : kTempInvalid;
 }
 // The gfx3d source for the next raise, and at once while the GPU is clocked (an RCG source switch between two running PLLs).
 void gpuMhzSelect(uint32_t mhz)
@@ -1023,8 +1026,11 @@ void idleClock(void *, wait_result_t)
     PE_parse_boot_argn("gta4l-gpu-thermal", &gGpuThermal, sizeof gGpuThermal);
     PE_parse_boot_argn("gta4l-gpu-thermal-dc", &gGpuThermalDc, sizeof gGpuThermalDc);
     if (gGpuThermalDc < 500 || gGpuThermalDc > 950) gGpuThermalDc = 850;
+    if (gGpuMhz == 600) gGpuThermal = 1;   // never 600 MHz without the ceiling
     if (gGpuThermal) gTsensTm = ml_io_map(0x04411000u, 0x1000u);
     uint64_t thermalUs = 0;
+    uint32_t badRun = 0;   // consecutive invalid readings
+    bool downPending = false;   // a cap whose switch to 465 MHz was refused
     for (;;) {
         IOSleep(20);
         uint32_t f[4] = {};
@@ -1084,31 +1090,49 @@ void idleClock(void *, wait_result_t)
         if (gGpuThermal && naNow(nullptr) - thermalUs >= 1000000) {
             thermalUs = naNow(nullptr);
             const int32_t t = gpuTempDc();
-            gGpuTempDc = t;
-            if (t > gGpuTempMaxDc) gGpuTempMaxDc = t;
-            int step = 0;   // 1 capped, 2 released
+            const bool valid = t != kTempInvalid;
+            gGpuTempDc = valid ? t : -1;
+            if (valid && t > gGpuTempMaxDc) gGpuTempMaxDc = t;
+            if (valid) {
+                badRun = 0;
+            } else {
+                gGpuThermalBad = gGpuThermalBad + 1;
+                if (badRun < 3) ++badRun;
+            }
+            int step = 0;   // 1 capped, 2 released, 3 capped on invalid readings
             IOSimpleLockLock(gClockLock);
-            if (t >= 0 && !gGpuThermalCapped && t >= int32_t(gGpuThermalDc)) {
+            if (!gGpuThermalCapped && (valid ? t >= int32_t(gGpuThermalDc) : badRun >= 3)) {
                 gGpuThermalCapped = 1;
                 gGpuThermalCaps = gGpuThermalCaps + 1;
-                step = 1;
+                step = valid ? 1 : 3;
                 if (gGfx3dCfg == kGfx3dCfg600) {
                     gGfx3dCfg = GTA4L_GPU_G2_GFX3D_CFG;
-                    if (!gClockLow && !gfx3dRcg(gGfx3dCfg)) ++gClockFails;
+                    downPending = !gClockLow;
                 }
-            } else if (t >= 0 && gGpuThermalCapped && t <= int32_t(gGpuThermalDc) - 100) {
+            } else if (valid && gGpuThermalCapped && t <= int32_t(gGpuThermalDc) - 100) {
                 gGpuThermalCapped = 0;
+                downPending = false;
                 step = 2;
                 if (gGpuMhzWant == 600 && gGpuMhzState == 1) {
                     gGfx3dCfg = kGfx3dCfg600;
                     if (!gClockLow && !gfx3dRcg(gGfx3dCfg)) ++gClockFails;
                 }
             }
+            if (downPending && gGpuThermalCapped && !gClockLow) {
+                if (gfx3dRcg(GTA4L_GPU_G2_GFX3D_CFG)) {
+                    downPending = false;
+                } else {
+                    ++gClockFails;
+                    gGpuThermalDownFails = gGpuThermalDownFails + 1;
+                }
+            }
             const bool at600 = gGfx3dCfg == kGfx3dCfg600;
             IOSimpleLockUnlock(gClockLock);
             if (step) {
-                GN_LOG("metal thermal %s: gpu=%d.%dC ceiling=%u.%uC gfx3d %s MHz caps=%u", step == 1 ? "capped" : "released",
-                       t / 10, t % 10, gGpuThermalDc / 10, gGpuThermalDc % 10, at600 ? "600" : "465", gGpuThermalCaps);
+                const int32_t shown = valid ? t : -1;
+                GN_LOG("metal thermal %s: gpu=%d.%dC ceiling=%u.%uC gfx3d %s MHz caps=%u bad=%u",
+                       step == 1 ? "capped" : step == 2 ? "released" : "capped (no valid reading)", shown / 10, shown % 10,
+                       gGpuThermalDc / 10, gGpuThermalDc % 10, at600 ? "600" : "465", gGpuThermalCaps, gGpuThermalBad);
             }
         }
         if (gIdleOnDemand) {
@@ -4290,9 +4314,11 @@ void metalMonitor(void *, wait_result_t)
         if (gClockLock && changed(62, line)) GN_LOG("metal clock t=%u %s", tick, line);
         if (gClockLock && (gIdleOnDemand || gGpuThermal)) {   // gta4l-gpu-idle-ondemand, gta4l-gpu-thermal: every tick
             // Deci-Celsius as the S5z36 kernel line prints it; -1 is no reading.
-            GN_LOG("metal idle t=%u ondemand=%u parked=%u parks=%u gpu-dc=%d max-dc=%d capped=%u caps=%u mhz=%u", tick,
-                   gIdleOnDemand, gIdleParked, gIdleParks, gTsensTm ? gpuTempDc() : -1, gGpuTempMaxDc, gGpuThermalCapped,
-                   gGpuThermalCaps, gGfx3dCfg == kGfx3dCfg600 ? 600u : 465u);
+            const int32_t now = gpuTempDc();
+            GN_LOG("metal idle t=%u ondemand=%u parked=%u parks=%u gpu-dc=%d max-dc=%d capped=%u caps=%u mhz=%u bad=%u downfail=%u",
+                   tick, gIdleOnDemand, gIdleParked, gIdleParks, now == kTempInvalid ? -1 : now, gGpuTempMaxDc,
+                   gGpuThermalCapped, gGpuThermalCaps, gGfx3dCfg == kGfx3dCfg600 ? 600u : 465u, gGpuThermalBad,
+                   gGpuThermalDownFails);
         }
         // Display swaps that found GPU work still running, the time they waited for it, and waits cut off at 100 ms.
         snprintf(line, sizeof line, "swaps=%u busy=%u wait=%llums max=%uus timeouts=%u", gSwapCalls, gSwapBusy,
