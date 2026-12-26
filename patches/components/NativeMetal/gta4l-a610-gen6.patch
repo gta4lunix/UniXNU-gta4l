@@ -19131,10 +19131,10 @@ index 1e3beb4..fd5c9b9 100644
 +}
 diff --git a/rust/metal-plan/src/draw_occlude.rs b/rust/metal-plan/src/draw_occlude.rs
 new file mode 100644
-index 0000000..2991829
+index 0000000..1e668c6
 --- /dev/null
 +++ b/rust/metal-plan/src/draw_occlude.rs
-@@ -0,0 +1,2523 @@
+@@ -0,0 +1,2619 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +//! Hidden-draw elimination (`gta4l-nm-occlude=1`, default off).
 +//!
@@ -19799,13 +19799,14 @@ index 0000000..2991829
 +                if end > ub.size {
 +                    return Err(Reject::Read(5));
 +                }
-+                if !self.dirty.is_clean(self.host, ub.buffer) {
-+                    return Err(Reject::Read(6));
-+                }
 +                let slot = usize::from(t.ubo_idx);
 +                let bytes = match ubo_bytes[slot] {
 +                    Some(b) => b,
 +                    None => {
++                        // The binding and dirty set are immutable throughout this draw.
++                        if !self.dirty.is_clean(self.host, ub.buffer) {
++                            return Err(Reject::Read(6));
++                        }
 +                        let need = occl
 +                            .terms
 +                            .iter()
@@ -19813,9 +19814,13 @@ index 0000000..2991829
 +                            .map(|x| u64::from(x.ubo_off) + 4)
 +                            .max()
 +                            .unwrap_or(end);
++                        if need > ub.size || ub.offset.checked_add(need).is_none() {
++                            return Err(Reject::Read(5));
++                        }
 +                        let b = self
 +                            .host
 +                            .cpu_buffer_bytes(ub.buffer, ub.offset, need)
++                            .filter(|b| b.len() as u64 == need)
 +                            .ok_or(Reject::Read(7))?;
 +                        ubo_bytes[slot] = Some(b);
 +                        b
@@ -19970,19 +19975,6 @@ index 0000000..2991829
 +    })
 +}
 +
-+fn read_index(host: &dyn PassReuseHost, buf: NmResourceToken, off: u64, ty: IndexType, i: u32) -> Option<u32> {
-+    match ty {
-+        IndexType::UInt16 => {
-+            let b = host.cpu_buffer_bytes(buf, off.checked_add(u64::from(i) * 2)?, 2)?;
-+            Some(u32::from(u16::from_le_bytes([b[0], b[1]])))
-+        }
-+        IndexType::UInt32 => {
-+            let b = host.cpu_buffer_bytes(buf, off.checked_add(u64::from(i) * 4)?, 4)?;
-+            Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-+        }
-+    }
-+}
-+
 +/// Vertex fetch indices of a direct draw, or `None` for unsupported draws.
 +fn draw_vertices(
 +    op: &PlannedOp,
@@ -20025,11 +20017,21 @@ index 0000000..2991829
 +            if !dirty.is_clean(host, index_buffer) {
 +                return Err(Reject::Read(25));
 +            }
-+            for k in 0..index_count {
-+                let idx = read_index(host, index_buffer, index_offset, index_type, k).ok_or(Reject::Read(26))?;
-+                let restart_idx = match index_type {
-+                    IndexType::UInt16 => 0xFFFF,
-+                    IndexType::UInt32 => 0xFFFF_FFFF,
++            // Resolve ownership, backing and CPU mapping once for this bounded span.
++            let (width, restart_idx) = match index_type {
++                IndexType::UInt16 => (2, 0xFFFF),
++                IndexType::UInt32 => (4, 0xFFFF_FFFF),
++            };
++            let len = u64::from(index_count) * width;
++            index_offset.checked_add(len).ok_or(Reject::Read(26))?;
++            let bytes = host
++                .cpu_buffer_bytes(index_buffer, index_offset, len)
++                .filter(|b| b.len() as u64 == len)
++                .ok_or(Reject::Read(26))?;
++            for b in bytes.chunks_exact(width as usize) {
++                let idx = match index_type {
++                    IndexType::UInt16 => u32::from(u16::from_le_bytes([b[0], b[1]])),
++                    IndexType::UInt32 => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
 +                };
 +                if (prim_restart_flags != 0 || prim_type == PrimitiveType::TriangleStrip)
 +                    && (idx == restart_idx || (prim_restart_flags != 0 && idx == prim_restart_index))
@@ -20568,6 +20570,14 @@ index 0000000..2991829
 +    scratch: &mut OcclScratch,
 +) -> Vec<DrawInfo> {
 +    let mut st = DrawState::new(rt.x1 as u32, rt.y1 as u32);
++    // A blended draw can only be removed after a later bind switches to
++    // an opaque pipeline. Use the same necessary condition as the cover proof.
++    let last_opaque_bind = body.clone().rfind(|&i| match ops[i] {
++        PlannedOp::BindRenderPipeline { pipeline } => cached_pipeline(arenas, Some(pipeline))
++            .and_then(|(p, _, _)| blend_info(p))
++            .is_some_and(|bl| bl.opaque_full),
++        _ => false,
++    });
 +    let mut out = Vec::new();
 +    for i in body {
 +        match ops[i] {
@@ -20631,7 +20641,10 @@ index 0000000..2991829
 +            | PlannedOp::DrawPrimitivesIndirect { .. }
 +            | PlannedOp::DrawIndexedPrimitivesIndirect { .. } => {
 +                stats.draws += 1;
-+                out.push(analyze_draw(i, &ops[i], &st, arenas, rt, host, dirty, ubo_patched, stats, scratch));
++                out.push(analyze_draw(
++                    i, &ops[i], &st, arenas, rt, host, dirty, ubo_patched,
++                    last_opaque_bind.is_some_and(|bind| i < bind), stats, scratch,
++                ));
 +            }
 +            _ => {}
 +        }
@@ -20649,6 +20662,7 @@ index 0000000..2991829
 +    host: &dyn PassReuseHost,
 +    dirty: &DirtySet,
 +    ubo_patched: &FxHashSet<usize>,
++    later_opaque_bind: bool,
 +    stats: &mut OccludeStats,
 +    scratch: &mut OcclScratch,
 +) -> DrawInfo {
@@ -20688,6 +20702,12 @@ index 0000000..2991829
 +    };
 +    info.reads_dst = bl.reads_dst || (occl.flags & OCCL_FS_READS_DST) != 0;
 +    info.removable = side_free;
++    if !bl.opaque_full && !later_opaque_bind {
++        // No cover can reach this draw. Keep its destination dependency,
++        // and avoid fetching its buffers just to narrow an unused bound.
++        info.site = record(stats, Reject::Blend(39), full);
++        return info;
++    }
 +
 +    let affine = (occl.flags & OCCL_VS_POS_AFFINE) != 0 && !occl.terms.is_empty();
 +    let xform_ok = (st.db_flags & DB_VP_XFORM_DISABLE) == 0 && !st.viewport_multi;
@@ -20736,7 +20756,14 @@ index 0000000..2991829
 +    }
 +    scratch.pos.clear();
 +    scratch.mags.clear();
-+    for &v in &scratch.vertices {
++    for (k, &v) in scratch.vertices.iter().enumerate() {
++        // Two triangles in a quad share vertices. Reuse both results only
++        // within this draw, and bound the search for larger index lists.
++        if let Some(j) = scratch.vertices[..k.min(4)].iter().position(|&prev| prev == v) {
++            scratch.pos.push(scratch.pos[j]);
++            scratch.mags.push(scratch.mags[j]);
++            continue;
++        }
 +        match ctx.clip_pos(&scratch.terms, &scratch.attrs, v, &mut scratch.vals) {
 +            Ok((p, m)) => {
 +                scratch.pos.push(p);
@@ -20845,6 +20872,7 @@ index 0000000..2991829
 +
 +    #[derive(Default)]
 +    struct Host {
++        reads: std::cell::Cell<usize>,
 +        bufs: FxHashMap<u64, Vec<u8>>,
 +        /// Backing key overrides (default: the token's own id) and GPU ranges.
 +        backing: FxHashMap<u64, u64>,
@@ -20865,6 +20893,7 @@ index 0000000..2991829
 +            None
 +        }
 +        fn cpu_buffer_bytes(&self, t: NmResourceToken, off: u64, len: u64) -> Option<&[u8]> {
++            self.reads.set(self.reads.get() + 1);
 +            let b = self.bufs.get(&t.id)?;
 +            b.get(off as usize..(off + len) as usize)
 +        }
@@ -21128,6 +21157,73 @@ index 0000000..2991829
 +        let mut st = OccludeStats::default();
 +        let n = eliminate_hidden_draws(plan, h, &mut st);
 +        (n, st)
++    }
++
++    #[test]
++    fn blended_tail_needs_no_geometry_and_keeps_all_draws() {
++        let h = host();
++        let op = pipe(false, OPAQUE_FLAGS);
++        let blend = pipe(true, OPAQUE_FLAGS);
++        let mut layers = gpu136_draws(&op, &op);
++        layers.extend((0..17).map(|_| quad(&blend, VB_FULL, IB_PERIM)));
++        let mut plan = plan_of(&layers);
++        let states = state_count(&mut plan);
++        let (n, _, tr) = run_traced(&mut plan, &h);
++        assert_eq!(n, 3);
++        assert_eq!(draw_count(&mut plan), 18);
++        assert_eq!(state_count(&mut plan), states);
++        assert_eq!(&tr.codes_of(&tr.passes[0])[4..], &[39; 17]);
++        // One index span, one matrix and four distinct positions per opaque quad.
++        assert_eq!(h.reads.get(), 4 * 6);
++        h.reads.set(0);
++        assert_eq!(run(&mut plan_of(&layers[4..]), &h).0, 0);
++        assert_eq!(h.reads.get(), 0);
++        // A later opaque bind still permits narrowing a blended victim.
++        let mut plan = plan_of(&[quad(&blend, VB_PART, IB_PERIM), quad(&op, VB_FULL, IB_PERIM)]);
++        assert_eq!(run(&mut plan, &h).0, 1);
++        assert_eq!(h.reads.get(), 2 * 6);
++    }
++
++    #[test]
++    fn bounded_index_span_checks_offsets_width_restart_and_base_vertex() {
++        let mut h = host();
++        let op = pipe(false, OPAQUE_FLAGS);
++        let mut plan = plan_of(&[quad(&op, VB_FULL, IB_PERIM)]);
++        let draw = plan.reuse_parts_mut().0.iter_mut().find(|o| is_draw(o)).unwrap();
++        let mut data = vec![0; 3];
++        data.extend([1u32, 2, 3, 1, 3, 4].into_iter().flat_map(u32::to_le_bytes));
++        h.bufs.insert(IB_PERIM, data);
++        let check = |draw: &PlannedOp, h: &Host| {
++            let mut out = Vec::new();
++            let dirty = DirtySet { all: false, keys: FxHashSet::default() };
++            draw_vertices(draw, h, &dirty, &mut out).ok().map(|_| out)
++        };
++        if let PlannedOp::DrawIndexedPrimitives { index_type, index_offset, vertex_offset, .. } = draw {
++            *index_type = IndexType::UInt32;
++            *index_offset = 3;
++            *vertex_offset = -1;
++        }
++        assert_eq!(check(draw, &h), Some(vec![0, 1, 2, 0, 2, 3]));
++        assert_eq!(h.reads.get(), 1);
++        if let PlannedOp::DrawIndexedPrimitives { prim_restart_flags, prim_restart_index, .. } = draw {
++            *prim_restart_flags = 1;
++            *prim_restart_index = 3;
++        }
++        assert_eq!(check(draw, &h), None);
++        if let PlannedOp::DrawIndexedPrimitives { prim_restart_flags, vertex_offset, .. } = draw {
++            *prim_restart_flags = 0;
++            *vertex_offset = -2;
++        }
++        assert_eq!(check(draw, &h), None);
++        if let PlannedOp::DrawIndexedPrimitives { vertex_offset, .. } = draw {
++            *vertex_offset = 0;
++        }
++        h.bufs.get_mut(&IB_PERIM).unwrap().pop();
++        assert_eq!(check(draw, &h), None);
++        if let PlannedOp::DrawIndexedPrimitives { index_offset, .. } = draw {
++            *index_offset = u64::MAX - 1;
++        }
++        assert_eq!(check(draw, &h), None);
 +    }
 +
 +    #[test]
