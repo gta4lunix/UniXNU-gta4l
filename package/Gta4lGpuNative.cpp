@@ -903,6 +903,7 @@ extern "C" void native_adreno_submit_will_kick(void)
             ++gClockRaises;
         } else {
             ++gClockFails;
+            gGfx3dStale = 1;   // the update may still land late: the source is unknown until an RCG switch succeeds
         }
     }
     idleClockUnparkLocked();
@@ -957,8 +958,9 @@ static bool pll0Enable()
 // clock comes back. Without 600 MHz the temperature is only logged. gGpuMhzWant is the clock last selected.
 // Fail safe: gta4l-gpu-mhz=600 always turns the ceiling on, three invalid readings in a row (no mapping, VALID clear) cap as
 // a hot reading does, only a valid reading 10 C below the ceiling releases, and a refused switch down is retried every second.
-// gGfx3dStale: the RCG refused gGfx3dCfg while the GPU was clocked, so the hardware source is unknown until a switch lands
-// (a retry, a park on XO or the next raise). A cap always selects 465 MHz and marks it stale while clocked, whatever the
+// gGfx3dStale: the RCG refused gGfx3dCfg (a selection while clocked, or a raise from XO, which may still land late), so the
+// hardware source is unknown until a switch lands (a retry, a park on XO or the next raise). The thermal tick retries it
+// whether or not gClockLow says parked; a retry that lands leaves the GPU clocked at gGfx3dCfg, and the idle drop parks it. A cap always selects 465 MHz and marks it stale while clocked, whatever the
 // selected source was, so a refused earlier selection cannot leave 600 MHz running past the ceiling.
 uint32_t gGpuThermal, gGpuThermalDc = 850, gGpuMhzWant;
 volatile uint32_t gGpuThermalCapped, gGpuThermalCaps, gGpuThermalBad, gGpuThermalDownFails, gGfx3dStale;
@@ -1119,7 +1121,7 @@ void idleClock(void *, wait_result_t)
                 gGpuThermalCaps = gGpuThermalCaps + 1;
                 step = valid ? 1 : 3;
                 gGfx3dCfg = GTA4L_GPU_G2_GFX3D_CFG;   // unconditionally: the selected source may not be what runs
-                if (!gClockLow) gGfx3dStale = 1;   // applied just below
+                if (!gClockLow) gGfx3dStale = 1;   // applied just below (a stale raise from XO stays stale and retries)
 
             } else if (valid && gGpuThermalCapped && t <= int32_t(gGpuThermalDc) - 100) {
                 gGpuThermalCapped = 0;
@@ -1129,17 +1131,21 @@ void idleClock(void *, wait_result_t)
                     if (!gClockLow) gGfx3dStale = 1;   // applied just below
                 }
             }
-            if (gGfx3dStale && !gClockLow) {   // a new selection, or a refused one: apply (or retry) it now
+            if (gGfx3dStale) {   // a new selection, or a refused one (even a refused raise from XO): apply or retry it now
                 if (gfx3dRcg(gGfx3dCfg)) {
                     gGfx3dStale = 0;
+                    if (gClockLow) {   // the raise had failed: now clocked at gGfx3dCfg, and the idle drop parks it again
+                        gClockLow = false;
+                        gLastKickUs = naNow(nullptr);
+                    }
                 } else {
                     ++gClockFails;
                     if (gGpuThermalCapped) gGpuThermalDownFails = gGpuThermalDownFails + 1;
                 }
             }
             const bool at600 = gGfx3dCfg == kGfx3dCfg600;
-            IOSimpleLockUnlock(gClockLock);
             const bool stale = gGfx3dStale != 0;
+            IOSimpleLockUnlock(gClockLock);
             if (step) {
                 char temp[16];
                 if (valid) {
@@ -1159,7 +1165,7 @@ void idleClock(void *, wait_result_t)
             const bool fastPending = gGpuFast && !gGpuFastState;
             const bool pending = fastPending || (gGpuMhz == 600 && !gGpuMhzState && (gGpuFastState == 1 || fastPending));
             IOSimpleLockLock(gClockLock);
-            const bool park = gClockLow && gActivePhase == 0 && !pending;
+            const bool park = gClockLow && !gGfx3dStale && gActivePhase == 0 && !pending;
             if (park) {
                 gIdleParked = 1;
                 assert_wait(event_t(&gIdleParked), THREAD_UNINT);
