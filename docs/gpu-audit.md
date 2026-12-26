@@ -2519,3 +2519,29 @@ python3 scripts/gta4l_gpu_pacing.py \
 Each column uses the median of loops 8–21. The difference is the test mean of boot medians minus the baseline mean. The replay gives +2.751 FPS and +5.505 ms overall first response for these four boots. A missing loop, invalid clock or incomplete set of four responses fails the comparison. Frame rate uses the exact extra refresh count, including intervals longer than six refreshes.
 
 `first ms` keeps the original average of four first latches per loop. For runs with `touch frames`, `home tiny %` counts first redraws covering 1–1,000 pixels. `home large ms` uses the first of the three logged flips requested at or after touch-down with damage covering at least half the panel (1,200 thousand pixels). The threshold separates cursor-sized damage from the Search dismissal in gpu158. It is a proxy for visible motion. Unknown request times and unknown or ambiguous rectangles cannot establish onset. `home observed` counts loops with a qualifying flip. Missing observations are never assigned zero latency. These diagnostics leave the original first-response comparison intact.
+
+#### gpu158 and gpu159 close the clock comparison [H]
+
+Both ran 22 loops on the same 18.7.12 kernel (`39510a1`, embedded SHA-256 prefix `19075a33`) and NativeMetal bundle `a3d56`. The only clock difference was `gta4l-gpu-mhz=465` or `600`. Both used the normal thermal ceiling, measurement enabled, no alternation, and a 700 s return. The BOOT images at `out/gta4l/combined2/boot-18-gpu{158,159}.img` had SHA-256 prefixes `70133324` and `46fd85bc`. Each passed 18 gates, BOOT readback and protected checks, enumerated at 187 s and returned to TWRP at 764 s. Generations 390 and 391 had no missing or torn log blocks.
+
+| Loops 8–21 | gpu158, 465 MHz | gpu159, 600 MHz |
+| --- | ---: | ---: |
+| GPU job | 13.99 ms | 12.40 ms |
+| Swipe rate | 35.95 FPS | 38.38 FPS |
+| First home latch | 60.25 ms | 109.44 ms |
+| First home damage at most 1,000 pixels | 12/14 | 7/14 |
+| First large home redraw requested | 107.81 ms | 110.65 ms |
+| First large home redraw latched | 138.01 ms | 142.49 ms |
+| Peak GPU temperature over the boot | 56.0 °C | 57.3 °C |
+
+All 19 tiny first redraws fell within 0.46 ms of 500 ms after the previous latch. Their timing and area support the cursor explanation. All 28 gestures had a large redraw within the three recorded flips. Its median onset shifted by +4.48 ms. The first flip was requested after touch-down every time. Damage and timing cannot identify the drawing client or directly measure the panel's optical response.
+
+There were no GPU faults, rejections, recoveries, flip timeouts, clock failures, pending refusals, stale selections or thermal caps. gpu159 had one invalid temperature sample by the first report at 51 s and none afterwards. The Control Center and Search screenshots show the known intermittent widget banding across boots. No new corruption was evident.
+
+```sh
+python3 scripts/gta4l_gpu_pacing.py \
+  --base "465:$LOGS/gpu153/log.log" "465:$LOGS/gpu154/log.log" "465:$LOGS/gpu158/log.log" \
+  --test "600:$LOGS/gpu152/log.log" "600:$LOGS/gpu155/log.log" "600:$LOGS/gpu159/log.log"
+```
+
+**Decision.** All 84 loops qualified. At 600 MHz the six-boot result was +2.65 FPS, +6.72 percentage points for a single refresh, −1.84 ms per compositor job and −3.69 ms input p95. The original overall first response increased from 174.99 to 184.41 ms (+9.42 ms), above the agreed 8 ms limit. Only the last pair has damage attribution. Keep 465 MHz as the default and 600 MHz opt-in. The comparison ends here. The next test changes Core Animation buffering alone against gpu158.

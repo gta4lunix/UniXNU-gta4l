@@ -200,6 +200,19 @@ def check_wiring():
     assert 'libGta4lGpu.a' in build
 
 
+def check_clock_policy():
+    # gpu152–159 kept the higher OPP opt-in. Even an explicit thermal=0
+    # must not disable the ceiling when the user selects 600 MHz.
+    native = NATIVE.read_text()
+    assert re.search(r'^uint32_t gGpuMhz = 465;$', native, flags=re.M)
+    idle = native[native.index('void idleClock(void *, wait_result_t)'):]
+    setup = idle[:idle.index('for (;;)')]
+    assert setup.index('PE_parse_boot_argn("gta4l-gpu-mhz", &gGpuMhz,') < \
+        setup.index('if (gGpuMhz != 600) gGpuMhz = 465;')
+    assert setup.index('PE_parse_boot_argn("gta4l-gpu-thermal", &gGpuThermal,') < \
+        setup.index('if (gGpuMhz == 600) gGpuThermal = 1;') < setup.index('if (gGpuThermal) gTsensTm')
+
+
 def check_present_static():
     native = NATIVE.read_text()
     assert '#include "Gta4lGpuPresent.h"' in native
@@ -511,6 +524,7 @@ def main():
     check_static()
     check_bringup_static()
     check_wiring()
+    check_clock_policy()
     check_present_static()
     check_docs()
     with tempfile.TemporaryDirectory(prefix='gta4l-gpu-') as temp:
