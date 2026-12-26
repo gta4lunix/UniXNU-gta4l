@@ -2957,3 +2957,11 @@ python3 scripts/gta4l_gpu_pacing.py --base "950:$LOGS/gpu175/log.log" --test "95
 ```
 
 **Reading.** The RPM accepted the BIMC rate request but did not apply it: DDR stayed at 1555 MHz. gpu177 will first send the two scaling-enable votes (`MISC_CLK` id 2, key `ENABLE`=1, active and sleep) and then the BIMC 1804 MHz active vote; success requires `metal cpu` to report `ddr=1804MHz`.
+
+#### gpu177, RPM scaling enabled and DDR reached 1805 MHz, then panic [H]
+
+The boot used source `cecbe69` (kernel input `9f690d52`, patched `8fb77198`), bundle a3d64, and gpu176's command line (payload `4412eced`, BOOT `204c3a50`, 1,015 effective argument bytes). All 18 gates passed, BOOT readback and protected checks matched; p69 changed from `15ac110a` to `e9dfc0ed`. The SM-T505N left TWRP but never reached Apple USB; the first boot attempt showed a kernel panic, and a second boot attempt showed a black screen and then rebooted without panic text. Generation 410 captured 405 blocks / 106,891 bytes with zero missing or torn blocks (decoded log SHA-256 prefix `eafe21676bdda8f`); the persistent log ends at 163.43 s.
+
+Both scaling-enable votes and the BIMC rate vote were acknowledged (`result=1`), and the rate vote took effect: PLL0 locked at 950 MHz (`l=62`) and `metal cpu` reported **`ddr=1805MHz`** at t=0 (50.8 s) and t=4 (119.3 s), versus 1555 MHz in gpu176. However, the boot slowed sharply before the panic: the 28 MB modem segment `idx=22` finished at 114.3 s (gpu176: 53.8 s), `w3-efs modemst1` at 136.9 s (gpu176: 59.0 s), and `w3-preload` at 163.1 s (gpu176: 64.7 s). After `pas-auth ok` and `mpss-state t=0 item=absent` at 163.43 s the log stops; no Apple USB, compositor, frame audit or touch loops occurred.
+
+**Reading.** Enabling global RPM clock scaling made the BIMC vote effective, but unvoted RPM bus clocks (likely SNOC/CNOC) were scaled low, slowing eMMC and firmware preload ~10x; the boot then panicked before enumeration. It is not yet known whether the panic comes from global scaling/unvoted clocks, the 1804 MHz DDR OPP, or their interaction. gpu178 will test `gta4l-ddr-max=2` (scaling-enable votes only, BIMC left at default 1555 MHz) to isolate the cause; do not use `gta4l-ddr-max=1` until that is resolved.
