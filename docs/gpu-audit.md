@@ -2732,3 +2732,35 @@ On the gpu167 configuration with occlusion enabled, add `gta4l-frame-audit=1 gta
 NativeMetal patch `bafa14f4` on `7b8620c` adds an opt-in comparison of `gta4l-nm-batch=6` against `=2`. It uses the existing coalesced spans only while leases are pinned and the device mutex is released. For at least 1 MiB it divides the work near the byte midpoint, splitting a range only at a 64-byte boundary. Both callbacks keep the existing cache clean and barrier. The synchronous dispatch joins them before the address-space generation check, cache bookkeeping or GPU submit. The `b3` suffix `pN` counts batches sent through this path, including cases where the scheduler runs both callbacks on one thread.
 
 The patch applied against a clean index. In NativeMetal, `cargo test -p native-metal-v2-ffi --lib --offline -- --test-threads=1` passed 61 tests including 384 boundary cases and validation of the cache-line union. An isolated host harness linked the Apple callback branch to the toolchain's Linux libdispatch and passed both split tests. Neither host result validates cache visibility or scheduling on the tablet. The board GPU suite also passed.
+
+#### gpu171, bounded black-frame audit and geometry-skipping occlusion [H]
+
+The macOS 26 artifact from run `51990207791` used board revision `7213cc4`, NativeMetal `7b8620c`, patch `80f79fd8`, signed binary `ec4bd64c` and CDHash `baaa70d1` (a3d61). Kernel source `06d89d8` added the bounded frame audit; the tree kernel was `39d283c0`, the patched input `525c6acc` and the embedded kernel `7dd49352`. The image at `out/gta4l/combined2/boot-18-gpu171.img` (BOOT `cb6bc6fb`, payload `74ebea93`) passed 18 gates with 996 effective argument bytes, BOOT readback and protected checks; p69 changed from `bfdbde0b` to `540e4873`. The SM-T505N reached Apple USB at 190 s and returned to TWRP at about 764 s. Generation 403 had all 22 loops with zero missing or torn blocks (decoded log SHA-256 prefix `09114a6e1088`).
+
+The boot kept native 1200×2000, 745 MHz selection, wide copyback and the gpu167 timing arguments (`gta4l-nm-timing=320 gta4l-nm-pt2=1 gta4l-nm-nooc=1 gta4l-nm-directlog=1`), removed `gta4l-nm-ws-async=1` and `gta4l-nm-occlude=0`, and used `gta4l-frame-audit=2 gta4l-clk-measure=1`. Loops 8–21 measured 744.994–745.006 MHz. No thermal cap occurred, peak temperature was 55.7 °C, and no GPU fault, rejection, recovery, flip timeout or copy-back pending at reuse appeared. All 5,533 flips used exact fences.
+
+The bounded audit stopped sampling after its fifth summary at 423.1 s: `frames=1280 flip_frames=107 flip_tiles=267 same_surface=1 copybacks=1278`, with `black frames=1280 returns=0 tiles=0 peak=0`. Every `touch post` line from loop 6 through loop 21 reported `fa=0/0/0`, so the audit hook was inactive throughout measured loops 8–21. The continuous audit's 4.48 ms per-frame cost is absent from those loops.
+
+The new occlusion code reduced CPU time in `b2` while cleaning the same resource volume. At 470.3 s and 615.8 s, `o` was 2,543 and 2,433 µs versus gpu170's 3,139 and 3,096 µs, with pin `p` 116/114 vs 119/104 µs and cleaned roots `h` 26/5,203 KiB and 25/5,335 KiB vs 27/5,080 KiB and 27/5,393 KiB. Occlusion time fell by about 0.6 ms per batch (19–21%) with no change in cleaned bytes beyond run spread.
+
+| Loops 8–21 | gpu165 | gpu170 | gpu171 |
+| --- | ---: | ---: | ---: |
+| Swipe rate | 39.03 FPS | 32.53 FPS | 40.00 FPS |
+| One-refresh share | 52.79% | 34.70% | 54.33% |
+| Flip gap over 34 ms | 7.81% | 26.55% | 5.33% |
+| Flip gap p95 | 36.56 ms | 45.98 ms | 33.94 ms |
+| Compositor GPU job | 10.80 ms | 10.99 ms | 11.05 ms |
+| Motion WS job | 13.86 ms | 14.76 ms | 14.68 ms |
+| Motion kernel job | 3.77 ms | 3.88 ms | 3.89 ms |
+| Input p95 | 236.89 ms | 241.71 ms | 237.54 ms |
+| First response | 185.51 ms | 167.95 ms | 182.74 ms |
+| CP ms per WS job | 17.46 ms | 18.49 ms | 18.41 ms |
+
+Replay the measured clocks:
+
+```sh
+python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu165/log.log" --test "745:$LOGS/gpu171/log.log"
+python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu170/log.log" --test "745:$LOGS/gpu171/log.log"
+```
+
+**Reading.** The bounded audit removed the continuous audit overhead and restored the measured swipe rate to 40.00 FPS with `fa=0/0/0` in loops 8–21. The NativeMetal geometry skip cut occlusion batch time from 3.10–3.14 ms to 2.43–2.54 ms without increasing cache maintenance; keep occlusion enabled. The +0.97 FPS against gpu165 is below the 1.5 FPS isolation threshold and the run still enabled timing flags, so the frame-rate difference is not attributed to one change. The next boot enables `gta4l-nm-batch=6` to measure split cache cleaning, with per-gesture logging from `16bfc85` breaking down the four gestures.
