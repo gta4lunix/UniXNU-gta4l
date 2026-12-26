@@ -91,7 +91,7 @@ index 2c63c02..222e712 100644
  
  typedef struct NmAirCompiledShader {
 diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
-index 335e1fd..60d7be2 100644
+index 335e1fd..5f84bd4 100644
 --- a/cpp/air-to-nir/src/air_cache.cpp
 +++ b/cpp/air-to-nir/src/air_cache.cpp
 @@ -34,7 +34,7 @@ constexpr uint32_t kSemanticCompileFlagsMask =
@@ -138,7 +138,15 @@ index 335e1fd..60d7be2 100644
      return ok;
  }
  
-@@ -786,6 +807,7 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
+@@ -575,6 +596,7 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
+     put_u32(buf, req->flags & kSemanticCompileFlagsMask);
+     for (int i = 0; i < 3; ++i) put_u32(buf, req->local_size_override[i]);
+     put_u32(buf, req->global_addr_buffer_mask);
++    if (req->global_addr_buffer_mask != 0u) put_u8(buf, 1u); // v504: RO GlobalAddr ACCESS_CAN_REORDER
+     if (req->ubo_spec_count > NM_AIR_MAX_UBO_DIV_SPECS) {
+         return NM_AIR_ERR_INVALID_ARGUMENT;
+     }
+@@ -786,6 +808,7 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
      const NmAirReflection &r = shader->reflection;
      if (r.binary_bytes != shader->ir3_byte_count ||
          r.idiv_ubo_count > NM_AIR_MAX_UBO_DIV_SPECS ||
@@ -147,7 +155,7 @@ index 335e1fd..60d7be2 100644
          r.func_constant_count > 4096u || r.ubo_range_count > 4096u ||
          r.inline_sampler_count > 256u || r.imm_word_count > 65536u ||
 diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
-index 360e292..78104ce 100644
+index 360e292..ae3907d 100644
 --- a/cpp/air-to-nir/src/air_to_nir.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir.cpp
 @@ -3980,13 +3980,17 @@ private:
@@ -170,6 +178,21 @@ index 360e292..78104ce 100644
                  }
                  b_.shader->num_inputs = std::max(b_.shader->num_inputs, loc + 1);
                  break;
+@@ -5472,7 +5476,13 @@ private:
+         if (ptr.kind == PtrKind::GlobalAddr) {
+             nir_def *addr = effective_global_va(ptr);
+             const uint32_t elem_bytes = std::max(1u, load_bs / 8u);
+-            const enum gl_access_qualifier gacc = ptr.is_constant_space
++            const bool is_ro_direct_ga =
++                !ptr.is_promoted_tp_argbuf && ptr.metal_index < 31u &&
++                ((opts_.global_addr_buffer_mask & (1u << ptr.metal_index)) != 0u) &&
++                (!(ptr.access & NM_AIR_ACCESS_WRITE)) &&
++                (!module_has_device_writes_ ||
++                 ((cfg_ro_direct_dev_mask_ & (1u << ptr.metal_index)) != 0u));
++            const enum gl_access_qualifier gacc = (ptr.is_constant_space || is_ro_direct_ga)
+                 ? static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)
+                 : (!(ptr.access & NM_AIR_ACCESS_WRITE)
+                        ? static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE)
 diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 index 716e402..41d1516 100644
 --- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
@@ -12728,7 +12751,7 @@ index 1ea6563..c64d897 100644
      test_auto_segmentation_and_state_restore(split_rd);
      test_unsplittable_pass_strict_error();
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index a2e0ced..95070fb 100644
+index a2e0ced..9a078db 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -155,11 +155,13 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
@@ -16917,6 +16940,15 @@ index a2e0ced..95070fb 100644
          tex->_wsUbwcCandidate = NO;
          return;
      }
+@@ -34196,7 +36835,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+                 const uint64_t sz = _boundSizes[encSlot]
+                     ? _boundSizes[encSlot]
+                     : ((b->_length > off) ? (b->_length - off) : 0ULL);
+-                if (sz > 134217728ULL) { // > 128 MiB: route to 64-bit GlobalAddr via VA table
++                if (sz > 268435452ULL) { // > 256 MiB - 4B (A7xx FMT6_16_UINT SSBO 27-bit elem limit): route to 64-bit GlobalAddr
+                     largeBufMask |= (1u << slot);
+                 }
+             }
 @@ -34702,6 +37341,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
              heapWrites.push_back(isWrite);
          };
@@ -18537,7 +18569,7 @@ index 2a39495..0dd1647 100644
      printf("ALL ROUND-7 NATIVEMETAL ASAN/UBSAN HOST TESTS PASSED\n");
      return 0;
 diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
-index 1e3beb4..fd5c9b9 100644
+index 1e3beb4..f9469a5 100644
 --- a/rust/metal-plan/src/batch_builder.rs
 +++ b/rust/metal-plan/src/batch_builder.rs
 @@ -157,20 +157,20 @@ impl Default for ComputePipelineReflectionPayload {
@@ -18683,7 +18715,70 @@ index 1e3beb4..fd5c9b9 100644
      /// Readies a used (frozen or abandoned) plan for the next command buffer, keeping the
      /// capacity of its op list and side arenas so a pooled plan records without allocating.
      /// Chip ID and IB limits are kept; everything recorded is dropped.
-@@ -4445,6 +4474,21 @@ impl CommandPlan {
+@@ -3792,8 +3821,9 @@ impl CommandPlan {
+         let mut cur_pass_id = 0u32;
+         let mut cur_pass_unsplittable = false;
+ 
+-        // R16-2 / v412: Packed 16-byte 2-slot MRU cache + `#[cold]` miss path so `ensure_res`
+-        // stays small and avoids out-of-line `pacibsp`/8-reg-spill prologues on hot draws.
++        // R16-2 / v504: 256-slot direct-mapped generation-stamped L1 cache (4 KiB) in
++        // `PrepareScratch` so multi-resource draws (10-25 bound textures/UBOs per draw)
++        // hit in ~2 cycles instead of missing a 2-slot MRU and probing `FxHashMap` 15k+/submit.
+         #[cold]
+         #[inline(never)]
+         fn ensure_res_miss(
+@@ -3810,8 +3840,17 @@ impl CommandPlan {
+             map.insert(key, idx);
+             Ok(idx)
+         }
+-        let mut last_res0: (u64, u32, u32) = (0, 0, 0);
+-        let mut last_res1: (u64, u32, u32) = (0, 0, 0);
++        if scratch.ensure_res_dm.len() != 256 {
++            scratch.ensure_res_dm.resize(256, (0, 0, 0, 0));
++            scratch.ensure_res_gen = 0;
++        }
++        scratch.ensure_res_gen = scratch.ensure_res_gen.wrapping_add(1);
++        if scratch.ensure_res_gen == 0 {
++            scratch.ensure_res_dm.fill((0, 0, 0, 0));
++            scratch.ensure_res_gen = 1;
++        }
++        let ensure_res_dm = &mut scratch.ensure_res_dm;
++        let ensure_res_cur_gen = scratch.ensure_res_gen;
+         let snap_index_opt = match registry {
+             RegistryView::Snap(meta) => Some(&meta.index_by_tok),
+             RegistryView::Live(_) => None,
+@@ -3821,14 +3860,10 @@ impl CommandPlan {
+                               map: &mut crate::FxHashMap<(u64, u32), u32>|
+          -> Result<u32, PlanError> {
+             let key = (tok.id, tok.generation);
+-            if key.0 != 0 {
+-                if last_res0.0 == key.0 && last_res0.1 == key.1 {
+-                    return Ok(last_res0.2);
+-                }
+-                if last_res1.0 == key.0 && last_res1.1 == key.1 {
+-                    core::mem::swap(&mut last_res0, &mut last_res1);
+-                    return Ok(last_res0.2);
+-                }
++            let slot = ((key.0.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 56) as usize;
++            let ent = &mut ensure_res_dm[slot];
++            if key.0 != 0 && ent.3 == ensure_res_cur_gen && ent.0 == key.0 && ent.1 == key.1 {
++                return Ok(ent.2);
+             }
+             let lookup_map: &crate::FxHashMap<(u64, u32), u32> = snap_index_opt.unwrap_or(map);
+             let idx = if let Some(&i) = lookup_map.get(&key) {
+@@ -3836,8 +3871,9 @@ impl CommandPlan {
+             } else {
+                 ensure_res_miss(registry_opt, tok, key, resources, map)?
+             };
+-            last_res1 = last_res0;
+-            last_res0 = (key.0, key.1, idx);
++            if key.0 != 0 {
++                *ent = (key.0, key.1, idx, ensure_res_cur_gen);
++            }
+             Ok(idx)
+         };
+ 
+@@ -4445,6 +4481,21 @@ impl CommandPlan {
                  self.max_ib_relocs,
              );
          }
@@ -18705,7 +18800,134 @@ index 1e3beb4..fd5c9b9 100644
          let validate_ubwc_usage = |desc: &NmResourceDescriptor, samples: u32| -> Result<(), PlanError> {
              if desc.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
                  if let Some(meta) = registry.explicit_ubwc(desc.token.id) {
-@@ -9801,6 +9845,8 @@ impl PreparedInProcessBatch {
+@@ -4513,10 +4564,28 @@ impl CommandPlan {
+         let hoist_att_domains = &mut scratch.hoist_att_domains;
+         let hoist_seen = &mut scratch.hoist_seen;
+         let hoist_targets = &mut scratch.hoist_targets;
+-        let pass_read_synced = &mut scratch.pass_read_synced;
+-        if !pass_read_synced.is_empty() {
+-            pass_read_synced.clear();
+-        }
++        let pass_read_synced_gen = &mut scratch.pass_read_synced_gen;
++        let pass_read_synced_cur_gen = &mut scratch.pass_read_synced_cur_gen;
++        let bump_pass_read_synced = |v: &mut Vec<u32>, cur: &mut u32| {
++            *cur = cur.wrapping_add(1);
++            if *cur == 0 {
++                v.fill(0);
++                *cur = 1;
++            }
++        };
++        let mark_pass_read_synced = |v: &mut Vec<u32>, cur: u32, ridx: u32| -> bool {
++            let i = ridx as usize;
++            if i >= v.len() {
++                v.resize(i + 1, 0);
++            }
++            if v[i] == cur {
++                false
++            } else {
++                v[i] = cur;
++                true
++            }
++        };
++        bump_pass_read_synced(pass_read_synced_gen, pass_read_synced_cur_gen);
+         let mut in_concurrent_compute = false;
+         let pending_concurrent_compute = &mut scratch.pending_concurrent_compute;
+         pending_concurrent_compute.clear();
+@@ -4752,9 +4821,7 @@ impl CommandPlan {
+                     cur_pass_id = pass_id;
+                     cur_pass_unsplittable = unsplittable;
+                     cur_pass_vis_buf_size = 0;
+-                    if !pass_read_synced.is_empty() {
+-                        pass_read_synced.clear();
+-                    }
++                    bump_pass_read_synced(pass_read_synced_gen, pass_read_synced_cur_gen);
+                     let vis_entry = pass_visibility_for(pass_visibility, pass_id);
+                     let sep_stencil_entry = pass_separate_stencil_for(pass_separate_stencil, pass_id);
+                     let mut pay_off = 0u32;
+@@ -6393,9 +6460,7 @@ impl CommandPlan {
+                     cur_pass_id = 0;
+                     cur_pass_unsplittable = false;
+                     cur_pass_vis_buf_size = 0;
+-                    if !pass_read_synced.is_empty() {
+-                        pass_read_synced.clear();
+-                    }
++                    bump_pass_read_synced(pass_read_synced_gen, pass_read_synced_cur_gen);
+                 }
+                 PlannedOp::BindRenderPipeline { pipeline } => {
+                     let (
+@@ -7002,7 +7067,9 @@ impl CommandPlan {
+                     } else {
+                         stage_mask::VERTEX | stage_mask::FRAGMENT
+                     };
+-                    if cur_pass_id == 0 || pass_read_synced.insert((pool.id, pool.generation)) {
++                    if cur_pass_id == 0
++                        || mark_pass_read_synced(pass_read_synced_gen, *pass_read_synced_cur_gen, ridx)
++                    {
+                         emit_barrier_if_needed(
+                             hazards,
+                             &mut commands,
+@@ -7018,9 +7085,7 @@ impl CommandPlan {
+                         let idx = ensure_res(tok, &mut resources, res_index_by_id)?;
+                         ref_indices.push((idx, access));
+                         if (access & ACCESS_WRITE) != 0 {
+-                            if !pass_read_synced.is_empty() {
+-                        pass_read_synced.clear();
+-                    }
++                            bump_pass_read_synced(pass_read_synced_gen, pass_read_synced_cur_gen);
+                             emit_barrier_if_needed(
+                                 hazards,
+                                 &mut commands,
+@@ -7030,7 +7095,13 @@ impl CommandPlan {
+                                 bl_stage,
+                                 access,
+                             );
+-                        } else if cur_pass_id == 0 || pass_read_synced.insert((tok.id, tok.generation)) {
++                        } else if cur_pass_id == 0
++                            || mark_pass_read_synced(
++                                pass_read_synced_gen,
++                                *pass_read_synced_cur_gen,
++                                idx,
++                            )
++                        {
+                             emit_barrier_if_needed(
+                                 hazards,
+                                 &mut commands,
+@@ -9076,9 +9147,7 @@ impl CommandPlan {
+                     dst_stages,
+                     res_hints,
+                 } => {
+-                    if !pass_read_synced.is_empty() {
+-                        pass_read_synced.clear();
+-                    }
++                    bump_pass_read_synced(pass_read_synced_gen, pass_read_synced_cur_gen);
+                     let mut bflags = base_flags;
+                     if flush_cache {
+                         bflags |= command_flags::REQUIRES_CACHE_FLUSH;
+@@ -9481,7 +9550,10 @@ pub struct PrepareScratch {
+     hoist_att_domains: Vec<(NmResourceToken, crate::resource::AliasDomain)>,
+     hoist_seen: crate::FxHashMap<(u64, u32, u16, u16), usize>,
+     hoist_targets: Vec<(NmResourceToken, u32, u32)>,
+-    pass_read_synced: crate::FxHashSet<(u64, u32)>,
++    ensure_res_dm: Vec<(u64, u32, u32, u32)>,
++    ensure_res_gen: u32,
++    pass_read_synced_gen: Vec<u32>,
++    pass_read_synced_cur_gen: u32,
+     ext2_relocs: Vec<(u32, u64)>,
+     vb_relocs: Vec<(u32, u64, u64)>,
+     ref_indices: Vec<(u32, u32)>,
+@@ -9527,8 +9599,9 @@ impl PrepareScratch {
+             self.hoist_seen.clear();
+         }
+         clear_and_cap(&mut self.hoist_targets);
+-        if !self.pass_read_synced.is_empty() {
+-            self.pass_read_synced.clear();
++        if self.pass_read_synced_gen.capacity() > 4096 {
++            self.pass_read_synced_gen = Vec::new();
++            self.pass_read_synced_cur_gen = 0;
+         }
+         clear_and_cap(&mut self.ext2_relocs);
+         clear_and_cap(&mut self.vb_relocs);
+@@ -9801,6 +9874,8 @@ impl PreparedInProcessBatch {
  pub struct BatchTelemetryStats {
      pub gmem_pass_count: u64,
      pub gmem_fused_pass_count: u64,
@@ -18714,7 +18936,7 @@ index 1e3beb4..fd5c9b9 100644
      pub sysmem_pass_count: u64,
      pub ubwc_pass_count: u64,
      pub depth_pass_count: u64,
-@@ -11368,6 +11414,330 @@ fn fuse_legal_intra_cb_gmem_passes(
+@@ -11368,6 +11443,330 @@ fn fuse_legal_intra_cb_gmem_passes(
      fused_count
  }
  
@@ -19045,7 +19267,7 @@ index 1e3beb4..fd5c9b9 100644
  #[derive(Debug, Clone)]
  pub struct FrozenBatch {
      pub batch_id: u64,
-@@ -13136,3 +13506,304 @@ mod occlusion_query_tests {
+@@ -13136,3 +13535,304 @@ mod occlusion_query_tests {
          assert_eq!(f3.ubwc_flags_initialized, vec![t_odd.id]);
      }
  }
