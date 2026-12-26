@@ -2364,3 +2364,13 @@ NativeAdrenoSubmit then drops the guilty job and replays the rest. `gta4l-gpu-ha
 - **Captures:** gpu140's heavy pass is the familiar 15-draw full-screen pass (15.3–18.0 ms). gpu139 never caught the four-fill pass. Its slowest full-screen passes were a 29-draw pass (8.9–9.2 ms) and a 3-draw pass whose one blended full-screen draw takes 8.2–8.8 ms.
 - **Screenshots:** all six checkpoints decode completely (1,600 records each) in both runs. Between on and off they differ in at most 9 sampled pixels, all in the status bar (the clock). The Control Center checkpoint (174) shows Home in both runs.
 - **Reading:** with the viewport default fixed, occlusion removes the hidden layers. backboardd's GPU work per frame falls by about 5 ms (28%) and the compositor delivers 11% more frames, with no visible change in the sampled screenshots. This is the largest single gain in this series. The flag stays default-off until the owner decides.
+
+**`gpu141`: gpu139 repeated (occlusion on, same bundle and arguments)** `[H]`:
+- **Run:** all 30 loops, returned to TWRP on its own, no hang or submit error. 43 `oc` windows.
+- **Occlusion:** 112,674 passes (15,922 skipped for target aliasing), 636,153 draws, 70,000 occluders, 23,943 draws (34,317 Mpx) removed. This is within 6% of gpu139 on every count.
+- **GPU time:** `tot` 12.7–13.4 ms, settled 12.8 ms. backboardd job 13.5 / 14.4 ms (ws / act, loops 8+).
+- **Cadence:** 3,923 new frames, 1.69 refreshes per frame, 43.4% held for one refresh, 90.5% for two or fewer. gpu139 had 4,029, 1.70, 42.0% and 90.1%; gpu140 (off) had 3,620, 1.95, 25.7% and 81.1%.
+- **Screenshots:** against gpu140 (off), at most 8 sampled pixels differ per checkpoint, all scattered (status bar and single pixels).
+- **Heaviest remaining passes:** a 29-draw full-screen pass (8.2–8.8 ms) and a 3-draw pass (7.8–7.9 ms) whose one full-screen draw blends (ONE, ONE_MINUS_SRC_ALPHA) a texture sampled over about 480×800 texels across the screen. That looks like the 483×803 blurred backdrop scaled up.
+- **Reading:** gpu139's gain reproduces. Occlusion takes backboardd's GPU frame from about 18 ms to about 13 ms.
+- **What is left, and why:** filling the linear 1200×2000 BGRA8 target is the limit. The GPU runs at 465 MHz (`gta4l-gpu-fast=1`, `metal clock fast 930 MHz (gfx3d 465 MHz)`) and DDR at 1555 MHz. An opaque full-screen fill took 3.1 ms (gpu136), and a blended full-screen draw takes about 8 ms. The 600 MHz operating point is available on every speed bin, but clock changes need the owner's approval.
