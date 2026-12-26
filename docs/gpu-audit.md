@@ -2401,3 +2401,13 @@ NativeAdrenoSubmit then drops the guilty job and replays the rest. `gta4l-gpu-ha
 - **Screenshots:** against gpu140 (off), at most 24 sampled pixels differ per checkpoint, scattered (status bar and single pixels).
 - **Captures:** 14 of 15 closed by `pe`; every `po` record matched its pass by ordinal.
 - **Reading:** the new bundle is not what stopped gpu143. The cause lies in gpu143's three added arguments, which are bisected from gpu145.
+
+**`gpu145`: did not boot** (gpu144 + `gta4l-gpu-thermal=1 gta4l-clk-measure=1`, no 600 MHz) `[H]`: back in TWRP at 61 s, no Apple USB, no new log (the pulled log is gpu144's, generation 377).
+
+**Cause of gpu143/gpu145 (audit by a second model, confirmed by gpu146):** `package/Gta4lBootArgs.c` builds the effective command line: the configured arguments, then the live `gta4l-touch-nt-panel=<panel>` token (38 bytes on this tablet), then each compiled default from `configs/gta4l_18_bootargs` (247 bytes) whose key is absent, each only if it still fits in 1,023 bytes. With 741 and 759 configured bytes, `offline-mobile-graphics-load=1` no longer fit and was silently skipped. XNU then does not load `IOMobileGraphicsFamily` before the legacy display probe, which is consistent with a panic before the persistent log starts. On this tablet the configured arguments can take at most 738 bytes. The harness now replays the merge before flashing and refuses an image that would drop a default.
+
+**`gpu146`: gpu145 minus `gta4l-buttons-log=1`** (720 configured, 1,005 effective bytes, nothing dropped) `[H]`:
+- **Run:** booted, Apple USB at 188 s, all 30 loops, back in TWRP at 924 s, no VM fault, rejection or recovery.
+- **Thermal reader:** TSENS sensor 15 read throughout. The GPU peaked at 50.4 °C at 465 MHz, with no cap.
+- **Clock measurement:** gfx3d measured at 465.0 MHz and `bimc_gpu` at 384 MHz mid-gesture.
+- **GPU time:** `tot` 12.2 ms (occlusion on by default).
