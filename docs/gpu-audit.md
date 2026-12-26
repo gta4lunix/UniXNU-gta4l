@@ -2847,3 +2847,46 @@ python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu172/log.log" --test "74
 ```
 
 **Reading.** Range tracking did what it was meant to do: the shared descriptor arena's per-batch clean shrank to the written slices, cutting ~2 MiB and ~0.6 ms per batch and ~0.36 ms of commit wall, with zero black returns or faults. The single gpu173 run still measured 1.68 FPS lower with more GPU-fence misses, so the frame-rate change is treated as run/workload variation rather than a CPU regression; keep the range tracking and repeat the comparison in gpu174. The upstream PR #100 bundle (direct-mapped `batch_builder` lookups, read-only `GlobalAddr` reorder, 256 MiB compute SSBO threshold) is the next isolated test.
+
+#### gpu174, upstream PR #100 and best measured result [H]
+
+The macOS 15 artifact from run `52002455962` used board revision `b0088fe`, NativeMetal `7b8620c` and patch `aead01fc` (a3d64, PR #100 applied); the kernel source and tree hashes matched gpu172/gpu173 (`16bfc85`, tree `b9c21a82`, patched input `0083c0f2`, embedded kernel `06fcbeec`). The image at `out/gta4l/combined2/boot-18-gpu174.img` (BOOT `2fdfd2a6`, payload `17723469`) passed 18 gates with 996 effective argument bytes, BOOT readback and protected checks; p69 changed from `cfe73d91` to `513dd560`. The SM-T505N reached Apple USB at 189 s and returned to TWRP at 768 s. Generation 406 had all 22 loops with zero missing or torn blocks (decoded log SHA-256 prefix `821284e3c4e31b86`).
+
+The boot matched gpu173 except for the a3d64 bundle. Loops 8–21 measured 744.994–745.006 MHz with no thermal cap (peak 55.4 °C), fault, rejection, recovery or timeout. All 5,541 flips used exact fences with `back_reuse=0`, `gpu_timeouts=0`, `latch_timeouts=0` and `fails=0`. The bounded audit's fifth summary covered 1,280 frames with `black returns=0`, `flip_frames=93`, `flip_tiles=291`, `same_surface=0`; `fa=0/0/0` from loop 6 through loop 21.
+
+**CPU stages.** `bs` at the final comparable window was `a2703/731/124 s104 e1121 c1179/1 k613 r25/2884 l131/63` against gpu173's `a2750/763/132 s113 e1130 c1260/1 k619 r26/3054 l136/65`. Commit wall mean/median fell from gpu173's 7,387/7,315 µs to 7,141/7,069 µs (gpu172: 7,742/7,671 µs).
+
+| Loops 8–21 | gpu172 | gpu173 | gpu174 | Δ vs gpu172 |
+| --- | ---: | ---: | ---: | ---: |
+| Swipe rate | 41.05 FPS | 39.37 FPS | 41.25 FPS | +0.20 FPS |
+| One-refresh share | 57.15% | 53.66% | 58.96% | +1.81 pp |
+| Flip gap over 34 ms | 5.88% | 7.41% | 5.80% | −0.09 pp |
+| Flip gap p95 | 34.08 ms | 36.23 ms | 34.71 ms | +0.63 ms |
+| Compositor GPU job | 11.49 ms | 11.70 ms | 10.90 ms | −0.59 ms |
+| Motion WS job | 14.75 ms | 15.12 ms | 14.46 ms | −0.29 ms |
+| Motion kernel job | 4.03 ms | 4.12 ms | 3.94 ms | −0.10 ms |
+| Input p95 | 239.09 ms | 245.31 ms | 240.29 ms | +1.20 ms |
+| First response | 190.62 ms | 184.11 ms | 173.90 ms | −16.72 ms |
+| Home first response | 122.17 ms | 116.55 ms | 84.34 ms | −37.84 ms |
+| Commit wall mean / median | 7.74 / 7.67 ms | 7.39 / 7.32 ms | 7.14 / 7.07 ms | −0.60 ms |
+| Missed refreshes on GPU fence | 388 | 432 | 392 | +4 |
+
+Per-gesture medians over loops 8–21:
+
+| Gesture | gpu172 FPS | gpu174 FPS | gpu174 WS / kernel job |
+| --- | ---: | ---: | ---: |
+| Widgets | 37.50 | 38.82 | 19.55 / 4.61 ms |
+| Back | 43.45 | 44.00 | 14.38 / 3.40 ms |
+| Search | 38.40 | 39.23 | 15.51 / 4.97 ms |
+| Home | 44.35 | 41.51 | 9.88 / 3.28 ms |
+
+Home's tiny-redraw share was 71.4% on gpu174 versus 21.4% on gpu172 and 35.7% on gpu173, so its median is not a matched-workload comparison.
+
+Replay:
+
+```sh
+python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu172/log.log" --test "745:$LOGS/gpu174/log.log"
+python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu173/log.log" --test "745:$LOGS/gpu174/log.log"
+```
+
+**Reading.** gpu174 is the best aggregate result so far: 41.25 FPS, 58.96% one-refresh share, 10.90 ms compositor GPU job, 7.14 ms commit wall, zero black returns/faults. Against gpu173 (the isolated PR #100 comparison) it gained 1.88 FPS, cut the compositor GPU job by 0.80 ms and commit wall by 0.25 ms; against gpu172 it gained 0.20 FPS with the range-clean CPU savings still in place. The isolated 0.20 FPS gain over gpu172 is below the isolation threshold and part of the GPU-job drop is run variation, but every change lowered measured CPU cost with no correctness signal, so keep range tracking, `gta4l-nm-batch=6` and PR #100. Widgets remains the slowest gesture at 38.82 FPS with a 19.5 ms compositor GPU job; Search is second at 39.23 FPS.
