@@ -2432,3 +2432,23 @@ NativeAdrenoSubmit then drops the guilty job and replays the rest. `gta4l-gpu-ha
 - **Frame rate while swiping** (60 Hz panel, phase-1 latch intervals, loops 19–21 left out): 34.6 FPS at 465 MHz against 37.3 FPS at 600 MHz (gpu146 at 465 MHz: 34.9). The most common interval stays 33.3 ms (30 FPS) at both clocks.
 - **Audit (second model):** motion pacing improves (requests over 34 ms 16.0% → 9.0%; intervals of three or more refreshes 10.3% → 5.2%). Paired first response is +14.2 ms (600 slower in 9/11 pairs; the same placebo pairing on gpu146 varies by 13.6 ms per pair), input p50 +3.5 ms, and the settle-tail `tail_max` median 78 → 94 ms, over 100 ms in 4/9 loops against 1/9. It also found that a refused clock selection followed by a cap could leave 600 MHz running.
 - **Reading:** unlike gpu99, 600 MHz now shortens backboardd's GPU job by about 13% and smooths motion. The frame count barely moves (about 140 per loop). The first-response and tail-gap regressions are not settled, so 465 MHz stays the default until an uncapped repeat (gpu148) with per-gesture first responses decides them.
+
+**`gpu148`: repeat of gpu147** (same arguments and bundle; kernel with the stale-selection retry and per-gesture first responses) `[H]`:
+- **Run:** booted (Apple USB at 187 s), all 30 loops, back in TWRP at 923 s. Every loop measured its scheduled clock. No VM fault, rejection, timeout, recovery or clock failure.
+- **Thermal:** peak 52.6 °C, no cap. One invalid TSENS reading before 141 s (`bad=1`); a cap needs three in a row.
+- **Paired loops 8–29 (11 pairs):**
+
+| Metric | 465 MHz median | 600 MHz median | Paired median | 600 better |
+| --- | ---: | ---: | ---: | ---: |
+| `act_ws` (GPU job, µs) | 14,330 | 12,212 | −14.6% | 10/11 |
+| Frame rate while swiping | 35.3 FPS | 37.8 FPS | +8.6% | 11/11 |
+| One-refresh share | 39.3% | 48.1% | +9.8 pp | 11/11 |
+| New frames per loop | 142 | 145 | +2.8% | 9/11 |
+| Requests over 34 ms | 13.3% | 8.2% | −5.7 pp | 10/11 |
+| Input p95 (ms) | 238.2 | 228.6 | −10.9 ms | 11/11 |
+| First response (ms) | 180.1 | 184.5 | −0.3 ms | 6/11 |
+| `tail_max` (ms) | 87.2 | 94.2 | +14.9 ms | 4/11 |
+
+- **Per gesture:** 44 gesture pairs, first response −1.0 ms paired median, 600 MHz faster in 24/44. gpu147's +14 ms first-response difference did not repeat.
+- **Screenshots:** within 11 pixels of gpu146 at every checkpoint.
+- **Reading:** two boots agree: 600 MHz shortens backboardd's GPU job by 13–15% and raises the swipe frame rate by about 8.6%, with no first-response cost. The settle-tail gap stays slightly longer (+15 ms).
