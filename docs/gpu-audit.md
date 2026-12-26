@@ -2565,3 +2565,21 @@ Host checks on the 465 MHz source (`876f7cc`) included the GPU, pacing and boot 
 Starting with kernel source `84e2edf`, the replay reports compositor (`ws`) and kernel (`kern`) CP execution time for jobs retiring during the swipes and the first 250 ms afterwards. `CP ms per WS job` sums the two counts times their respective mean durations and divides by compositor job count before taking the loop median. This estimates serial GPU work per compositor submission. Jobs can cross a measurement boundary and submissions need not be one per frame.
 
 The two hypothetical rates remove only missed ticks followed within 2 or 5 ms by a display arm, when the driver already accepted the swap at the tick. Each calculation holds the remaining misses and displayed frame count fixed. They are separate sensitivity estimates. Neither predicts the effect of moving work earlier on later frames. The standard GPU host suite now runs the replay tests, including unequal job counts and exact histogram validation.
+
+#### gpu161, missed-refresh stages at 465 MHz [H]
+
+gpu161 is the first hardware run with the lost-refresh counters. It used 465 MHz, 22 loops, NativeMetal `a3d56`, the normal thermal ceiling and the same motion arguments as gpu158. The BOOT image at `out/gta4l/combined2/boot-18-gpu161.img` (BOOT prefix `fe2816d1`, payload `06b864a8`, kernel `bba25c3c`, source `84e2edf`) passed all 18 preflight gates, BOOT readback and the protected-partition checks. USB enumerated at 189 s and the tablet returned to TWRP at 736 s. Generation 393 had 0 missing and 0 torn blocks. There were no GPU faults, rejections, flip timeouts, recoveries, clock failures, pending refusals or thermal caps; peak temperature was 55.1 °C.
+
+| Loops 8–21 | gpu158 | gpu161 |
+| --- | ---: | ---: |
+| Swipe rate | 35.95 FPS | 34.52 FPS |
+| One-refresh share | 44.74% | 37.96% |
+| GPU job | 13.99 ms | 14.40 ms |
+| First response | 166.86 ms | 177.04 ms |
+| Home gesture, large redraw latched | 138.01 ms | 141.89 ms |
+
+gpu161 is a stage baseline, not an A/B against gpu158: the kernels differ by the instrumentation, and the 1.4 FPS difference is within the spread seen between fixed 465 MHz boots.
+
+Across those 14 loops the histogram counted 554 missed refreshes. Their stage at the DPU IRQ was: 37 with no validation yet (`req`), 0 validated but still in the display queue (`queue`), 507 waiting for the GPU fence (`fence`), 10 armed but not yet latched (`armed`), and 0 unknown. The fence stage was 91.5% of all missed refreshes. Of those 507, 97 (19.1%) armed within 2 ms after the IRQ and 179 (35.3%) within 5 ms.
+
+The replay reports a 19.72 ms mean compositor job and 4.57 ms mean kernel job retiring in the motion windows, with 23.98 CP ms per compositor job. The 2 ms and 5 ms replay sensitivities are 37.42 and 39.88 FPS. Those hold every other miss and the displayed frame count fixed; they are upper bounds for arming those frames earlier, not predictions for the next frames. Even the 5 ms estimate stays well below 60 FPS, so earlier compositor wakeups alone cannot close the gap. The next single test is the 745 MHz diagnostic OPP against this 465 MHz baseline.
