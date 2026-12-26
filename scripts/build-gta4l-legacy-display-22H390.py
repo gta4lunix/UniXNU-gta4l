@@ -706,6 +706,8 @@ static bool gta4lPublishUnitScale(const PE_Video &video) {
 }
 
 static unsigned gta4lAudit = ~0u;
+static uint32_t gta4lAuditFrames;
+static inline bool gta4lAuditActive(unsigned mode, uint32_t frames);
 
 class @CONCRETE@ : public @CLASS@ {
   OSDeclareDefaultStructors(@CONCRETE@)
@@ -2305,7 +2307,7 @@ void
 	// below. The state is set before the call, which may complete on the flip worker before it returns.
 	if (sameSize && optFbGpu && optFlipAsync == 1 && !asyncMemory) {
 		const bool wantBack = !damageZeroSkip && backEligible;
-		const bool wantVerify = (checkOn && wantBack) || optFrameAudit != 0;
+		const bool wantVerify = (checkOn && wantBack) || gta4lAuditActive(optFrameAudit, gta4lAuditFrames);
 		memory->retain();
 		asyncMemory = memory;
 		if (wantBack && backDesc) {
@@ -2495,7 +2497,7 @@ void
 		    false);
 		gta4l_gpu_flip_verify_cost(0, elapsedUs(t0));
 	}
-	if (optFrameAudit != 0 && srcPixels) {
+	if (gta4lAuditActive(optFrameAudit, gta4lAuditFrames) && srcPixels) {
 		const uint64_t t0 = mach_absolute_time();
 		gta4lFrameAudit(srcPixels, asyncStride, asyncWidth, asyncHeight, asyncSurface, false);
 		gta4l_gpu_flip_verify_cost(1, elapsedUs(t0));
@@ -2578,12 +2580,19 @@ static inline bool gta4lBlackPulse(uint8_t *state, uint32_t dark, uint32_t sampl
 	return false;
 }
 
+// Mode 2 ends after five summaries. Stop requesting the worker callback
+// as well as the pixel reads, so later motion loops have no audit work.
+static inline bool gta4lAuditActive(unsigned mode, uint32_t frames)
+{
+	return mode && (mode != 2 || frames < 5u * 256u);
+}
+
 static uint8_t gta4lBlackState[80];
 static uint32_t gta4lBlackFrames, gta4lBlackTiles, gta4lBlackPeak;
 static uint32_t gta4lAuditHash[2][80];
 static uint64_t gta4lAuditTime[2];
 static uint32_t gta4lAuditSurf[2];
-static uint32_t gta4lAuditFrames, gta4lAuditFlipFrames, gta4lAuditFlipTiles, gta4lAuditSameSurf, gta4lAuditLogged;
+static uint32_t gta4lAuditFlipFrames, gta4lAuditFlipTiles, gta4lAuditSameSurf, gta4lAuditLogged;
 static void
 gta4lFrameAudit(const void *pixels, uint64_t stride, uint32_t width, uint32_t height, const void *surface, bool invalidate)
 {
@@ -2592,7 +2601,7 @@ gta4lFrameAudit(const void *pixels, uint64_t stride, uint32_t width, uint32_t he
 		PE_parse_boot_argn("gta4l-frame-audit", &value, sizeof(value));
 		gta4lAudit = value;
 	}
-	if (!gta4lAudit || !pixels || width < 64 || height < 80) return;
+	if (!gta4lAuditActive(gta4lAudit, gta4lAuditFrames) || !pixels || width < 64 || height < 80) return;
 	uint32_t hash[80];
 	const uint32_t tileW = width / 8, tileH = height / 10;
 	const uint32_t samples = ((tileW + 7) / 8) * ((tileH + 3) / 4);

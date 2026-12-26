@@ -118,6 +118,10 @@ build(uint32_t *w, uint32_t capacity, struct gta4l_present_copy a, int two, stru
 int
 main(void)
 {
+	CHECK(!gta4lAuditActive(0, 0) && !gta4lAuditActive(0, 1279));
+	CHECK(gta4lAuditActive(1, 0) && gta4lAuditActive(1, 1280));
+	CHECK(gta4lAuditActive(2, 0) && gta4lAuditActive(2, 1279));
+	CHECK(!gta4lAuditActive(2, 1280) && !gta4lAuditActive(2, 4096));
 	CHECK(gta4lNearBlack(0xff0f0f0fu) && gta4lNearBlack(0));
 	CHECK(!gta4lNearBlack(0x00100000u) && !gta4lNearBlack(0x1000u) && !gta4lNearBlack(0x10u));
 	uint8_t state = 0;
