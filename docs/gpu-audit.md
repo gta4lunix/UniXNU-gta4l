@@ -2391,3 +2391,13 @@ NativeAdrenoSubmit then drops the guilty job and replays the rest. `gta4l-gpu-ha
   Occlusion cannot remove these. Their cost is fill and blend bandwidth.
 - **Alias skips:** all 14,123 alias-skipped passes match through a bindless texture reference that has the same backing (root BO) as the colour target but a disjoint GPU address range (`r14123 d14123`, `t0 o0 k0 w0`). None are the target itself, none overlap, and none of the matching references may write. These look like other textures of the same heap. They are false positives of the `backing_key` comparison, which `batch_builder.rs` `pass_body_references_any_target` avoids by comparing VA ranges. The skipped passes are small (1–3 draws, `a1`/`a2` in the `pq` lists). Not changed yet.
 - **Indices:** the indexed draws use uint16 indices: `i0,1,3,3,2,0` or `i0,1,2,2,3,0` from offsets 1,024–18,688 in the index buffer, base vertex 0. The `pv` vertices are now read through them.
+
+**`gpu143`: did not boot** (bundle `a3d55`, CDHash `467a4ead`, patch `29db2290`; gpu142's arguments without `gta4l-nm-occlude=1`, plus `gta4l-gpu-mhz=600 gta4l-gpu-thermal=1 gta4l-clk-measure=1`) `[H]`: the tablet left TWRP, never enumerated over Apple USB, and was back in TWRP 60 s later. No new persistent log was written (the pulled log is byte-identical to gpu142's). The kernel is the same as gpu142's. The command line was 758 bytes, within the loader's 1024.
+
+**`gpu144`: the same bundle with gpu142's arguments minus `gta4l-nm-occlude=1`** `[H]` (the harness was stopped after the flash; the boot itself ran untouched and the log was pulled after the tablet returned):
+- **Run:** all 30 loops, back in TWRP at 529 s of waiting, no submit error, VM fault or recovery.
+- **Occlusion on by default:** 114,034 passes, all analysed. 13,877 passes referenced other resources of the target's heap at disjoint ranges and were analysed (`oa d`). Under gpu142's rule those were the skipped ones. 670,323 draws, 86,971 occluders, 26,306 draws (34,172 Mpx) removed.
+- **GPU time:** `tot` 11.9 ms (gpu142 12.5, gpu141 12.8, gpu140 off 17.5).
+- **Screenshots:** against gpu140 (off), at most 24 sampled pixels differ per checkpoint, scattered (status bar and single pixels).
+- **Captures:** 14 of 15 closed by `pe`; every `po` record matched its pass by ordinal.
+- **Reading:** the new bundle is not what stopped gpu143. The cause lies in gpu143's three added arguments, which are bisected from gpu145.
