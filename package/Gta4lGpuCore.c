@@ -311,6 +311,16 @@ gta4l_gpu_speed_decode(uint32_t fuse, struct gta4l_gpu_speed *out)
 	}
 }
 
+int
+gta4l_gpu_test_745_allowed(uint32_t hw, uint32_t cx, int32_t temp_dc, uint32_t limit_dc)
+{
+	const struct gta4l_gpu_opp *opp = &gpu_opps[3];
+	return opp->hz == 745000000u && opp->source == 2u &&
+	    (hw & opp->supported_hw) != 0u && (hw & (hw - 1u)) == 0u &&
+	    cx >= opp->rpm_level && temp_dc >= 0 && limit_dc >= 500u &&
+	    limit_dc <= 700u && (uint32_t)temp_dc < limit_dc;
+}
+
 /* ---- SMMU ---------------------------------------------------------------- */
 uint32_t
 gta4l_gpu_smmu_size_bits(uint32_t field)

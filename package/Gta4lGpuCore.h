@@ -97,6 +97,11 @@
 #define GTA4L_GPU_PLL_USER_ALPHA_EN (1u << 24)
 #define GTA4L_GPU_PLL0_L 0x3eu
 #define GTA4L_GPU_PLL0_ALPHA_U 0x80u
+/* 1490 MHz VCO for the 745 MHz diagnostic OPP. Linux clk-alpha-pll
+ * rounds the fraction up at 32 bits, then shifts left by eight. */
+#define GTA4L_GPU_PLL0_TEST_L 77u
+#define GTA4L_GPU_PLL0_TEST_ALPHA 0xaaaaab00u
+#define GTA4L_GPU_PLL0_TEST_ALPHA_U 0x9au
 #define GTA4L_GPU_PLL1_L 0x21u
 #define GTA4L_GPU_PLL1_ALPHA 0x55555555u
 #define GTA4L_GPU_PLL1_ALPHA_U 0x55u
@@ -331,6 +336,8 @@ uint32_t gta4l_gpu_core_gate(const struct gta4l_gpu_power *power);
 const struct gta4l_gpu_opp *gta4l_gpu_opp_table(size_t *count);
 uint32_t gta4l_gpu_speed_fuse(uint32_t qfprom_word_6004);
 void gta4l_gpu_speed_decode(uint32_t fuse, struct gta4l_gpu_speed *out);
+extern uint32_t gta4l_gpu_probe_supported_hw;
+int gta4l_gpu_test_745_allowed(uint32_t hw, uint32_t cx, int32_t temp_dc, uint32_t limit_dc);
 
 /* ---- SMMU ---------------------------------------------------------------- */
 uint32_t gta4l_gpu_smmu_size_bits(uint32_t field);

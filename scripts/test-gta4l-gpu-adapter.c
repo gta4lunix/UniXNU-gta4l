@@ -363,6 +363,7 @@ test_all_off(void)
 	    "chip=0x06010000 zap=0x55615000+0x2000 pas=13"));
 	CHECK(logged("gcc gpu-cfg-ahb off=0x36004 map=1 cbcr=80000000 en=0 "
 	    "run=0"));
+	CHECK(gta4l_gpu_probe_supported_hw == 4u);
 	CHECK(logged("qfprom word@0x6004=19001234 fuse=200 bin=2 known=1 "
 	    "supp-hw=0x4 opps=7 max-hz=950000000"));
 	CHECK(logged("gpucc skipped need=0x1"));

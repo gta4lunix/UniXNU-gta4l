@@ -163,7 +163,7 @@ def main():
         try:
             clock, name = spec.split(":", 1)
             path = Path(name).resolve(strict=True)
-            if path in seen or clock not in ("465", "600"):
+            if path in seen or clock not in ("465", "600", "745"):
                 raise ValueError("duplicate log or unsupported clock")
             seen.add(path)
             with path.open(encoding="latin-1") as lines:

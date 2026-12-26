@@ -259,6 +259,10 @@ gp_probe_gcc(struct gta4l_gpu_power *power)
 	    (ena2 & GTA4L_GPU_GCC_ENA2_QMIP_GPU_CFG_AHB) != 0u);
 }
 
+/* Published once before the G6 worker starts. Never use the Linux
+ * unknown-fuse fallback to authorize a bin-specific frequency. */
+uint32_t gta4l_gpu_probe_supported_hw;
+
 static void
 gp_probe_qfprom(void)
 {
@@ -266,6 +270,7 @@ gp_probe_qfprom(void)
 	uint32_t word = 0u;
 	int status;
 
+	gta4l_gpu_probe_supported_hw = 0;
 	status = gp_read_page_reg(GTA4L_GPU_QFPROM_BASE,
 	    GTA4L_GPU_QFPROM_SPEED_WORD, &word);
 	if (status != 0) {
@@ -273,6 +278,7 @@ gp_probe_qfprom(void)
 		return;
 	}
 	gta4l_gpu_speed_decode(gta4l_gpu_speed_fuse(word), &speed);
+	if (speed.known) gta4l_gpu_probe_supported_hw = speed.supported_hw;
 	GTA4L_GPU_LOG("qfprom word@0x%x=%08x fuse=%u bin=%u known=%u "
 	    "supp-hw=0x%x opps=%u max-hz=%u", GTA4L_GPU_QFPROM_SPEED_WORD,
 	    word, speed.fuse, speed.bin, speed.known, speed.supported_hw,

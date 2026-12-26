@@ -297,6 +297,19 @@ test_speed_opp(void)
 		    1u << cases[i].bin : 1u);
 	}
 	gta4l_gpu_speed_decode(0u, NULL);
+	CHECK_EQ(gta4l_gpu_pll_rate(GTA4L_GPU_PLL0_TEST_L,
+	    ((uint64_t)GTA4L_GPU_PLL0_TEST_ALPHA_U << 32) | GTA4L_GPU_PLL0_TEST_ALPHA, 1), 1490000000u);
+	for (i = 0; i < 256u; i++) {
+		gta4l_gpu_speed_decode(i, &speed);
+		CHECK_EQ(gta4l_gpu_test_745_allowed(speed.known ? speed.supported_hw : 0u, 256, 699, 700),
+		    i == 0 || i == 206 || i == 200 || i == 157);
+	}
+	CHECK(!gta4l_gpu_test_745_allowed(3, 416, 500, 700));
+	CHECK(!gta4l_gpu_test_745_allowed(4, 255, 500, 700));
+	CHECK(!gta4l_gpu_test_745_allowed(4, 416, -1, 700));
+	CHECK(!gta4l_gpu_test_745_allowed(4, 416, 700, 700));
+	CHECK(!gta4l_gpu_test_745_allowed(4, 416, 500, 500));
+	CHECK(!gta4l_gpu_test_745_allowed(4, 416, 500, 701));
 }
 
 static void
