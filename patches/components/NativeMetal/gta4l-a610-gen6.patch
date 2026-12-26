@@ -18940,10 +18940,10 @@ index 1e3beb4..fd5c9b9 100644
 +}
 diff --git a/rust/metal-plan/src/draw_occlude.rs b/rust/metal-plan/src/draw_occlude.rs
 new file mode 100644
-index 0000000..6b8b545
+index 0000000..f194b18
 --- /dev/null
 +++ b/rust/metal-plan/src/draw_occlude.rs
-@@ -0,0 +1,1844 @@
+@@ -0,0 +1,2118 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +//! Hidden-draw elimination (`gta4l-nm-occlude=1`, default off).
 +//!
@@ -19030,6 +19030,8 @@ index 0000000..6b8b545
 +    pub draws_full: u64,
 +    pub occluders_full: u64,
 +    pub removed_full: u64,
++    /// Passes refused because they bind or declare a resource aliasing their colour target.
++    pub passes_alias: u64,
 +}
 +
 +impl Default for OccludeStats {
@@ -19052,6 +19054,7 @@ index 0000000..6b8b545
 +            draws_full: 0,
 +            occluders_full: 0,
 +            removed_full: 0,
++            passes_alias: 0,
 +        }
 +    }
 +}
@@ -19067,7 +19070,7 @@ index 0000000..6b8b545
 +
 +/// Second and third summary lines: `oq` (all draws) and `of` (full-target draws, seen/removed first).
 +pub fn format_occlude_detail(s: &OccludeStats) -> (String, String) {
-+    let mut q = format!("oq {}", top_sites(&s.rej_site));
++    let mut q = format!("oq a{} {}", s.passes_alias, top_sites(&s.rej_site));
 +    let mut f = format!(
 +        "of {}/{}/{} {}",
 +        s.draws_full,
@@ -19192,6 +19195,9 @@ index 0000000..6b8b545
 +#[derive(Clone, Copy)]
 +struct DrawState {
 +    pipeline: Option<u32>,
++    /// Viewport 0 and its scissor. A pass starts with Metal's defaults, which `pm4-a740`
++    /// `emit_metal_default_dynamic_state` programs at every pass begin (and the Objective-C frontend
++    /// relies on, sending no command for them): the whole render target, depth 0-1.
 +    viewport: Option<ViewportRect>,
 +    scissor: Option<ScissorRect>,
 +    viewport_multi: bool,
@@ -19200,20 +19206,36 @@ index 0000000..6b8b545
 +    depth_clamp: bool,
 +    vb: Option<(crate::batch_builder::ArenaRange, crate::batch_builder::ArenaRange, crate::batch_builder::ArenaRange)>,
 +    vs_ubos: [Option<UboBinding>; 16],
++    /// A pipeline not proven free of memory writes was bound earlier in this pass, so buffer
++    /// contents read on the CPU may be stale for this and later draws.
++    write_seen: bool,
 +}
 +
 +impl DrawState {
-+    fn new() -> Self {
++    fn new(render_w: u32, render_h: u32) -> Self {
 +        Self {
 +            pipeline: None,
-+            viewport: None,
-+            scissor: None,
++            viewport: Some(ViewportRect {
++                origin_x: 0.0,
++                origin_y: 0.0,
++                width: render_w as f32,
++                height: render_h as f32,
++                znear: 0.0,
++                zfar: 1.0,
++            }),
++            scissor: Some(ScissorRect {
++                x: 0,
++                y: 0,
++                width: render_w,
++                height: render_h,
++            }),
 +            viewport_multi: false,
 +            vp_flags: 0,
 +            db_flags: 0,
 +            depth_clamp: false,
 +            vb: None,
 +            vs_ubos: [None; 16],
++            write_seen: false,
 +        }
 +    }
 +}
@@ -19539,7 +19561,9 @@ index 0000000..6b8b545
 +        Ok((terms, attrs.into_iter().map(|(_, a)| a).collect()))
 +    }
 +
-+    fn clip_pos(&self, terms: &[ResolvedTerm], attrs: &[ResolvedAttr], vtx: u64) -> Result<[f64; 4], Reject> {
++    /// Clip position of vertex `vtx`, and per component the sum of the terms' magnitudes (for the
++    /// float32 error bound in `well_conditioned`).
++    fn clip_pos(&self, terms: &[ResolvedTerm], attrs: &[ResolvedAttr], vtx: u64) -> Result<([f64; 4], [f64; 4]), Reject> {
 +        let mut vals: Vec<[f64; 4]> = Vec::with_capacity(attrs.len());
 +        for a in attrs {
 +            let len = (a.ncomp * a.csize) as u64;
@@ -19569,18 +19593,53 @@ index 0000000..6b8b545
 +            vals.push(v);
 +        }
 +        let mut pos = [0.0f64; 4];
++        let mut mag = [0.0f64; 4];
 +        for t in terms {
 +            let a = match t.attr {
 +                Some((slot, c)) => vals[slot][c],
 +                None => 1.0,
 +            };
 +            pos[t.comp] += t.coef * a;
++            mag[t.comp] += (t.coef * a).abs();
 +        }
-+        if pos.iter().any(|v| !v.is_finite()) {
++        if pos.iter().chain(mag.iter()).any(|v| !v.is_finite()) {
 +            return Err(Reject::Geom(22));
 +        }
-+        Ok(pos)
++        Ok((pos, mag))
 +    }
++}
++
++/// Largest window-space error the GPU may make, in pixels, for the cover margin to stay valid.
++const MAX_EVAL_ERR_PX: f64 = COVER_MARGIN / 4.0;
++
++/// True when evaluating the position terms in float32 (each term a product of a UBO scalar and an
++/// attribute, accumulated with at most one rounding per operation) stays within `MAX_EVAL_ERR_PX`
++/// of the exact window position computed here. Bound per component: (2 * terms + 2) units of
++/// float32 rounding (2^-24) times the sum of the term magnitudes, then propagated through the
++/// perspective divide and the viewport scale.
++fn well_conditioned(pos: &[[f64; 4]], mags: &[[f64; 4]], terms: &[ResolvedTerm], vp: ViewportRect) -> bool {
++    let mut n = [0usize; 4];
++    for t in terms {
++        n[t.comp] += 1;
++    }
++    let u = f64::powi(2.0, -24);
++    let err = |c: usize, m: &[f64; 4]| (2.0 * n[c] as f64 + 2.0) * u * m[c];
++    let sx = 0.5 * f64::from(vp.width).abs();
++    let sy = 0.5 * f64::from(vp.height).abs();
++    pos.iter().zip(mags).all(|(p, m)| {
++        let w = p[3];
++        if !(w > 1e-12) {
++            return false;
++        }
++        let ew = err(3, m);
++        // |d(x/w)| <= (ex + |x/w| * ew) / (w - ew), with w - ew > 0.
++        if !(w - ew > 0.0) {
++            return false;
++        }
++        let ex = (err(0, m) + (p[0] / w).abs() * ew) / (w - ew) * sx + 4.0 * u * sx;
++        let ey = (err(1, m) + (p[1] / w).abs() * ew) / (w - ew) * sy + 4.0 * u * sy;
++        ex <= MAX_EVAL_ERR_PX && ey <= MAX_EVAL_ERR_PX
++    })
 +}
 +
 +fn read_index(host: &dyn PassReuseHost, buf: NmResourceToken, off: u64, ty: IndexType, i: u32) -> Option<u32> {
@@ -19794,7 +19853,7 @@ index 0000000..6b8b545
 +        return 0;
 +    }
 +    stats.batches += 1;
-+    let (ops, arenas, _pass_use_resources, pass_visibility, _pass_separate_stencil, ubo_patch_entries) =
++    let (ops, arenas, pass_use_resources, pass_visibility, _pass_separate_stencil, ubo_patch_entries) =
 +        plan.reuse_parts_mut();
 +    let ubo_patched: FxHashSet<usize> = ubo_patch_entries.iter().map(|&(_, i)| i).collect();
 +    let mut dirty = DirtySet {
@@ -19833,6 +19892,15 @@ index 0000000..6b8b545
 +                && d.render_width > 0
 +                && d.render_height > 0
 +                && !has_vis
++        });
++        // A pass that binds or declares a resource aliasing its colour target may sample it.
++        let eligible = eligible.filter(|d| {
++            let target = d.color_attachments[0].texture;
++            let aliased = pass_references(&ops[body.clone()], arenas, pass_use_resources.get(&pass_id), host, target);
++            if aliased {
++                stats.passes_alias += 1;
++            }
++            !aliased
 +        });
 +        if let Some(d) = eligible {
 +            stats.passes_eligible += 1;
@@ -19948,6 +20016,40 @@ index 0000000..6b8b545
 +    }
 +}
 +
++/// True when any resource the pass body binds, or the pass declares with `useResource`, is the
++/// colour target or shares its backing.
++fn pass_references(
++    body: &[PlannedOp],
++    arenas: &crate::batch_builder::PlanArenas,
++    used: Option<&Vec<(NmResourceToken, u32)>>,
++    host: &dyn PassReuseHost,
++    target: NmResourceToken,
++) -> bool {
++    let tkey = host.backing_key(target);
++    let hit = |t: NmResourceToken| t.id != 0 && (t.id == target.id || (tkey.is_some() && host.backing_key(t) == tkey));
++    if used.is_some_and(|u| u.iter().any(|&(t, _)| hit(t))) {
++        return true;
++    }
++    body.iter().any(|op| match *op {
++        PlannedOp::SetGraphicsBindless {
++            pool,
++            referenced_resources,
++            ..
++        } => hit(pool) || referenced_resources.of(&arenas.resource_refs).iter().any(|&(t, _)| hit(t)),
++        PlannedOp::UseResource { token, .. } => hit(token),
++        PlannedOp::SetShaderUbo { buffer, .. } | PlannedOp::SetGraphicsConstantsIndirect { buffer, .. } => hit(buffer),
++        PlannedOp::SetVertexBuffers { bindings, .. } => bindings.of(&arenas.vb_bindings).iter().any(|b| hit(b.buffer)),
++        PlannedOp::DrawIndexedPrimitives { index_buffer, .. } => hit(index_buffer),
++        PlannedOp::DrawPrimitivesIndirect { indirect_buffer, .. } => hit(indirect_buffer),
++        PlannedOp::DrawIndexedPrimitivesIndirect {
++            index_buffer,
++            indirect_buffer,
++            ..
++        } => hit(index_buffer) || hit(indirect_buffer),
++        _ => false,
++    })
++}
++
 +fn occl_side_free(o: &PipelineOccl) -> bool {
 +    (o.flags & (OCCL_VS_NO_SIDE_EFFECTS | OCCL_VS_POS_AFFINE)) != 0 && (o.flags & OCCL_FS_NO_SIDE_EFFECTS) != 0
 +}
@@ -19986,11 +20088,16 @@ index 0000000..6b8b545
 +    ubo_patched: &FxHashSet<usize>,
 +    stats: &mut OccludeStats,
 +) -> Vec<DrawInfo> {
-+    let mut st = DrawState::new();
++    let mut st = DrawState::new(rt.x1 as u32, rt.y1 as u32);
 +    let mut out = Vec::new();
 +    for i in body {
 +        match ops[i] {
-+            PlannedOp::BindRenderPipeline { pipeline } => st.pipeline = Some(pipeline),
++            PlannedOp::BindRenderPipeline { pipeline } => {
++                st.pipeline = Some(pipeline);
++                if !matches!(cached_pipeline(arenas, Some(pipeline)), Some((p, _, _)) if p.occl.as_ref().is_some_and(occl_side_free)) {
++                    st.write_seen = true;
++                }
++            }
 +            PlannedOp::SetViewportScissor {
 +                viewport,
 +                scissor,
@@ -20107,7 +20214,8 @@ index 0000000..6b8b545
 +        record(stats, Reject::Pipe(36), full);
 +        return info;
 +    }
-+    // The transform and the occluder's scissor must be set in this pass, not inherited.
++    // Viewport 0 is unknown only after a multi-viewport command (state is never inherited across
++    // passes: every pass starts from the defaults in `DrawState::new`).
 +    let (Some(vp), Some(_)) = (st.viewport, st.scissor) else {
 +        record(stats, Reject::State(37), full);
 +        return info;
@@ -20124,6 +20232,11 @@ index 0000000..6b8b545
 +        binding_sizes: binding_sizes.of(&arenas.vb_sizes),
 +        attrs: attrs.of(&arenas.vb_attrs),
 +    };
++    if st.write_seen {
++        // An earlier draw in this pass may have written the buffers read below.
++        record(stats, Reject::Read(44), full);
++        return info;
++    }
 +    let fetch = match draw_vertices(op, host, dirty) {
 +        Ok(v) => v,
 +        Err(r) => {
@@ -20131,6 +20244,11 @@ index 0000000..6b8b545
 +            return info;
 +        }
 +    };
++    if !matches!(fetch.0, PrimitiveType::TriangleList | PrimitiveType::TriangleStrip) {
++        // Points and lines rasterize beyond their vertices' bounding box.
++        record(stats, Reject::Geom(45), full);
++        return info;
++    }
 +    let (terms, rattrs) = match ctx.resolve(occl, st) {
 +        Ok(v) => v,
 +        Err(r) => {
@@ -20139,14 +20257,23 @@ index 0000000..6b8b545
 +        }
 +    };
 +    let mut pos = Vec::with_capacity(fetch.1.len());
++    let mut mags = Vec::with_capacity(fetch.1.len());
 +    for &v in &fetch.1 {
 +        match ctx.clip_pos(&terms, &rattrs, v) {
-+            Ok(p) => pos.push(p),
++            Ok((p, m)) => {
++                pos.push(p);
++                mags.push(m);
++            }
 +            Err(r) => {
 +                record(stats, r, full);
 +                return info;
 +            }
 +        }
++    }
++    if !well_conditioned(&pos, &mags, &terms, vp) {
++        // The GPU's float32 evaluation could land further than the cover margin allows.
++        record(stats, Reject::Geom(46), full);
++        return info;
 +    }
 +    let neg1 = (st.vp_flags & VP_FLAG_DEPTH_CLIP_NEG1_TO_1) != 0
 +        || (st.db_flags & DB_DEPTH_CLIP_NEG1_TO_1) != 0
@@ -20281,6 +20408,8 @@ index 0000000..6b8b545
 +    const IB_PERIM: u64 = 5;
 +    const IB_Z: u64 = 6;
 +    const IB_BAD: u64 = 7;
++    /// Full-screen quad stored in Z order (the gradient's layout in gpu136).
++    const VB_Z: u64 = 8;
 +
 +    fn f32s(v: &[f32]) -> Vec<u8> {
 +        v.iter().flat_map(|f| f.to_le_bytes()).collect()
@@ -20315,6 +20444,7 @@ index 0000000..6b8b545
 +        h.bufs.insert(UBO, f32s(&m));
 +        h.bufs.insert(VB_FULL, quad_vb(0.0, 0.0, W as f32, H as f32, false));
 +        h.bufs.insert(VB_PART, quad_vb(128.0, 0.0, 1088.0, 384.0, false));
++        h.bufs.insert(VB_Z, quad_vb(0.0, 0.0, W as f32, H as f32, true));
 +        let ib = |v: &[u16]| v.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>();
 +        h.bufs.insert(IB_PERIM, ib(&[0, 1, 2, 0, 2, 3]));
 +        h.bufs.insert(IB_Z, ib(&[0, 1, 2, 2, 1, 3]));
@@ -20450,8 +20580,16 @@ index 0000000..6b8b545
 +    }
 +
 +    fn encode(plan: &mut CommandPlan, d: &Draw) {
++        encode_vp(plan, d, true);
++    }
++
++    /// `explicit_vp: false` records no viewport command, as the Objective-C frontend does when the
++    /// pass keeps Metal's default viewport and scissor.
++    fn encode_vp(plan: &mut CommandPlan, d: &Draw, explicit_vp: bool) {
 +        plan.bind_cached_render_pipeline(&d.pipe, 0, false, 0).unwrap();
-+        plan.set_viewport_and_scissor(vp(), d.scissor, 0).unwrap();
++        if explicit_vp {
++            plan.set_viewport_and_scissor(vp(), d.scissor, 0).unwrap();
++        }
 +        plan.set_vertex_buffers_slice(
 +            &[VertexBufferBindingSpec {
 +                buffer: tok(d.vb, ResourceKind::Buffer),
@@ -20671,23 +20809,129 @@ index 0000000..6b8b545
 +        assert_eq!(run(&mut plan, &h).0, 0);
 +    }
 +
++    fn gpu136_draws(op: &Arc<PrebuiltRenderPipeline>, top: &Arc<PrebuiltRenderPipeline>) -> Vec<Draw> {
++        vec![
++            quad(op, VB_FULL, IB_PERIM),
++            quad(op, VB_FULL, IB_PERIM),
++            quad(op, VB_FULL, IB_PERIM),
++            quad(top, VB_Z, IB_Z),
++        ]
++    }
++
++    fn plan_vp(draws: &[Draw], explicit_vp: bool) -> CommandPlan {
++        let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
++        begin(&mut plan);
++        for d in draws {
++            encode_vp(&mut plan, d, explicit_vp);
++        }
++        plan.end_render_pass().unwrap();
++        plan
++    }
++
 +    #[test]
-+    fn missing_scissor_state_is_no_occluder() {
++    fn implicit_default_viewport_matches_explicit() {
++        // gpu138: CoreAnimation's composite pass records no viewport command (check 37).
++        let h = host();
++        let op = pipe(false, OPAQUE_FLAGS);
++        let mut explicit = plan_vp(&gpu136_draws(&op, &op), true);
++        let mut implicit = plan_vp(&gpu136_draws(&op, &op), false);
++        let (ne, se) = run(&mut explicit, &h);
++        let (ni, si) = run(&mut implicit, &h);
++        assert_eq!((ne, ni), (3, 3));
++        assert_eq!((se.occluders, si.occluders), (4, 4));
++        assert_eq!(si.rej_site[37], 0);
++        assert_eq!(draw_count(&mut implicit), 1);
++    }
++
++    #[test]
++    fn blended_gradient_keeps_slate() {
++        // gpu136 captures 4 and 7, gpu138 capture 4: draw 3 blends ONE / ONE_MINUS_SRC_ALPHA over
++        // the slate fill, so the slate fill stays; the two black fills under it still go.
++        let h = host();
++        let op = pipe(false, OPAQUE_FLAGS);
++        let blend = pipe(true, OPAQUE_FLAGS);
++        let mut plan = plan_vp(&gpu136_draws(&op, &blend), false);
++        let (n, st) = run(&mut plan, &h);
++        assert_eq!(n, 2);
++        assert_eq!(st.removed, 2);
++        assert_eq!(draw_count(&mut plan), 2);
++    }
++
++    #[test]
++    fn multi_viewport_is_no_occluder() {
 +        let h = host();
 +        let op = pipe(false, OPAQUE_FLAGS);
 +        let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
 +        begin(&mut plan);
-+        encode(&mut plan, &quad(&op, VB_PART, IB_PERIM));
-+        // Occluder without a SetViewportScissor of its own in this pass would inherit the
-+        // victim's; emulate a pass where none was recorded.
++        encode_vp(&mut plan, &quad(&op, VB_PART, IB_PERIM), false);
++        plan.set_viewports_and_scissors_slice(&[(vp(), full_scissor(), 0), (vp(), full_scissor(), 1)])
++            .unwrap();
++        encode_vp(&mut plan, &quad(&op, VB_FULL, IB_PERIM), false);
 +        plan.end_render_pass().unwrap();
-+        let mut p2 = CommandPlan::new(2, BackendKind::XnuAdreno, 0, 0);
-+        begin(&mut p2);
-+        p2.bind_cached_render_pipeline(&op, 0, false, 0).unwrap();
-+        p2.set_shader_ubo(0, 0, tok(UBO, ResourceKind::Buffer), 0, 64).unwrap();
-+        p2.set_vertex_buffers_slice(
++        let (n, st) = run(&mut plan, &h);
++        assert_eq!(n, 0);
++        // Only the draw before the multi-viewport command (itself a partial quad) proves a cover.
++        assert_eq!((st.occluders, st.rej_site[36]), (1, 1));
++    }
++
++    #[test]
++    fn same_pass_write_blocks_later_occluders() {
++        // An opaque draw whose fragment shader may write memory comes between victim and occluder:
++        // the occluder's buffers may be stale, so it proves nothing.
++        let h = host();
++        let op = pipe(false, OPAQUE_FLAGS);
++        let side = pipe(false, OCCL_VS_POS_AFFINE | OCCL_FS_WRITES_MRT0);
++        let mut plan = plan_vp(
++            &[quad(&op, VB_PART, IB_PERIM), quad(&side, VB_PART, IB_PERIM), quad(&op, VB_FULL, IB_PERIM)],
++            false,
++        );
++        let (n, st) = run(&mut plan, &h);
++        assert_eq!(n, 0);
++        assert!(st.rej_site[44] >= 1);
++        // Without the writer the victim goes.
++        let mut plan = plan_vp(&[quad(&op, VB_PART, IB_PERIM), quad(&op, VB_FULL, IB_PERIM)], false);
++        assert_eq!(run(&mut plan, &h).0, 1);
++    }
++
++    #[test]
++    fn pass_referencing_its_target_is_skipped() {
++        let h = host();
++        let op = pipe(false, OPAQUE_FLAGS);
++        let rt = tok(RT, ResourceKind::Texture2D);
++        // Through the bindless table.
++        let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
++        begin(&mut plan);
++        plan.set_graphics_bindless_with_refs(0, tok(90, ResourceKind::Buffer), vec![(rt, 1)]).unwrap();
++        for d in gpu136_draws(&op, &op) {
++            encode_vp(&mut plan, &d, false);
++        }
++        plan.end_render_pass().unwrap();
++        let (n, st) = run(&mut plan, &h);
++        assert_eq!(n, 0);
++        assert_eq!((st.passes_alias, st.passes_eligible), (1, 0));
++        // Through useResource.
++        let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
++        begin(&mut plan);
++        plan.use_resource(rt, 1);
++        for d in gpu136_draws(&op, &op) {
++            encode_vp(&mut plan, &d, false);
++        }
++        plan.end_render_pass().unwrap();
++        assert_eq!(run(&mut plan, &h).0, 0);
++    }
++
++    #[test]
++    fn line_victim_is_not_tightened() {
++        // Lines rasterize outside their vertices' box, so a line victim keeps its scissor region
++        // and a partial occluder cannot hide it.
++        let h = host();
++        let op = pipe(false, OPAQUE_FLAGS);
++        let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
++        begin(&mut plan);
++        plan.bind_cached_render_pipeline(&op, 0, false, 0).unwrap();
++        plan.set_vertex_buffers_slice(
 +            &[VertexBufferBindingSpec {
-+                buffer: tok(VB_FULL, ResourceKind::Buffer),
++                buffer: tok(VB_PART, ResourceKind::Buffer),
 +                offset: 0,
 +                stride: 48,
 +                per_instance: false,
@@ -20701,13 +20945,43 @@ index 0000000..6b8b545
 +            }],
 +        )
 +        .unwrap();
-+        p2.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
-+        p2.draw_indexed_primitives(PrimitiveType::TriangleList, tok(IB_PERIM, ResourceKind::Buffer), 0, IndexType::UInt16, 6, 1, 0, 0)
-+            .unwrap();
-+        p2.end_render_pass().unwrap();
-+        let (n, st) = run(&mut p2, &h);
++        plan.set_shader_ubo(0, 0, tok(UBO, ResourceKind::Buffer), 0, 64).unwrap();
++        plan.draw_primitives(PrimitiveType::LineList, 0, 4, 1, 0).unwrap();
++        let mut occluder = quad(&op, VB_FULL, IB_PERIM);
++        occluder.scissor = ScissorRect {
++            x: 64,
++            y: 0,
++            width: 1100,
++            height: 450,
++        };
++        encode(&mut plan, &occluder);
++        plan.end_render_pass().unwrap();
++        let (n, st) = run(&mut plan, &h);
 +        assert_eq!(n, 0);
-+        assert_eq!(st.occluders, 0);
++        assert_eq!(st.rej_site[45], 1);
++    }
++
++    #[test]
++    fn ill_conditioned_transform_is_no_occluder() {
++        // Positions near 1e7 cancelled by the matrix offset: exact in f64, but the GPU's float32
++        // evaluation can be pixels off, so the quad proves no cover.
++        let mut h = host();
++        let big = 1.0e7f32;
++        let mut m = vec![0f32; 16];
++        m[0] = 2.0 / W as f32;
++        m[5] = -2.0 / H as f32;
++        m[10] = 1.0;
++        m[12] = -1.0 - big * 2.0 / W as f32;
++        m[13] = 1.0;
++        m[15] = 1.0;
++        h.bufs.insert(UBO, f32s(&m));
++        h.bufs.insert(VB_FULL, quad_vb(big, 0.0, big + W as f32, H as f32, false));
++        h.bufs.insert(VB_PART, quad_vb(big + 128.0, 0.0, big + 1088.0, 384.0, false));
++        let op = pipe(false, OPAQUE_FLAGS);
++        let mut plan = plan_vp(&[quad(&op, VB_PART, IB_PERIM), quad(&op, VB_FULL, IB_PERIM)], false);
++        let (n, st) = run(&mut plan, &h);
++        assert_eq!(n, 0);
++        assert_eq!(st.rej_site[46], 2);
 +    }
 +
 +    #[test]
@@ -20782,7 +21056,7 @@ index 0000000..6b8b545
 +            s.rej_site_full[c] = 9_999_999;
 +        }
 +        let (q, f) = format_occlude_detail(&s);
-+        assert_eq!(q, format!("oq 13:2 1:1 {}:1", OCCL_SITES - 1));
++        assert_eq!(q, format!("oq a0 13:2 1:1 {}:1", OCCL_SITES - 1));
 +        assert!(f.starts_with("of 123456/99999/99999 2:9999999 "), "{f}");
 +        assert!(q.len() <= 63 && f.len() <= 63);
 +        assert_eq!((s.rej_state, s.rej_pipe, s.rej_geom), (2, 1, 1));
