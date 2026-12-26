@@ -337,6 +337,7 @@ const struct gta4l_gpu_opp *gta4l_gpu_opp_table(size_t *count);
 uint32_t gta4l_gpu_speed_fuse(uint32_t qfprom_word_6004);
 void gta4l_gpu_speed_decode(uint32_t fuse, struct gta4l_gpu_speed *out);
 extern uint32_t gta4l_gpu_probe_supported_hw;
+int gta4l_gpu_clock_allowed(uint32_t mhz, uint32_t hw, uint32_t cx, int32_t temp_dc, uint32_t limit_dc);
 int gta4l_gpu_test_745_allowed(uint32_t hw, uint32_t cx, int32_t temp_dc, uint32_t limit_dc);
 
 /* ---- SMMU ---------------------------------------------------------------- */

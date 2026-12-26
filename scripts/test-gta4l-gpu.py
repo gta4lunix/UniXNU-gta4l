@@ -210,20 +210,20 @@ def check_clock_policy():
     idle = native[native.index('void idleClock(void *, wait_result_t)'):]
     setup = idle[:idle.index('for (;;)')]
     assert 'if (PE_parse_boot_argn("gta4l-gpu-mhz", &mhz, sizeof mhz))' in setup
-    assert 'gGpuMhz = (mhz == 465 || mhz == 600 || mhz == 745) ? mhz : 465;' in setup
+    assert 'gGpuMhz = (mhz == 465 || mhz == 600 || mhz == 745 || mhz == 820 || mhz == 900 || mhz == 950) ? mhz : 465;' in setup
     assert 'gGpuMhzAb = ab == 1 && script == 5 && gGpuMhz == 600 ? 1u : 0u;' in setup
     assert setup.index('PE_parse_boot_argn("gta4l-gpu-thermal", &gGpuThermal,') < \
         setup.index('if (gGpuMhz > 465) gGpuThermal = 1;') < setup.index('if (gGpuThermal) gTsensTm')
-    assert 'if (gGpuMhz == 745) {' in setup
+    assert 'if (gGpuMhz >= 745) {' in setup
     assert 'if (gGpuThermalDc > 700) gGpuThermalDc = 700;' in setup
-    assert 'const bool want745 = gGpuMhz == 745 && !gGpuThermalCapped;' in idle
+    assert 'const bool wantHigh = gGpuMhz >= 745 && !gGpuThermalCapped;' in idle
     assert 'gGpuFastState == 1 && !gGpuMhzState && knownXo' in idle
-    assert idle.index('gta4l_gpu_test_745_allowed(') < idle.index('if (pll0Allowed) {')
-    assert 'pll0Enable(want745)' in idle
+    assert idle.index('gta4l_gpu_clock_allowed(') < idle.index('if (pll0Allowed) {')
+    assert 'pll0Enable(gGpuMhz)' in idle
     assert 'const bool badSample = !valid || t < 0;' in idle
-    assert 'gGpuMhz == 745 && badSample' in idle
+    assert 'gGpuMhz >= 745 && badSample' in idle
     assert 'else if (!badSample && gGpuThermalCapped && t <= int32_t(gGpuThermalDc) - 100)' in idle
-    assert '(gGpuMhz == 600 || gGpuMhz == 745) && gGpuMhzState == 1' in idle
+    assert '(gGpuMhz == 600 || gGpuMhz >= 745) && gGpuMhzState == 1' in idle
     assert 'stopTest' not in idle and 'pll0Restore' not in idle
     touch = native[native.index('void touchScript'):]
     assert 'gpuMhzSelect(745u)' not in touch and 'gpuMhzSelect(465u)' not in touch

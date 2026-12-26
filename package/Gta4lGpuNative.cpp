@@ -985,30 +985,44 @@ static uint32_t selectedMhz()
 {
     return gGfx3dCfg == kGfx3dCfgPll0 ? gGpuMhz : 465u;
 }
-static bool pll0Enable(bool test745)
+struct Pll0Target {uint32_t mhz, l, alpha, alpha_u;};
+static const Pll0Target kPll0Targets[] = {
+    {745u, 77u, 0xaaaaab00u, 0x9au},   // 1490 MHz VCO
+    {820u, 85u, 0xaaaaab00u, 0x6au},   // 1640 MHz VCO
+    {900u, 93u, 0x00000000u, 0xc0u},   // 1800 MHz VCO
+    {950u, 98u, 0x55555600u, 0xf5u},   // 1900 MHz VCO
+};
+static const Pll0Target *pll0Target(uint32_t mhz)
+{
+    for (const Pll0Target &t : kPll0Targets) if (t.mhz == mhz) return &t;
+    return nullptr;
+}
+static bool pll0Enable(uint32_t mhz)
 {
     const gta4l_gpu_native_io *io = gSession.io;
     if (!io || !io->gpucc || GTA4L_GPU_CC_PLL0 + GTA4L_GPU_PLL_STATUS + 4 > io->gpucc_bytes) return false;
     volatile uint32_t *pll = reinterpret_cast<volatile uint32_t *>(io->gpucc + GTA4L_GPU_CC_PLL0);
     auto reg = [&](uint32_t off) -> volatile uint32_t & {return pll[off / 4];};
+    const Pll0Target *target = pll0Target(mhz);
+    if (mhz != 600u && !target) return false;
     const uint32_t mode = reg(GTA4L_GPU_PLL_MODE);
     if (mode & GTA4L_GPU_PLL_MODE_VOTE_FSM_ENA) return false;
-    if (test745 && (mode & (GTA4L_GPU_PLL_MODE_LOCK_DET | GTA4L_GPU_PLL_MODE_ACTIVE | GTA4L_GPU_PLL_MODE_OUTCTRL |
-                            GTA4L_GPU_PLL_MODE_BYPASSNL | GTA4L_GPU_PLL_MODE_RESET_N))) return false;
+    if (target && (mode & (GTA4L_GPU_PLL_MODE_LOCK_DET | GTA4L_GPU_PLL_MODE_ACTIVE | GTA4L_GPU_PLL_MODE_OUTCTRL |
+                           GTA4L_GPU_PLL_MODE_BYPASSNL | GTA4L_GPU_PLL_MODE_RESET_N))) return false;
     if ((mode & GTA4L_GPU_PLL_MODE_LOCK_DET) && (mode & GTA4L_GPU_PLL_MODE_OUTCTRL)) return true;
     if (reg(GTA4L_GPU_PLL_L_VAL) != GTA4L_GPU_PLL0_L) return false;
-    if (test745) {
+    if (target) {
         const uint32_t mask = (3u << 20) | GTA4L_GPU_PLL_USER_ALPHA_EN | 7u;
         if ((reg(GTA4L_GPU_PLL_USER_CTL) & mask) != (GTA4L_GPU_PLL_USER_ALPHA_EN | 7u) ||
             reg(GTA4L_GPU_PLL_CONFIG_CTL) != GTA4L_GPU_PLL_CONFIG_CTL_VAL ||
             reg(GTA4L_GPU_PLL_ALPHA_VAL) || reg(GTA4L_GPU_PLL_ALPHA_VAL_U) != GTA4L_GPU_PLL0_ALPHA_U) return false;
-        reg(GTA4L_GPU_PLL_L_VAL) = GTA4L_GPU_PLL0_TEST_L;
-        reg(GTA4L_GPU_PLL_ALPHA_VAL_U) = GTA4L_GPU_PLL0_TEST_ALPHA_U;
-        reg(GTA4L_GPU_PLL_ALPHA_VAL) = GTA4L_GPU_PLL0_TEST_ALPHA;
+        reg(GTA4L_GPU_PLL_L_VAL) = target->l;
+        reg(GTA4L_GPU_PLL_ALPHA_VAL_U) = target->alpha_u;
+        reg(GTA4L_GPU_PLL_ALPHA_VAL) = target->alpha;
         __asm__ volatile("dsb sy" ::: "memory");
-        if (reg(GTA4L_GPU_PLL_L_VAL) != GTA4L_GPU_PLL0_TEST_L ||
-            reg(GTA4L_GPU_PLL_ALPHA_VAL_U) != GTA4L_GPU_PLL0_TEST_ALPHA_U ||
-            reg(GTA4L_GPU_PLL_ALPHA_VAL) != GTA4L_GPU_PLL0_TEST_ALPHA) return false;
+        if (reg(GTA4L_GPU_PLL_L_VAL) != target->l ||
+            reg(GTA4L_GPU_PLL_ALPHA_VAL_U) != target->alpha_u ||
+            reg(GTA4L_GPU_PLL_ALPHA_VAL) != target->alpha) return false;
     }
     reg(GTA4L_GPU_PLL_MODE) = mode & ~(GTA4L_GPU_PLL_MODE_OUTCTRL | GTA4L_GPU_PLL_MODE_BYPASSNL | GTA4L_GPU_PLL_MODE_RESET_N);
     IODelay(1);
@@ -1057,7 +1071,7 @@ void gpuMhzSelect(uint32_t mhz)
     if (!gClockLock) return;
     IOSimpleLockLock(gClockLock);
     gGpuMhzWant = mhz;
-    const bool high = (mhz == 600 && gGpuMhz == 600) || (mhz == 745 && gGpuMhz == 745);
+    const bool high = (mhz == 600 && gGpuMhz == 600) || (mhz >= 745 && gGpuMhz == mhz);
     gGfx3dCfg = high && gGpuMhzState == 1 && !gGpuThermalCapped ? kGfx3dCfgPll0 : GTA4L_GPU_G2_GFX3D_CFG;
     if (!(gClockLow && !gGfx3dStale)) gfx3dApplyLocked();   // known parked on XO: the next raise applies gGfx3dCfg
     IOSimpleLockUnlock(gClockLock);
@@ -1109,7 +1123,7 @@ void idleClock(void *, wait_result_t)
     {
         uint32_t mhz = 0, ab = 0, script = 0;
         if (PE_parse_boot_argn("gta4l-gpu-mhz", &mhz, sizeof mhz))
-            gGpuMhz = (mhz == 465 || mhz == 600 || mhz == 745) ? mhz : 465;
+            gGpuMhz = (mhz == 465 || mhz == 600 || mhz == 745 || mhz == 820 || mhz == 900 || mhz == 950) ? mhz : 465;
         PE_parse_boot_argn("gta4l-gpu-mhz-ab", &ab, sizeof ab);
         PE_parse_boot_argn("gta4l-touch-script", &script, sizeof script);
         gGpuMhzAb = ab == 1 && script == 5 && gGpuMhz == 600 ? 1u : 0u;
@@ -1119,7 +1133,7 @@ void idleClock(void *, wait_result_t)
     PE_parse_boot_argn("gta4l-gpu-thermal-dc", &gGpuThermalDc, sizeof gGpuThermalDc);
     if (gGpuThermalDc < 500 || gGpuThermalDc > 950) gGpuThermalDc = 850;
     if (gGpuMhz > 465) gGpuThermal = 1;
-    if (gGpuMhz == 745) {
+    if (gGpuMhz >= 745) {
         if (gGpuThermalDc > 700) gGpuThermalDc = 700;
         gIdleOnDemand = 0;   // keep sampling even between gestures
     }
@@ -1161,13 +1175,13 @@ void idleClock(void *, wait_result_t)
         }
         // Both PLL preparations need gfx3d known to be parked on XO (never a PLL a refused switch may have left it on).
         const bool knownXo = gClockLow && !gGfx3dStale;
-        const bool want745 = gGpuMhz == 745 && !gGpuThermalCapped;
-        if ((gGpuMhz == 600 || want745) && gGpuFastState == 1 && !gGpuMhzState && knownXo &&
+        const bool wantHigh = gGpuMhz >= 745 && !gGpuThermalCapped;
+        if ((gGpuMhz == 600 || wantHigh) && gGpuFastState == 1 && !gGpuMhzState && knownXo &&
             &gta4l_wifi_cx_level_voted && gta4l_wifi_cx_level_voted >= 192u) {
-            pll0Allowed = !want745 || gta4l_gpu_test_745_allowed(gta4l_gpu_probe_supported_hw,
-                gta4l_wifi_cx_level_voted, gpuTempDc(), gGpuThermalDc);
+            pll0Allowed = gGpuMhz == 600 || gta4l_gpu_clock_allowed(gGpuMhz,
+                gta4l_gpu_probe_supported_hw, gta4l_wifi_cx_level_voted, gpuTempDc(), gGpuThermalDc);
             if (pll0Allowed) {
-                gGpuMhzState = pll0Enable(want745) ? 1u : 2u;
+                gGpuMhzState = pll0Enable(gGpuMhz) ? 1u : 2u;
                 if (gGpuMhzState == 1 && !gGpuMhzAb) {
                     gGpuMhzWant = gGpuMhz;
                     if (!gGpuThermalCapped) gGfx3dCfg = kGfx3dCfgPll0;
@@ -1214,7 +1228,7 @@ void idleClock(void *, wait_result_t)
             int step = 0;   // 1 capped, 2 released, 3 capped on invalid readings
             IOSimpleLockLock(gClockLock);
             const bool badSample = !valid || t < 0;
-            if (!gGpuThermalCapped && ((gGpuMhz == 745 && badSample) || (valid ? t >= int32_t(gGpuThermalDc) : badRun >= 3))) {
+            if (!gGpuThermalCapped && ((gGpuMhz >= 745 && badSample) || (valid ? t >= int32_t(gGpuThermalDc) : badRun >= 3))) {
                 gGpuThermalCapped = 1;
                 gGpuThermalCaps = gGpuThermalCaps + 1;
                 step = valid ? 1 : 3;
@@ -1224,7 +1238,7 @@ void idleClock(void *, wait_result_t)
             } else if (!badSample && gGpuThermalCapped && t <= int32_t(gGpuThermalDc) - 100) {
                 gGpuThermalCapped = 0;
                 step = 2;
-                if ((gGpuMhz == 600 || gGpuMhz == 745) && gGpuMhzState == 1) {
+                if ((gGpuMhz == 600 || gGpuMhz >= 745) && gGpuMhzState == 1) {
                     gGfx3dCfg = kGfx3dCfgPll0;
                     if (!gClockLow) gGfx3dStale = 1;   // applied just below
                 }

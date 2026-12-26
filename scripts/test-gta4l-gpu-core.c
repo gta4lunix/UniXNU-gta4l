@@ -310,6 +310,15 @@ test_speed_opp(void)
 	CHECK(!gta4l_gpu_test_745_allowed(4, 416, 700, 700));
 	CHECK(!gta4l_gpu_test_745_allowed(4, 416, 500, 500));
 	CHECK(!gta4l_gpu_test_745_allowed(4, 416, 500, 701));
+	CHECK(gta4l_gpu_clock_allowed(820u, 4u, 320u, 500, 700));
+	CHECK(gta4l_gpu_clock_allowed(900u, 4u, 384u, 500, 700));
+	CHECK(gta4l_gpu_clock_allowed(950u, 4u, 416u, 500, 700));
+	CHECK(!gta4l_gpu_clock_allowed(950u, 2u, 416u, 500, 700));
+	CHECK(!gta4l_gpu_clock_allowed(900u, 4u, 383u, 500, 700));
+	CHECK(!gta4l_gpu_clock_allowed(820u, 4u, 319u, 500, 700));
+	CHECK(!gta4l_gpu_clock_allowed(950u, 4u, 415u, 500, 700));
+	CHECK(!gta4l_gpu_clock_allowed(980u, 4u, 416u, 500, 700));
+	CHECK(!gta4l_gpu_clock_allowed(465u, 4u, 416u, 500, 700));
 }
 
 static void
