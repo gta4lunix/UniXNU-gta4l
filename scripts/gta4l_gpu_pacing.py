@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Compare fixed-clock touch-mode-5 boots. Each boot contributes one median."""
+
+import argparse
+import re
+from pathlib import Path
+from statistics import mean, median
+
+
+RECORD = re.compile(r"touch (active|latch|gpu|frames) loop (\d+) (.*)")
+WINDOW = range(8, 22)
+
+
+def read_loops(lines, window):
+    loops = {i: {} for i in window}
+    for line in lines:
+        match = RECORD.search(line)
+        if not match:
+            continue
+        kind, index, body = match.groups()
+        index = int(index)
+        if index not in loops:
+            continue
+        fields = dict(re.findall(r"(\w+)=(\S+)", body))
+        if kind == "frames" and fields.get("g") != "4":
+            continue
+        if kind in loops[index]:
+            raise ValueError(f"loop {index}: duplicate {kind}")
+        loops[index][kind] = fields
+    return loops
+
+
+def home_frame(fields):
+    """Find the first large post-touch redraw in the three logged flips.
+
+    Search can redraw its cursor more than once. A rectangle covering at
+    least half the 1200x2000 panel is a proxy for dismissal. Zero area is
+    ambiguous, and a missing timestamp cannot establish touch attribution.
+    """
+    requests, latches, areas = [
+        list(map(int, fields[key].removesuffix("us").split("/")))
+        for key in ("r", "l", "a")
+    ]
+    if any(len(values) != 3 for values in (requests, latches, areas)):
+        raise ValueError("incomplete home frames")
+    for request, latch, area in zip(requests, latches, areas):
+        if request == 0x7fffffff or request < 0 or latch < 0:
+            continue
+        if latch < request:
+            raise ValueError("latch precedes request")
+        if area >= 1200:
+            return request / 1000, latch / 1000
+    return None
+
+
+def metrics(loop, mhz):
+    active, latch, gpu = loop["active"], loop["latch"], loop["gpu"]
+    if (int(active["mv"]) or int(active["mhz"]) != mhz or int(active["msel"]) != mhz
+            or abs(int(active["gfx3d"]) - mhz * 1000) > mhz * 10):
+        raise ValueError(f"invalid clock sample for {mhz} MHz")
+    first = list(map(int, latch["first_g"].removesuffix("us").split("/")))
+    if int(latch["first_n"]) != 4 or len(first) != 4 or min(first) <= 0:
+        raise ValueError("need four responses")
+    raw = int(latch["first"].removesuffix("us"))
+    if raw != sum(first) // 4:
+        raise ValueError("inconsistent first response")
+    if not re.fullmatch(r"1:\d+/2:\d+/3:\d+/4:\d+/5:\d+/6\+:\d+", latch["rf"]):
+        raise ValueError("incomplete refresh histogram")
+    counts = [int(x.split(":")[1]) for x in latch["rf"].split("/")]
+    intervals = sum(counts)
+    # The last bucket includes gaps longer than six refreshes.
+    misses = int(latch["misses"])
+    if not intervals or misses < sum(i * n for i, n in enumerate(counts)):
+        raise ValueError("invalid refresh counts")
+    jobs, duration = map(int, gpu["act_ws"].removesuffix("us").split("/"))
+    gaps = int(active["gaps"])
+    if jobs <= 0 or duration <= 0 or gaps <= 0 or not 0 <= int(active["over34"]) <= gaps:
+        raise ValueError("missing GPU work or request intervals")
+    return {
+        "swipe FPS": 60 * intervals / (intervals + misses),
+        "one refresh %": 100 * counts[0] / intervals,
+        "request >34ms %": 100 * int(active["over34"]) / gaps,
+        "request p95 ms": int(active["p95"]) / 1000,
+        "GPU job ms": duration / 1000,
+        "input p95 ms": int(latch["in_p95"]) / 1000,
+        "first ms": raw / 1000,
+        "home first ms": first[3] / 1000,
+    }
+
+
+def summarize(lines, mhz, window=WINDOW):
+    loops = read_loops(lines, window)
+    samples, home = [], []
+    tiny = 0
+    detailed = any("frames" in loop for loop in loops.values())
+    for index, loop in loops.items():
+        try:
+            samples.append(metrics(loop, mhz))
+            if detailed:
+                frames = loop["frames"]
+                home.append(home_frame(frames))
+                if frames["a"].split("/")[0] == "1":
+                    tiny += 1
+        except (KeyError, ValueError) as error:
+            raise ValueError(f"loop {index}: {error}") from error
+    result = {key: median(row[key] for row in samples) for key in samples[0]}
+    if home:
+        result["home tiny %"] = 100 * tiny / len(home)
+        observed = [frame for frame in home if frame is not None]
+        result["home observed"] = len(observed)
+        if observed:
+            result["home request ms"] = median(r for r, _ in observed)
+            result["home large ms"] = median(l for _, l in observed)
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for side in ("base", "test"):
+        parser.add_argument(f"--{side}", nargs="+", required=True, metavar="MHz:LOG")
+    args = parser.parse_args()
+    if len(args.base) != len(args.test):
+        parser.error("supply equal numbers of baseline and test boots")
+    seen = set()
+    boots = []
+    for spec in args.base + args.test:
+        try:
+            clock, name = spec.split(":", 1)
+            path = Path(name).resolve(strict=True)
+            if path in seen or clock not in ("465", "600"):
+                raise ValueError("duplicate log or unsupported clock")
+            seen.add(path)
+            with path.open(encoding="latin-1") as lines:
+                boots.append(summarize(lines, int(clock)))
+        except (OSError, ValueError) as error:
+            parser.error(f"boot {len(boots) + 1}: {error}")
+    n = len(args.base)
+    labels = [f"{side}{i + 1}" for side in ("base", "test") for i in range(n)]
+    print(f"{'loops 8-21':18}" + "".join(f"{s:>10}" for s in labels) + "     delta")
+    for key in dict.fromkeys(k for boot in boots for k in boot):
+        values = [boot.get(key) for boot in boots]
+        cells = "".join(f"{v:10.3f}" if v is not None else f"{'-':>10}" for v in values)
+        delta = "-" if None in values else f"{mean(values[n:]) - mean(values[:n]):+.3f}"
+        print(f"{key:18}{cells}{delta:>10}")
+
+
+if __name__ == "__main__":
+    main()

@@ -2504,3 +2504,18 @@ NativeAdrenoSubmit then drops the guilty job and replays the rest. `gta4l-gpu-ha
 - **Gesture 4 has two kinds of first frame.** 15 of 22 are cheap: they latch 9–13 ms after the driver accepts them, and the time since the previous latch plus the response is 500.0 ms (median), the period of a blinking text cursor in the Search field. They are not a response to the touch. The other 7 are heavy (29–31 ms from acceptance to latch) at 129–141 ms, the same at both clocks (465: 133 ms, the one sample; 600: 129–141 ms).
 - **Why the clock moves the median:** touch-down lands 383–491 ms after the last cursor latch, so the next blink is due 9–117 ms after the touch. The cursor wins whenever it is due within about 96 ms, just before the response's own acceptance (98–110 ms after the touch). At 465 MHz the blink was due 9–88 ms after the touch in 10 of 11 loops; at 600 MHz 57–108 ms, winning in 5 of 11. The gesture-4 cost is the cursor's phase relative to the touch, which the earlier Search animation sets, not a later response.
 - **Reading:** the gesture-4 regression is a measurement artefact, pending confirmation from `touch frames` (damage area and request time) in gpu158–159. For gestures 2 and 3 the median acceptance-to-latch is the same at both clocks (34 and 17 ms).
+
+#### Replaying fixed-clock runs on the host
+
+Use the decoded logs outside the checkout. With `LOGS` set to their parent directory, the first two pairs can be checked without another boot.
+
+```sh
+python3 scripts/test-gta4l-gpu-pacing.py
+python3 scripts/gta4l_gpu_pacing.py \
+  --base "465:$LOGS/gpu153/log.log" "465:$LOGS/gpu154/log.log" \
+  --test "600:$LOGS/gpu152/log.log" "600:$LOGS/gpu155/log.log"
+```
+
+Each column uses the median of loops 8–21. The difference is the test mean of boot medians minus the baseline mean. The replay gives +2.751 FPS and +5.505 ms overall first response for these four boots. A missing loop, invalid clock or incomplete set of four responses fails the comparison. Frame rate uses the exact extra refresh count, including intervals longer than six refreshes.
+
+`first ms` keeps the original average of four first latches per loop. For runs with `touch frames`, `home tiny %` counts first redraws covering 1–1,000 pixels. `home large ms` uses the first of the three logged flips requested at or after touch-down with damage covering at least half the panel (1,200 thousand pixels). The threshold separates cursor-sized damage from the Search dismissal in gpu158. It is a proxy for visible motion. Unknown request times and unknown or ambiguous rectangles cannot establish onset. `home observed` counts loops with a qualifying flip. Missing observations are never assigned zero latency. These diagnostics leave the original first-response comparison intact.
