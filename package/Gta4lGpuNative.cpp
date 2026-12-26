@@ -815,7 +815,10 @@ IOSimpleLock *gClockLock;
 volatile bool gClockLow;
 volatile uint64_t gLastKickUs;
 volatile uint32_t gClockGen;   // bumped by every landed gfx3d switch (a measurement spanning one is discarded)
-uint32_t gClockDrops, gClockRaises, gClockFails;   // changed under gClockLock; the monitor reads them racily
+// Changed under gClockLock; the monitor reads them racily. raises counts every landed switch off XO (a kick, the thermal
+// tick, a clock selection or a stale retry), drops every landed park on XO; fails counts refused switches, pend those
+// refused before writing because an earlier UPDATE was still pending, kickmax the longest switch a kick made (us).
+uint32_t gClockDrops, gClockRaises, gClockFails, gClockPend, gClockKickMaxUs;
 // GPU load: of the idle thread's 20 ms samples, those that found a ring with unretired work (the monitor logs both totals).
 volatile uint32_t gLoadSamples, gLoadBusy;
 // Touch mode 5's motion windows (gpu96): gActivePhase is 0 in idle pauses, 1 during continuous motion (touchSwipe + first
@@ -864,7 +867,10 @@ static bool gfx3dRcg(uint32_t cfg)
     // An earlier UPDATE still pending (a timed-out switch): its clear would read as this one's, so wait for it (bounded)
     // and refuse without writing if it does not clear; the caller then keeps the source unknown (gGfx3dStale).
     for (unsigned i = 0; (*cmd & GTA4L_GPU_RCG_CMD_UPDATE); ++i) {
-        if (i >= 500) return false;
+        if (i >= 500) {
+            ++gClockPend;
+            return false;
+        }
         IODelay(1);
     }
     *cfgr = (*cfgr & ~0x71fu) | (cfg & 0x71fu);   // SRC_SEL [10:8], SRC_DIV [4:0]
@@ -922,7 +928,12 @@ extern "C" void native_adreno_submit_will_kick(void)
     if (!gClockLock) return;
     IOSimpleLockLock(gClockLock);
     gLastKickUs = naNow(nullptr);
-    if (gClockLow || gGfx3dStale) gfx3dApplyLocked();   // parked, or the source is unknown: put gGfx3dCfg on it
+    if (gClockLow || gGfx3dStale) {   // parked, or the source is unknown: put gGfx3dCfg on it
+        const uint64_t t0 = naNow(nullptr);
+        gfx3dApplyLocked();
+        const uint64_t us = naNow(nullptr) - t0;
+        if (us > gClockKickMaxUs) gClockKickMaxUs = uint32_t(us);
+    }
     idleClockUnparkLocked();
     IOSimpleLockUnlock(gClockLock);
 }
@@ -3639,7 +3650,8 @@ void touchScript(void *, wait_result_t)
             volatile uint64_t * const kernOwner = &native_adreno_job_kernel[0];
             uint32_t snoc = 0, bimcGpu = 0, gfx3d = 0;
             // The clock sample counts only while gfx3d is clocked at a known source and no switch lands during it; gestures
-            // 2-4 try in turn until one does. mv: 0 valid, 1 parked on XO, 2 unknown source, 3 a switch landed, 4 none tried.
+            // 2-4 try in turn until one does. mv: 0 valid, 1 parked on XO, 2 unknown source, 3 a switch landed, 4 none
+            // tried, no idle-clock lock, or a zero count.
             uint32_t measMv = 4, measSel = 0;
             auto gesture = [&](uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t ms, bool clocks) {
                 uint64_t gOwn0[2][4], gKern0[4] = {};
@@ -3660,7 +3672,10 @@ void touchScript(void *, wait_result_t)
                 gActivePhase = 1;
                 idleClockWake();   // the motion window's load samples start now (gta4l-gpu-idle-ondemand)
                 touchSwipe(x0, y0, x1, y1, ms);
-                if (clocks && gClkMeasure && measMv != 0) {   // mid-animation: about 55 ms of counting inside phase 1
+                // Phase 1 lasts 250 ms from the end of the swipe whether or not a sample is taken, so a skipped or
+                // retried measurement never shortens the motion window. Without the idle-clock lock no sample is taken.
+                const uint64_t phase1Us = naNow(nullptr);
+                if (clocks && gClkMeasure && measMv != 0 && gClockLock) {   // mid-animation: about 55 ms of counting
                     IOSimpleLockLock(gClockLock);
                     const bool low0 = gClockLow, stale0 = gGfx3dStale != 0;
                     const uint32_t gen0 = gClockGen, sel0 = gGfx3dCfg == kGfx3dCfg600 ? 600u : 465u;
@@ -3674,19 +3689,20 @@ void touchScript(void *, wait_result_t)
                         IOSimpleLockLock(gClockLock);
                         const bool same = gClockGen == gen0 && !gClockLow && !gGfx3dStale;
                         IOSimpleLockUnlock(gClockLock);
-                        if (same) {
+                        if (same && g) {
                             gfx3d = g;
                             bimcGpu = b;
                             snoc = sn;
                             measSel = sel0;
                             measMv = 0;
                         } else {
-                            measMv = 3;
+                            measMv = same ? 4 : 3;   // a zero count leaves the next gesture to try
                         }
                     }
-                    IOSleep(195);
-                } else {
-                    IOSleep(250);
+                }
+                {
+                    const uint64_t spent = naNow(nullptr) - phase1Us;
+                    if (spent < 250000) IOSleep(uint32_t((250000 - spent + 999) / 1000));
                 }
                 gActivePhase = 2;   // settle tail (remaining 650 ms of the 900 ms post-swipe window)
                 IOSleep(650);
@@ -3778,7 +3794,10 @@ void touchScript(void *, wait_result_t)
         gFbWide = wideBoot;
         gNoBack = 0;
         gDeferOff = 0;
-        if (gGpuMhzAb && gGpuMhzState == 1) gpuMhzSelect(gGpuMhz);   // the A/B is over: back to the target clock
+        if (gGpuMhzAb) {   // the A/B is over: back to the target clock; a PLL0 that locks later selects it normally
+            if (gGpuMhzState == 1) gpuMhzSelect(gGpuMhz);
+            gGpuMhzAb = 0;
+        }
         // One-round regression check: Control Center and Keyboard shadows under slim A610 barriers.
         touchSwipe(960, 2, 960, 450, 300);
         IOSleep(4000);
@@ -4401,9 +4420,11 @@ void metalMonitor(void *, wait_result_t)
         char power[128];
         powerLine(power, sizeof power);
         if (changed(61, power)) GN_LOG("metal power t=%u %s", tick, power);
-        snprintf(line, sizeof line, "low=%d drops=%u raises=%u fails=%u load=%u/%u fast=%u", gClockLow ? 1 : 0, gClockDrops,
-                 gClockRaises, gClockFails, gLoadBusy, gLoadSamples, gGpuFastState);
-        if (gClockLock && changed(62, line)) GN_LOG("metal clock t=%u %s", tick, line);
+        char clockLine[128];
+        snprintf(clockLine, sizeof clockLine, "low=%d drops=%u raises=%u fails=%u pend=%u kickmax=%uus load=%u/%u fast=%u",
+                 gClockLow ? 1 : 0, gClockDrops, gClockRaises, gClockFails, gClockPend, gClockKickMaxUs, gLoadBusy,
+                 gLoadSamples, gGpuFastState);
+        if (gClockLock && changed(62, clockLine)) GN_LOG("metal clock t=%u %s", tick, clockLine);
         if (gClockLock && (gIdleOnDemand || gGpuThermal)) {   // gta4l-gpu-idle-ondemand, gta4l-gpu-thermal: every tick
             // Deci-Celsius as the S5z36 kernel line prints it; -1 is no reading.
             const int32_t now = gpuTempDc();
