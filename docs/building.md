@@ -79,7 +79,7 @@ commit that file.
 ## 2. Sources and the IPSW
 
 Check out `gta4lunix/UniXNU` at branch `ipados-18.7.12`
-(`a1ccf85bc1560d3da395c144e4109ca0bffdba4c`) and `gta4lunix/Mu-Silicium` at
+(`e6176d38ad6b5d05decaba19cd2b764ef0876ee2`) and `gta4lunix/Mu-Silicium` at
 `4a6084d995c1f60f371ba621d592d864eb737b8a` (or the current `gta4lunix`
 firmware build). The UniXNU branch builds both the 17.7.11 and 18.7.12
 profiles; record the revisions with every result.

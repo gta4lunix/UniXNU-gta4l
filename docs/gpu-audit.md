@@ -3082,3 +3082,35 @@ The boot used source `44af944` (kernel input `ba5340ec`, patched `df6bc9e5`), bu
 All 24 votes (22 handoff active+sleep plus 2 scaling) returned `result=1` with value `2147483` for the bus/handoff clocks, `ddr=1805MHz` at t=0, and WiFi preload timing stayed normal. HIMAX still failed identically at stage 8 (`exit st=8 err=-2 id=002e1083 hid=0/0/0`): the ID read succeeds, but firmware upload fails with `HIMAX_ERR_IO`. Because `gta4l_hid_start()` is called only after HIMAX reaches stage 10, `NativeHidInput`/`IOHIDEventDriver` never start and the physical buttons (which depend on the NativeHidInput report-2 sink) also do not work. The touch script ran 13 captured loops with isolated one-frame loops 0, 4 and 9; no compositor workload or FPS could be measured.
 
 The decisive comparison is gpu177: with scaling enabled and BIMC at 1805 MHz but **without** the bus/qdss/qup/mmrt handoff votes, HIMAX succeeded (`exit st=11 err=0 ... hid=1/0/0`) and `NativeHidInput` started at 86.99 s (its captured log still showed deferred IOHIDEventDriver matching). Adding the handoff votes exposed the GENI SPI FIFO watermark acknowledgment race described under gpu181, not a specific DDR/QUP vote. The shared fix in `QcomGeniSpi` 69c304e clears watermark IRQs after servicing, keeps the first error IRQ in the snapshot and snapshots premature command completion; gpu183 keeps gpu182's exact RPM settings and retests HIMAX at 745 MHz with that fix.
+
+#### gpu183, fixed GENI SPI watermark order restores HIMAX/HID on DDR 1805 MHz [H]
+
+The boot used board source `ec0fb37` (kernel input `ed9550f7`, patched `0b7c43b9`), UniXNU `e6176d3` pinning shared `QcomGeniSpi` `69c304e`, bundle a3d64, and gpu182's exact command line plus `gta4l-ddr-max=1` (payload `e8ba4507`, BOOT `e7af7d46`, 1,012 effective argument bytes). All 18 gates passed, BOOT readback and protected checks matched; p69 changed from `53fda974` to `ef422728`. The SM-T505N left TWRP at 2 s, reached Apple USB at 194 s and returned to TWRP at 762 s. Generation 416 slot 0 had 3,895 blocks, 4,719,715 bytes and zero missing, torn or truncated blocks (raw log window SHA-256 prefix `2279919fda51f27c`, decoded log prefix `896194b3ecd84884`).
+
+All 22 handoff votes and both scaling-enable votes (24 total) returned `result=1` with value `2147483` for the handoff clocks and `1804800` for BIMC; `metal cpu` reported `ddr=1805MHz` from t=0 through t=40, PLL0 locked at 745 MHz (`l=4d`) and WiFi preload timing stayed normal (`w3-preload ok` at 64.2 s). HIMAX initialized successfully: `GTA4L-HIMAX: ready reset=0 irq=0 poll=1` and `exit st=11 err=0 id=002e1083 hid=1/0/0`, with no first-failure SPI line. `NativeHidInput` started at 86.70 s and `IOHIDEventDriver` attached at 160.04 s (`keyboard: 232 digitizer: 10`). The touch script ran loops 0–21 with 140–158 frames per loop, so the touch-to-HID-to-compositor path was active; physical button presses were not part of this automated run (`gta4l-buttons-log` was off; `NativeHidInput` start is the dependency that installs the button sink and starts the poller). The exit line's new trailing diagnostic fields were garbled by a missing variadic argument in this build; it did not affect HIMAX and is fixed in source after the boot (`589b0da`).
+
+Loops 8–21 measured 744.994–745.004 MHz with no thermal cap (peak `max-dc=529`, 52.9 °C), GPU fault, rejection, recovery or timeout. All 5,523 flips used exact fences with `back_reuse=0`, `gpu_timeouts=0`, `latch_timeouts=0` and `fails=0`. The bounded audit's fifth summary covered 1,280 frames (`black returns=0`, `flip_frames=108`, `flip_tiles=333`, `same_surface=0`, `copybacks=1278`); `fa=0/0/0` from loop 6 through loop 21.
+
+| Loops 8–21 | gpu174 | gpu183 (DDR 1805) | Δ |
+| --- | ---: | ---: | ---: |
+| Swipe rate | 41.25 FPS | 40.73 FPS | −0.53 FPS |
+| One-refresh share | 58.96% | 60.00% | +1.04 pp |
+| Flip gap over 34 ms | 5.80% | 7.20% | +1.40 pp |
+| Flip gap p95 | 34.71 ms | 36.49 ms | +1.78 ms |
+| Compositor GPU job | 10.90 ms | 10.63 ms | −0.27 ms |
+| Motion WS job | 14.46 ms | 13.65 ms | −0.81 ms |
+| Motion kernel job | 3.94 ms | 3.59 ms | −0.35 ms |
+| Input p95 | 240.29 ms | 241.87 ms | +1.58 ms |
+| First response | 173.90 ms | 177.42 ms | +3.52 ms |
+| Commit wall mean / median | 7.14 / 7.07 ms | 6.75 / 6.69 ms | −0.39 / −0.38 ms |
+| Missed refreshes on GPU fence | 392 | 375 | −17 |
+
+Per-gesture medians over loops 8–21: Widgets 34.29 FPS (WS 19.44 ms), Back 45.52 (14.26), Search 40.80 (14.38, kernel 4.43), Home 39.01 (9.55; tiny-redraw share 92.9% versus 71.4% on gpu174). The final `bs` line was `a2514/695/117 s95 e1117 c1171/1 k578 r26/2927 l133/642`, against gpu174's `a2703/731/124 s104 e1121 c1179/1 k613 r25/2884 l131/63`; the final `pt` line was `c5014 6753/6688/64/16254` against gpu174's `c5115 7141/7069/71/16418`.
+
+Replay:
+
+```sh
+python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu174/log.log" --test "745:$LOGS/gpu183/log.log"
+```
+
+**Reading.** The GENI SPI FIFO acknowledgment-order fix restored HIMAX initialization and the `NativeHidInput`/`IOHIDEventDriver` stack on which the button path depends. DDR 1805 MHz ran cleanly at 745 MHz with normal eMMC/WiFi timing and zero faults, cutting commit wall by 0.39 ms, GPU job by 0.27 ms, motion WS job by 0.81 ms and motion kernel job by 0.35 ms, raising one-refresh share by 1.04 pp and reducing missed GPU fences by 17. Aggregate swipe rate was 0.53 FPS lower than gpu174 (below the 1.5 FPS isolation threshold) with shifted Widgets/Home workloads (Home tiny-redraw share 92.9% versus 71.4%), so global RPM/DDR scaling is not a demonstrated FPS win. Keep `gta4l-ddr-max=0` as the release default and leave `=1` diagnostic-only; the QUP-only retry is no longer needed. The next safe candidates remain opt-in UBWC (gpu178 cut GPU job 0.60 ms and WS job 0.69 ms without an FPS win), buffer/texture cache-range tracking, the occlusion fast path and background daemon quieting.
