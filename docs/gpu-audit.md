@@ -3228,3 +3228,47 @@ The pass profiler shows backboardd's 1200×2000 SYSMEM pass group `896c` (about 
 **Reading.** The profile rules out two tempting shortcuts: draw 0 and draw 1 are both required for the compositor's output, and forcing draw 1 opaque would change the image. The GPU cost is dominated by the 9.6 Mpx full-panel pass plus full-panel blending rather than occlusion candidates: 80%+ of the pass's time is in the two required full-panel draws, while the 26 widget/UI draws cost little. Before choosing a renderer change, gpu188 runs a default-off `gta4l-nm-work=1` work census and fence-correlation diagnostic on the gpu185 command line (UBWC off, 745 MHz) to see which workload classes and copyback gaps correlate with missed refresh fences; gpu189 is the identical control without `gta4l-nm-work=1` to measure the diagnostic's overhead.
 
 Replay of gpu187's pacing is not applicable: the draw profiler serialises profiled passes (`gta4l-nm-draw-prof=1`) and `gta4l-nm-pp-fast=1` adds text-send frames, so the run is a profile, not a timing control.
+
+#### gpu188, NativeMetal work census and fence correlation [H]
+
+The boot used board source `745d2ef` (kernel input `071b317b`, patched `98bfa8f5`), bundle a3d68 (CDHash `fb38708f`, NativeMetal patch `97fe95fd`, built by the CI macos-26 runner), addon `ef9dd18b` with the pinned trust cache (`24253e98`), and gpu185's command line plus `gta4l-nm-work=1` (payload `36582156`, BOOT `50427731`, first block `f0d208c5`, 1,012 effective argument bytes). All 18 gates passed, BOOT readback and protected checks matched; p69 changed from `98eefafc` to `4b467294`. The SM-T505N left TWRP at 2 s, reached Apple USB at 193 s and returned to TWRP at 768 s. Generation 421 slot 1 had 3,944 blocks, 4,732,562 bytes and zero missing, torn or truncated blocks (raw log window SHA-256 prefix `4ffe3e4b25168786`, decoded log prefix `bc4863c0f1b99f12`).
+
+HIMAX reached stage 11 (`exit st=11 err=0 id=002e1083 hid=1/0/0 ...`), `NativeHidInput` started at 86.65 s and `IOHIDEventDriver` at 160.84 s. Loops 0–21 ran 112–162 frames each (3,088 active latches; 1,364 phase-1 motion latches). Loops 8–21 measured 745 MHz with no thermal cap (peak `max-dc=520`, 52.0 °C), GPU fault, VM fault or rejection; all 23 `metal gpu` samples were `vmf0/0 rej0`. All 5,496 flips used exact fences with `back_reuse=0`, `gpu_timeouts=0`, `latch_timeouts=0` and `fails=0`; the bounded audit covered 1,280 frames (`black returns=0`, `tiles=0`, `peak=0`, `flip_frames=128`, `flip_tiles=361`, `same_surface=7`, `copybacks=1278`) and `fa=0/0/0` from loop 6 through loop 21.
+
+The work census passed its acceptance gates: 1,364/1,364 phase-1 latches matched a valid Note (100%), 1,364/1,364 had a valid CP timeline slot (100%), and torn/missing/exhausted/stale/duplicate counters were all zero. The `wk` timing lines reported `c1965 f0 s0 u50/3231` at 461 s and `c4659 f0 s0 u61/3513` at 605 s (0 failed/skipped Notes; mean/max tunnel time in µs). Class misses summed to the motion stage totals in every loop (679 = 83 request + 3 queue + 568 fence + 2 armed + 23 unknown), and per-gesture class miss sums matched the gesture-loop misses (g1 150, g2 207, g3 163, g4 159).
+
+| Class (primary work) | Frames | Misses | Miss rate | CP timeline mean | Full-panel area mean |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1: one full-panel main pass | 91 | 33 | 36.3% | 6.36 ms | 2,400 kpx |
+| 2: extra full-panel pass(es) | 770 | 329 | 42.7% | 12.27 ms | 11,706 kpx |
+| 4: extra full-panel and mid passes | 503 | 317 | 63.0% | 19.87 ms | 13,143 kpx |
+
+Classes 0, 3 and 5 had no frames. Misses were concentrated in the heavier classes: Widgets (g1, 186 frames) had 150 misses (13 class 1, 9 class 2, 128 class 4), Back (g2, 463 frames) 207 (9/11/187), Search (g3, 356 frames) 163 (all class 2), and Home (g4, 359 frames) 159 (11 class 1, 146 class 2, 2 class 4). Copy-back correlation: the previous copy-back was still pending in software at every swap (1,364, the `gta4l-fb-flip-back-wait=2` design) and its hardware fence had not been reached at 845/1,364 swaps (62%). Of the 607 frames with a valid CP gap from the previous copy-back end to the producer start (605 adjacent fences, 2 with an intervening fence), the 0–100/101–500/>500 µs gap buckets had 144/23/440 frames with 129/20/379 misses; 141 frames (all adjacent-fence) had the producer Note sent before the previous copy-back was observed settled, with 127 misses (0.90 per frame versus 0.50 overall).
+
+The gpu188 campaign also caught a census classification bug: the emitter's destination-read predicate only matched destination factors 6–9, so the compositor's premultiplied-alpha blend (`ONE / ONE_MINUS_SRC_ALPHA`, destination factor 5) was counted as opaque and `blendMean` logged 0 for every class. The primary class labels (pass counts) and full-panel area sums are unaffected. The patch now classifies any blend with a nonzero destination factor or a MIN/MAX op as blended, with a host test for the premultiplied blend case.
+
+#### gpu189, identical control without the work census [H]
+
+The control boot used the same board source `745d2ef`, kernel `98bfa8f5`, bundle a3d68 and addon `ef9dd18b`, with gpu185's command line without `gta4l-nm-work=1` (payload `d86022f3`, BOOT `dde283c6`, first block `79cc8500`, 996 effective argument bytes). All 18 gates passed, BOOT readback and protected checks matched; p69 changed from `4b467294` to `502e4419`. The SM-T505N left TWRP at 2 s, reached Apple USB at 194 s and returned to TWRP at 769 s. Generation 422 slot 0 had 3,854 blocks, 4,709,050 bytes and zero missing, torn or truncated blocks (raw log window SHA-256 prefix `95192301910d63f2`, decoded log prefix `b8959f5902e0b562`).
+
+HIMAX reached stage 11, `NativeHidInput` started at 86.66 s and `IOHIDEventDriver` at 160.42 s. Loops 0–21 ran 68–169 frames each (3,136 active latches). Loops 8–21 measured 745 MHz with no thermal cap (peak `max-dc=535`, 53.5 °C), GPU fault, VM fault or rejection; all 23 `metal gpu` samples were `vmf0/0 rej0`. All 5,575 flips used exact fences with `back_reuse=0`, `gpu_timeouts=0`, `latch_timeouts=0` and `fails=0`; the bounded audit covered 1,280 frames (`black returns=0`, `tiles=0`, `peak=0`, `flip_frames=101`, `flip_tiles=271`, `same_surface=2`, `copybacks=1278`) and `fa=0/0/0` from loop 6 through loop 21. The log contains zero `touch work` and zero `wk` lines, confirming the diagnostic was off.
+
+| Loops 8–21 | gpu174 | gpu189 control | gpu188 census |
+| --- | ---: | ---: | ---: |
+| Swipe rate | 41.25 FPS | 41.67 FPS | 41.37 FPS |
+| One-refresh share | 58.96% | 60.33% | 60.94% |
+| Flip gap over 34 ms | 5.80% | 5.82% | 6.21% |
+| Flip gap p95 | 34.71 ms | 34.32 ms | 35.12 ms |
+| Compositor GPU job | 10.90 ms | 11.45 ms | 11.25 ms |
+| Motion WS job | 14.46 ms | 14.83 ms | 14.51 ms |
+| Input p95 | 240.29 ms | 235.87 ms | 240.44 ms |
+| Missed refreshes on GPU fence | 392 | 376 | 362 |
+| Missed request / unknown refreshes | 30 / 0 | 22 / 0 | 41 / 23 |
+
+Replay:
+
+```sh
+python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu189/log.log" --test "745:$LOGS/gpu188/log.log"
+```
+
+**Reading.** The default-off work census costs no measurable frame rate: gpu188 measured 41.37 FPS against gpu189's 41.67 FPS (−0.30 FPS, below the 1.5 FPS isolation threshold), with −0.20 ms GPU job, −0.32 ms motion WS job, +0.61 pp one-refresh, and a Note tunnel cost of 50–61 µs mean (3.2–3.5 ms max) across 1,965–4,659 calls with zero failures or skips. The two boots' request/unknown miss mix and Home tiny-redraw shares (35.7% vs 42.9%) differ, so the remaining with/without difference is workload noise. Both runs were slightly slower than gpu185/gpu186 on GPU job and motion WS despite being within noise of gpu174, so keep the CPU savings and 745 MHz defaults. The census shows the compositor is dominated by multi-full-panel-pass frames: classes 2 and 4 account for 93.3% of phase-1 frames and their CP timeline means (12.27 and 19.87 ms) track their miss rates (42.7% and 63.0%), while single-full-panel class 1 averages 6.36 ms and 36.3% misses; Search and Home misses are almost all class 2 (extra full-panel pass), Widgets and Back misses are almost all class 4 (extra full-panel plus mid passes). Next target the extra full-panel/mid pass work and the producer/copy-back overlap on those frames; fix and verify the blend predicate before reusing per-category blend/pair counts.
