@@ -1177,8 +1177,8 @@ gta4l_himax_thread(void *parameter, wait_result_t result)
 	IOSleep(60000u);
 	gta4l_himax_run();
 	IOLog("GTA4L-HIMAX: exit st=%u err=%d id=%02x%02x%02x%02x "
-	    "hid=%d/%d/%u mc=%08x/%08x tr=%u/%u cc=%08x/%08x "
-	    "gs=%08x/%08x/%u\n",
+	    "hid=%d/%d/%u mc=%08x cc=%08x/%08x tr=%u/%u "
+	    "gs=%08x/%08x/%u rcg=%08x/%08x\n",
 	    (unsigned int)gta4l_himax.stage, (int)gta4l_himax.error,
 	    (unsigned int)gta4l_himax.id[0], (unsigned int)gta4l_himax.id[1],
 	    (unsigned int)gta4l_himax.id[2], (unsigned int)gta4l_himax.id[3],
@@ -1186,12 +1186,14 @@ gta4l_himax_thread(void *parameter, wait_result_t result)
 	    (unsigned int)gta4l_hid_driver,
 	    (unsigned int)gta4l_himax.main_crc,
 	    (unsigned int)gta4l_himax.cfg_crc_sw,
+	    (unsigned int)gta4l_himax.cfg_crc_hw,
 	    (unsigned int)gta4l_himax.main_tries,
 	    (unsigned int)gta4l_himax.cfg_tries,
-	    (unsigned int)gta4l_himax.cfg_crc_hw,
 	    (unsigned int)gta4l_himax.geni_irq,
 	    (unsigned int)gta4l_himax.geni_status,
-	    (unsigned int)gta4l_himax.geni_snap);
+	    (unsigned int)gta4l_himax.geni_snap,
+	    (unsigned int)gta4l_himax.rcg_cfg,
+	    (unsigned int)gta4l_himax.rcg_cmd);
 	thread_terminate(current_thread());
 }
 
