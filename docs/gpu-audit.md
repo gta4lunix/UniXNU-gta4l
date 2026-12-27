@@ -3507,3 +3507,42 @@ python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu198/log.log" --test "74
 ```
 
 **Reading.** The same gpu197 image with gpu197's command line completed cleanly on repeat, so the fence-9164 hang did not reproduce in this workload; gpu197 still fails its own run's no-recovery gate, while gpu198 provides a recovery-free matched control. The recovery-free pair measures a descriptive gpu196 cost of −1.422 FPS (just under the 1.5 FPS threshold), +0.23 ms GPU job, +0.27 ms motion WS, +0.30 ms CP/WS, +0.46 ms cumulative commit wall and −4.22 pp one-refresh, so probe perturbation is small but near the threshold and should not be treated as zero; the two controls differ by 0.68 FPS (41.566 vs 42.247), so another clean control before a quantitative probe-cost claim is warranted. No ≥2 ms/frame avoidable GPU work or repeatable ≥1.5 FPS rendering improvement is established. Keep rendering defaults unchanged, leave `gta4l-nm-work=2` default off, and proceed with the profiler revision rather than a rendering change.
+
+#### gpu199, schema 5 work profile revision [H]
+
+The gpu199 revision used board source `b36ce34`, kernel input `69ce5bb3` / patched `95ab243b`, bundle CDHash `1c9dc719` (NativeMetal patch `f6b1aad7`, addon `af6ea2b3`, trust `73c73b91`), payload `b63e9ac6`, BOOT `0a98f68e`, and the gpu196 30-loop command line plus `gta4l-nm-work=2` (configured 718 B, live-panel `check_bootargs` 1,003 B, worst-case preflight budget 1,012 B, 20 B headroom). All 18 preflight gates passed; BOOT readback and protected checks matched; p69 changed from `12561993` to `d7dd0ad5`. The SM-T505N left TWRP at 3 s, enumerated Apple USB at 192 s and returned at 1,015 s. Generation 431 slot 1 retained 4,094 blocks, 3,935,960 bytes with zero missing, torn or truncated blocks (raw prefix `26158400c982`, decoded prefix `50595b72c734`); the retained window starts at sequence 1353 with `start_marker=false`, so early HIMAX stage-11/NativeHidInput/IOHIDEventDriver lines are not retained; 117 HIMAX poll lines and 30 completed touch loops are present.
+
+Loops 0–29 ran at 745 MHz (loops 8–29 measured 745 MHz), with no thermal cap (peak `max-dc=548`, 54.8 °C), recovery, GPU fault, VM fault or rejection (new pacing recovery gate: zero violations). All 7,467 flips used exact fences (`back_reuse=0`, `gpu_timeouts=0`, `latch_timeouts=0`, `fails=0`, `drains=0`); the bounded audit covered 1,280 frames (`black returns=0`, `tiles=360`, `flip_frames=155`, `same_surface=2`, `copybacks=1278`) and `fa=0/0/0` in loops 7–29 (loop 6 had a nonzero audit sample). The `wk` lines were `c2647 f0 s0 u60/1187`, `c6651 f0 s0 u64/1187` and `c10626 f0 s0 u66/1276` (five reports: three direct, two kernel-client); final cumulative `pt` was `c7411 6938/6867/70/16287`.
+
+Schema 3 matched 2,002/2,002 phase-1 latches with valid CP timelines; motion missed stages totaled 101 request / 2 queue / 841 fence / 7 armed / 0 unknown (951). Schema 5 work2 accounting: 997 expected sampled latches, 997 matched (100%), `seqm=0`, detail=126, zero `dropL`/`dropS`/`torn`/`dup`/`stale`/`evictE`/`expS`/`truncE`/`truncD`; cumulative `evictL=845`, `evictS=2462`, `expL=32`, `inv=0`; modes m0/m1/m2/m3=122/126/126/623. All 126 detail samples had a second draw present and valid d0/d1 timestamps (`d1p=126`, `d0v=126`, `d1v=126`), geometry proven for 125 draw 0 and 79 draw 1; sampler attribution resolved explicitly as absent prefetch for all 126 detail samples (`sabs=126`, `sunr=0`, `szero=0`, `dtex=0`) rather than a conflated zero; target/texture metadata covered 526/997 samples (52.7%) with explicit unknown for the rest. Effect-class selection counts were c1 none=208, c2 unknown=86, c3 copy=91, c4 clear=94, c5 down=90, c6 blur=92, c10 comp=84, c15 all=252, showing one selection advance per mode-3 sample with mode-2 shader registration active. Joint gesture×pattern×mode lines (251 `gp` records) missed-stage totals reconciled exactly with the motion totals (101/2/841/7/0 = 951).
+
+Patterns with mid-chain priority: p0 remaining 374 frames / 188 samples (CP all / sampled mean 5.711 / 5.654 ms), p1 pair 1,302 / 641 (15.794 / 15.660 ms), p2 single full-panel blend 16 / 9 (0.067 / 0.070 ms), p3 mid-chain 310 / 159 (21.390 / 21.441 ms). Detail counts p0/p1/p2/p3 = 22/79/2/23; p3 detail draw 0 covered the full 2,400 kpx target on 23/23 proven samples. No ≥2 ms/frame avoidable GPU work or rendering change is established; geometry is still attribute-0 bounds (p1 known-only mean 1,144 kpx draw 0 / 217 kpx draw 1, p3 draw 0 2,400 kpx), sampler remains unknown because captured draws carry no prefetch descriptors, and source ownership remains pass-level.
+
+#### gpu200, matched schema 5 control [H]
+
+The matched control used the same board source `b36ce34`, kernel `69ce5bb3` / `95ab243b`, bundle `1c9dc719` (patch `f6b1aad7`, addon `af6ea2b3`, trust `73c73b91`), without `gta4l-nm-work=2` (configured 702 B, live-panel replay 987 B, worst-case preflight budget 996 B, 36 B headroom; payload `b360b663`, BOOT `a40a8b4a`). All 18 gates passed, BOOT readback and protected checks matched, and p69 changed from `d7dd0ad5` to `ae7f986e`. The device left TWRP at 2 s, enumerated USB at 189 s and returned at 1,013 s. Generation 432 slot 0 retained 4,094 blocks, 4,708,342 bytes with zero missing/torn (raw prefix `66b5ff58b701`, decoded prefix `841d524ef101`; start seq330, `start_marker=false`).
+
+HIMAX reached stage 11 (`ready reset=0 irq=0 poll=1`, `exit st=11 err=0 id=002e1083 hid=1/0/0`), `NativeHidInput` started at 86.73 s and `IOHIDEventDriver` at 160.20 s. Loops 0–29 ran at 745 MHz (loops 8–29 measured 745 MHz), with no thermal cap (peak `max-dc=560`, 56.0 °C), recovery, fault or rejection (recovery gate zero violations); 7,595 flips used exact fences and `fa=0/0/0` held for loops 6–29. The log has zero `touch work`/`work2` lines and five `wk c0 f0 s0 u0/0` reports; final `pt` was `c7587 6420/6350/70/16814`.
+
+| Loops 8–21 | gpu200 clean control | gpu199 mode 2 | Δ (gpu199 − control) |
+| --- | ---: | ---: | ---: |
+| Swipe FPS | 41.699 | 40.725 | −0.975 FPS |
+| One-refresh share | 61.905% | 57.464% | −4.440 pp |
+| Flip gap over 34 ms | 7.830% | 7.143% | −0.687 pp |
+| Flip gap p95 | 35.251 ms | 36.212 ms | +0.961 ms |
+| Compositor GPU job | 11.111 ms | 11.046 ms | −0.064 ms |
+| Motion WS job | 14.043 ms | 14.495 ms | +0.453 ms |
+| Motion kernel job | 3.933 ms | 3.913 ms | −0.020 ms |
+| CP per WS job | 17.859 ms | 18.322 ms | +0.463 ms |
+| Input p95 | 237.714 ms | 243.975 ms | +6.260 ms |
+| Commit wall / pre-handoff (final `pt`) | 6.420 / 6.350 ms | 6.938 / 6.867 ms | +0.518 / +0.517 ms |
+| Missed refreshes on GPU fence | 358 | 396 | +38 |
+| Missed request / queue / armed | 47 / 0 / 5 | 36 / 1 / 4 | −11 / +1 / −1 |
+
+Replay:
+
+```sh
+python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu200/log.log" --test "745:$LOGS/gpu199/log.log"
+```
+
+**Reading.** Both boots pass the recovery gate and hardware checks. Schema 5 fixes the gpu196 accounting/metadata caveats: all detail samples have second draws and valid timestamps, truncation and sampler resolution states are explicit, effect-class rotation is populated across registered classes, pattern 3 is separable, and joint gesture×pattern×mode missed stages reconcile exactly. The clean pair still shows no ≥2 ms/frame avoidable-work case; gpu200 also shows the earlier gpu198/gpu199 control spread (41.699 vs 42.247 FPS), so the probe cost is approximately −1.0 FPS (below the 1.5 FPS threshold) with modest timing displacement (+0.46 ms motion WS/CP, +0.52 ms commit wall). Keep rendering defaults unchanged, leave `gta4l-nm-work=2` default off, and treat the remaining sampler/per-draw pixel-coverage limitation as a profiler limitation rather than evidence for a renderer change.
