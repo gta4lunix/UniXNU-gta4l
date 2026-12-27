@@ -2771,7 +2771,7 @@ The macOS 26 artifact from run `51992456928` used NativeMetal `7b8620c`, patch `
 
 The boot matched gpu171 except for `gta4l-nm-batch=6` in place of `=2`, the new a3d62 bundle and the gesture-logging kernel. Loops 8–21 measured 744.994–745.004 MHz with no thermal cap (peak 55.4 °C), fault, rejection, recovery or timeout. All 5,294 flips used exact fences with `back_reuse=0`, `gpu_timeouts=0`, `latch_timeouts=0` and `fails=0`.
 
-**Split cache cleaning.** Both batch reports used the split path on every recorded batch (`p1964` with `n1964`, `p2636` with `n2636`). Cache-clean stage `bs c` fell from gpu171's 2,167–2,190 µs to 1,639–1,905 µs with the same roots and bytes (27 roots, 5,207 KiB vs 25 roots, 5,335 KiB), saving 0.28–0.53 ms per batch. Occlusion (`o` 2,401–2,530 µs), pin (`p` 115–117 µs), PM4 emission (`e` 1,128 µs) and submit (`k` 635 µs) stayed in range. Commit wall time fell from gpu171's mean/median 8,178/8,108 µs to 7,742/7,671 µs.
+**Split cache cleaning.** Both batch reports used the split path on every recorded batch (`p1964` with `n1964`, `p2636` with `n2636`). Cache-clean stage `bs c` fell from gpu171's 2,167–2,190 µs to 1,639–1,905 µs with the same roots and bytes (27 roots, 5,207 KiB vs 25 roots, 5,335 KiB), saving 0.28–0.53 ms per batch. Occlusion (`o` 2,401–2,530 µs), pin (`p` 115–117 µs), PM4 emission (`e` 1,128 µs) and submit (`k` 635 µs) stayed in range. Commit wall mean / pre-handoff mean fell from gpu171's 8,178/8,108 µs to 7,742/7,671 µs.
 
 **Bounded audit.** The fifth summary at 439.4 s covered `frames=1280 flip_frames=85 flip_tiles=334 same_surface=3 copybacks=1278`, with `black frames=1280 returns=0 tiles=0 peak=0`. Loop 6 still sampled 63 frames (`fa=63/4449/9509`); loop 7 through loop 21 reported `fa=0/0/0`, so measured loops 8–21 had no audit overhead.
 
@@ -2788,7 +2788,7 @@ The boot matched gpu171 except for `gta4l-nm-batch=6` in place of `=2`, the new 
 | First response | 182.74 ms | 190.62 ms | +7.88 ms |
 | Home large redraw | 126.36 ms | 124.64 ms | −1.72 ms |
 | Cache clean stage (`bs c`) | 2.17–2.19 ms | 1.64–1.91 ms | −0.28 to −0.53 ms |
-| Commit wall mean / median | 8.18 / 8.11 ms | 7.74 / 7.67 ms | −0.44 ms |
+| Commit wall / pre-handoff mean | 8.18 / 8.11 ms | 7.74 / 7.67 ms | −0.44 ms |
 
 Per-gesture medians over loops 8–21 (each reconciles with the loop motion totals):
 
@@ -2813,7 +2813,7 @@ The macOS 26 artifact from run `52000306227` used board revision `f35e0ba`, Nati
 
 The boot matched gpu172 exactly; only the a3d63 bundle changed. Loops 8–21 measured 744.994–745.004 MHz with no thermal cap (peak 54.4 °C), fault, rejection, recovery or timeout. All 5,276 flips used exact fences with `back_reuse=0`, `gpu_timeouts=0`, `latch_timeouts=0` and `fails=0`. The bounded audit's fifth summary covered 1,280 frames with `black returns=0`, `flip_frames=121`, `flip_tiles=337`, `same_surface=7`; `fa=0/0/0` from loop 6 through loop 21.
 
-**Range cleaning.** Shared descriptor and data arena chunks now mark only the byte ranges each command buffer allocates. The non-IOSurface other-kind root in `b3` fell from 2 roots/2,336–2,337 KiB to 1 root/36–37 KiB, and total cleaned roots fell from 5,110–5,207 KiB to 3,054–3,103 KiB. `bs c` fell from gpu172's 1,639–1,905 µs to 1,078–1,260 µs (0.56–0.65 ms per batch), and commit wall mean/median fell from 7,742/7,671 µs to 7,387/7,315 µs.
+**Range cleaning.** Shared descriptor and data arena chunks now mark only the byte ranges each command buffer allocates. The non-IOSurface other-kind root in `b3` fell from 2 roots/2,336–2,337 KiB to 1 root/36–37 KiB, and total cleaned roots fell from 5,110–5,207 KiB to 3,054–3,103 KiB. `bs c` fell from gpu172's 1,639–1,905 µs to 1,078–1,260 µs (0.56–0.65 ms per batch), and commit wall mean and pre-handoff mean fell from 7,742/7,671 µs to 7,387/7,315 µs.
 
 | Loops 8–21 | gpu172 | gpu173 | Δ |
 | --- | ---: | ---: | ---: |
@@ -2827,7 +2827,7 @@ The boot matched gpu172 exactly; only the a3d63 bundle changed. Loops 8–21 mea
 | Input p95 | 239.09 ms | 245.31 ms | +6.22 ms |
 | First response | 190.62 ms | 184.11 ms | −6.51 ms |
 | Cache clean stage (`bs c`) | 1.64–1.91 ms | 1.08–1.26 ms | −0.56 to −0.65 ms |
-| Commit wall mean / median | 7.74 / 7.67 ms | 7.39 / 7.32 ms | −0.36 ms |
+| Commit wall / pre-handoff mean | 7.74 / 7.67 ms | 7.39 / 7.32 ms | −0.36 ms |
 | Cleaned non-IOSurface bytes | 5,110–5,207 KiB | 3,054–3,103 KiB | −2,056 KiB |
 | Missed refreshes on GPU fence | 388 | 432 | +44 |
 
@@ -2854,7 +2854,7 @@ The macOS 15 artifact from run `52002455962` used board revision `b0088fe`, Nati
 
 The boot matched gpu173 except for the a3d64 bundle. Loops 8–21 measured 744.994–745.006 MHz with no thermal cap (peak 55.4 °C), fault, rejection, recovery or timeout. All 5,541 flips used exact fences with `back_reuse=0`, `gpu_timeouts=0`, `latch_timeouts=0` and `fails=0`. The bounded audit's fifth summary covered 1,280 frames with `black returns=0`, `flip_frames=93`, `flip_tiles=291`, `same_surface=0`; `fa=0/0/0` from loop 6 through loop 21.
 
-**CPU stages.** `bs` at the final comparable window was `a2703/731/124 s104 e1121 c1179/1 k613 r25/2884 l131/63` against gpu173's `a2750/763/132 s113 e1130 c1260/1 k619 r26/3054 l136/65`. Commit wall mean/median fell from gpu173's 7,387/7,315 µs to 7,141/7,069 µs (gpu172: 7,742/7,671 µs).
+**CPU stages.** `bs` at the final comparable window was `a2703/731/124 s104 e1121 c1179/1 k613 r25/2884 l131/63` against gpu173's `a2750/763/132 s113 e1130 c1260/1 k619 r26/3054 l136/65`. Commit wall mean / pre-handoff mean fell from gpu173's 7,387/7,315 µs to 7,141/7,069 µs (gpu172: 7,742/7,671 µs).
 
 | Loops 8–21 | gpu172 | gpu173 | gpu174 | Δ vs gpu172 |
 | --- | ---: | ---: | ---: | ---: |
@@ -2868,7 +2868,7 @@ The boot matched gpu173 except for the a3d64 bundle. Loops 8–21 measured 744.9
 | Input p95 | 239.09 ms | 245.31 ms | 240.29 ms | +1.20 ms |
 | First response | 190.62 ms | 184.11 ms | 173.90 ms | −16.72 ms |
 | Home first response | 122.17 ms | 116.55 ms | 84.34 ms | −37.84 ms |
-| Commit wall mean / median | 7.74 / 7.67 ms | 7.39 / 7.32 ms | 7.14 / 7.07 ms | −0.60 ms |
+| Commit wall / pre-handoff mean | 7.74 / 7.67 ms | 7.39 / 7.32 ms | 7.14 / 7.07 ms | −0.60 ms |
 | Missed refreshes on GPU fence | 388 | 432 | 392 | +4 |
 
 Per-gesture medians over loops 8–21:
@@ -2908,7 +2908,7 @@ PLL0 locked at the 950 MHz target (`l=62`, mode `c0000007`). Loops 8–21 measur
 | Motion kernel job | 3.94 ms | 3.97 ms | +0.04 ms |
 | Input p95 | 240.29 ms | 235.40 ms | −4.89 ms |
 | First response | 173.90 ms | 194.51 ms | +20.61 ms |
-| Commit wall mean / median | 7.14 / 7.07 ms | 7.04 / 6.96 ms | −0.10 / −0.11 ms |
+| Commit wall / pre-handoff mean | 7.14 / 7.07 ms | 7.04 / 6.96 ms | −0.10 / −0.11 ms |
 | Missed refreshes on GPU fence | 392 | 365 | −27 |
 
 Per-gesture medians over loops 8–21:
@@ -2945,7 +2945,7 @@ The RPM acknowledged the new vote: `rpm-vote bimc-max state=0 type=0x326b6c63 id
 | Flip gap p95 | 34.68 ms | 35.71 ms | +1.02 ms |
 | Compositor GPU job | 10.09 ms | 9.95 ms | −0.15 ms |
 | Motion WS job | 12.90 ms | 12.97 ms | +0.07 ms |
-| Commit wall mean / median | 7.04 / 6.96 ms | 7.13 / 7.05 ms | +0.08 / +0.09 ms |
+| Commit wall / pre-handoff mean | 7.04 / 6.96 ms | 7.13 / 7.05 ms | +0.08 / +0.09 ms |
 | Missed refreshes on GPU fence | 365 | 362 | −3 |
 
 Per-gesture medians over loops 8–21: Widgets 34.64 FPS, Back 46.00, Search 38.40, Home 40.36; Home's tiny-redraw share was 42.9% versus 14.3% on gpu175. The 0.95 FPS change is single-run/workload variation and cannot be attributed to the DDR vote because the DDR clock remained at 1555 MHz. The owner reported somewhat noticeable smoothness during this boot, but the aggregate numbers do not confirm a frame-rate gain; the next boot must verify the actual DDR clock before drawing conclusions.
@@ -2983,7 +2983,7 @@ Loops 8–21 measured 744.994–745.004 MHz with no thermal cap (peak 54.4 °C),
 | Motion kernel job | 3.94 ms | 3.88 ms | −0.05 ms |
 | Input p95 | 240.29 ms | 239.19 ms | −1.10 ms |
 | First response | 173.90 ms | 176.71 ms | +2.81 ms |
-| Commit wall mean / median | 7.14 / 7.07 ms | 7.20 / 7.13 ms | +0.06 ms |
+| Commit wall / pre-handoff mean | 7.14 / 7.07 ms | 7.20 / 7.13 ms | +0.06 ms |
 | Missed refreshes on GPU fence | 392 | 395 | +3 |
 
 Per-gesture medians over loops 8–21:
@@ -3022,7 +3022,7 @@ Loops 8–21 measured 744.994–745.004 MHz with no thermal cap (peak 55.1 °C),
 | Motion kernel job | 3.94 ms | 3.93 ms | −0.01 ms |
 | Input p95 | 240.29 ms | 235.43 ms | −4.87 ms |
 | First response | 173.90 ms | 201.20 ms | +27.30 ms |
-| Commit wall mean / median | 7.14 / 7.07 ms | 5.41 / 5.32 ms | −1.73 ms |
+| Commit wall / pre-handoff mean | 7.14 / 7.07 ms | 5.41 / 5.32 ms | −1.73 ms |
 | Missed refreshes on GPU fence | 392 | 461 | +69 |
 
 Per-gesture medians: Widgets 32.00 FPS (WS 26.75 ms), Back 38.57 (21.63), Search 35.78 (22.42), Home 42.12 (14.34). `b2` reported occlusion cost `o0`; the final `bs` line was `a209/849/157 s137 e1284 c1347/6 k810 r25/2956 l132/646`.
@@ -3052,7 +3052,7 @@ Loops 8–21 measured 745 MHz with no thermal cap (peak 54.8 °C), fault, reject
 | Motion kernel job | 3.94 ms | 3.94 ms | +0.01 ms |
 | Input p95 | 240.29 ms | 236.02 ms | −4.28 ms |
 | First response | 173.90 ms | 197.27 ms | +23.37 ms |
-| Commit wall mean / median | 7.14 / 7.07 ms | 7.43 / 7.35 ms | +0.28 ms |
+| Commit wall / pre-handoff mean | 7.14 / 7.07 ms | 7.43 / 7.35 ms | +0.28 ms |
 | Missed refreshes on GPU fence | 392 | 382 | −10 |
 
 Per-gesture medians: Widgets 33.81 FPS (WS 20.47 ms), Back 42.11 (14.89), Search 38.77 (15.48), Home 40.72 (10.01). Home's tiny-redraw share was 35.7% versus 71.4% on gpu174. The final `bs` line was `a2787/757/131 s108 e1185 c1285/1 k622 r27/3074 l135/64`.
@@ -3087,7 +3087,7 @@ The decisive comparison is gpu177: with scaling enabled and BIMC at 1805 MHz but
 
 The boot used board source `ec0fb37` (kernel input `ed9550f7`, patched `0b7c43b9`), UniXNU `e6176d3` pinning shared `QcomGeniSpi` `69c304e`, bundle a3d64, and gpu182's exact command line plus `gta4l-ddr-max=1` (payload `e8ba4507`, BOOT `e7af7d46`, 1,012 effective argument bytes). All 18 gates passed, BOOT readback and protected checks matched; p69 changed from `53fda974` to `ef422728`. The SM-T505N left TWRP at 2 s, reached Apple USB at 194 s and returned to TWRP at 762 s. Generation 416 slot 0 had 3,895 blocks, 4,719,715 bytes and zero missing, torn or truncated blocks (raw log window SHA-256 prefix `2279919fda51f27c`, decoded log prefix `896194b3ecd84884`).
 
-All 22 handoff votes and both scaling-enable votes (24 total) returned `result=1` with value `2147483` for the handoff clocks and `1804800` for BIMC; `metal cpu` reported `ddr=1805MHz` from t=0 through t=40, PLL0 locked at 745 MHz (`l=4d`) and WiFi preload timing stayed normal (`w3-preload ok` at 64.2 s). HIMAX initialized successfully: `GTA4L-HIMAX: ready reset=0 irq=0 poll=1` and `exit st=11 err=0 id=002e1083 hid=1/0/0`, with no first-failure SPI line. `NativeHidInput` started at 86.70 s and `IOHIDEventDriver` attached at 160.04 s (`keyboard: 232 digitizer: 10`). The touch script ran loops 0–21 with 140–158 frames per loop, so the touch-to-HID-to-compositor path was active; physical button presses were not part of this automated run (`gta4l-buttons-log` was off; `NativeHidInput` start is the dependency that installs the button sink and starts the poller). The exit line's new trailing diagnostic fields were garbled by a missing variadic argument in this build; it did not affect HIMAX and is fixed in source after the boot (`589b0da`).
+All 22 handoff votes and both scaling-enable votes (24 total) returned `result=1` with value `2147483` for the handoff clocks and `1804800` for BIMC; `metal cpu` reported `ddr=1805MHz` from t=0 through t=40, PLL0 locked at 745 MHz (`l=4d`) and WiFi preload timing stayed normal (`w3-preload ok` at 64.2 s). HIMAX initialized successfully: `GTA4L-HIMAX: ready reset=0 irq=0 poll=1` and `exit st=11 err=0 id=002e1083 hid=1/0/0`, with no first-failure SPI line. `NativeHidInput` started at 86.70 s and `IOHIDEventDriver` attached at 160.04 s (`keyboard: 232 digitizer: 10`). The touch script ran loops 0–21; loops 8–21 had 140–158 frames each (33–158 across all 22 loops), so the touch-to-HID-to-compositor path was active; physical button presses were not part of this automated run (`gta4l-buttons-log` was off; `NativeHidInput` start is the dependency that installs the button sink and starts the poller). The exit line's new trailing diagnostic fields were garbled by a missing variadic argument in this build; it did not affect HIMAX and is fixed in source after the boot (`589b0da`).
 
 Loops 8–21 measured 744.994–745.004 MHz with no thermal cap (peak `max-dc=529`, 52.9 °C), GPU fault, rejection, recovery or timeout. All 5,523 flips used exact fences with `back_reuse=0`, `gpu_timeouts=0`, `latch_timeouts=0` and `fails=0`. The bounded audit's fifth summary covered 1,280 frames (`black returns=0`, `flip_frames=108`, `flip_tiles=333`, `same_surface=0`, `copybacks=1278`); `fa=0/0/0` from loop 6 through loop 21.
 
@@ -3102,7 +3102,7 @@ Loops 8–21 measured 744.994–745.004 MHz with no thermal cap (peak `max-dc=52
 | Motion kernel job | 3.94 ms | 3.59 ms | −0.35 ms |
 | Input p95 | 240.29 ms | 241.87 ms | +1.58 ms |
 | First response | 173.90 ms | 177.42 ms | +3.52 ms |
-| Commit wall mean / median | 7.14 / 7.07 ms | 6.75 / 6.69 ms | −0.39 / −0.38 ms |
+| Commit wall / pre-handoff mean | 7.14 / 7.07 ms | 6.75 / 6.69 ms | −0.39 / −0.38 ms |
 | Missed refreshes on GPU fence | 392 | 375 | −17 |
 
 Per-gesture medians over loops 8–21: Widgets 34.29 FPS (WS 19.44 ms), Back 45.52 (14.26), Search 40.80 (14.38, kernel 4.43), Home 39.01 (9.55; tiny-redraw share 92.9% versus 71.4% on gpu174). The final `bs` line was `a2514/695/117 s95 e1117 c1171/1 k578 r26/2927 l133/642`, against gpu174's `a2703/731/124 s104 e1121 c1179/1 k613 r25/2884 l131/63`; the final `pt` line was `c5014 6753/6688/64/16254` against gpu174's `c5115 7141/7069/71/16418`.
@@ -3119,9 +3119,9 @@ python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu174/log.log" --test "74
 
 The boot used board source `4995e79` (kernel input `90bac53d`, patched `d89af3e9`; includes the HIMAX exit-log fix `589b0da`), UniXNU `e6176d3` pinning `QcomGeniSpi` `69c304e`, bundle a3d65 (CDHash `9620ce39`, NativeMetal patch `0216b4f1`), and gpu174's exact command line without `gta4l-ddr-max=1` (payload `305ab240`, BOOT `0a870d32`, 996 effective argument bytes). All 18 gates passed, BOOT readback and protected checks matched; p69 changed from `ef422728` to `f39e6c83`. The SM-T505N left TWRP at 2 s, reached Apple USB at 193 s and returned to TWRP at 768 s. Generation 417 slot 1 had 3,759 blocks, 4,705,112 bytes and zero missing, torn or truncated blocks (raw log window SHA-256 prefix `4d67130fe24628a4`, decoded log prefix `1b862c5a88a8c3e8`).
 
-HIMAX reached stage 11 with the fixed exit diagnostics (`exit st=11 err=0 id=002e1083 hid=1/0/0 mc=00000000 cc=eabe6523/eabe6523 tr=1/1 gs=00000000/00000000/0 rcg=00100000/80000000`), `NativeHidInput` started at 86.72 s and `IOHIDEventDriver` at 160.45 s; all 22 touch loops ran with 144–175 frames. Loops 8–21 measured 745 MHz with no cap (peak `max-dc=513`, 51.3 °C), fault, rejection, recovery or timeout. All 5,634 flips used exact fences with `back_reuse=0`, `gpu_timeouts=0`, `latch_timeouts=0` and `fails=0`; the bounded audit covered 1,280 frames (`black returns=0`, `flip_frames=127`, `flip_tiles=264`, `same_surface=0`, `copybacks=1278`) and `fa=0/0/0` from loop 6 through loop 21.
+HIMAX reached stage 11 with the fixed exit diagnostics (`exit st=11 err=0 id=002e1083 hid=1/0/0 mc=00000000 cc=eabe6523/eabe6523 tr=1/1 gs=00000000/00000000/0 rcg=00100000/80000000`), `NativeHidInput` started at 86.72 s and `IOHIDEventDriver` at 160.45 s; loops 8–21 ran with 144–175 frames each (93–175 across all 22 loops). Loops 8–21 measured 745 MHz with no cap (peak `max-dc=513`, 51.3 °C), fault, rejection, recovery or timeout. All 5,634 flips used exact fences with `back_reuse=0`, `gpu_timeouts=0`, `latch_timeouts=0` and `fails=0`; the bounded audit covered 1,280 frames (`black returns=0`, `flip_frames=127`, `flip_tiles=264`, `same_surface=0`, `copybacks=1278`) and `fa=0/0/0` from loop 6 through loop 21.
 
-The occlusion change checks pipeline/raster refusal flags before fetching vertex buffers or projecting vertices, and projects candidate occluders once. The `b2` occlusion stage fell from gpu174's 2,510 µs in the final window (2,620 µs earlier) to 2,037 µs (2,081 µs earlier), cutting phase-1a (`a`) from 2,703 to 2,231 µs; commit wall mean/median was 7,068/6,994 µs versus gpu174's 7,141/7,069 µs.
+The occlusion change checks pipeline/raster refusal flags before fetching vertex buffers or projecting vertices, and projects candidate occluders once. The `b2` occlusion stage fell from gpu174's 2,510 µs in the final window (2,620 µs earlier) to 2,037 µs (2,081 µs earlier), cutting phase-1a (`a`) from 2,703 to 2,231 µs; commit wall mean / pre-handoff mean was 7,068/6,994 µs versus gpu174's 7,141/7,069 µs.
 
 | Loops 8–21 | gpu174 | gpu184 (occlusion fast path) | Δ |
 | --- | ---: | ---: | ---: |
@@ -3134,7 +3134,7 @@ The occlusion change checks pipeline/raster refusal flags before fetching vertex
 | Motion kernel job | 3.94 ms | 3.96 ms | +0.02 ms |
 | Input p95 | 240.29 ms | 236.88 ms | −3.42 ms |
 | First response | 173.90 ms | 183.36 ms | +9.47 ms |
-| Commit wall mean / median | 7.14 / 7.07 ms | 7.07 / 6.99 ms | −0.07 / −0.08 ms |
+| Commit wall / pre-handoff mean | 7.14 / 7.07 ms | 7.07 / 6.99 ms | −0.07 / −0.08 ms |
 | Missed refreshes on GPU fence | 392 | 373 | −19 |
 
 Per-gesture medians over loops 8–21: Widgets 38.82 FPS (WS 19.43 ms), Back 43.72 (15.23), Search 38.77 (15.49), Home 43.17 (10.23; tiny-redraw share 42.9% versus 71.4% on gpu174). The final `bs` line was `a2231/715/123 s100 e1120 c1261/2 k672 r24/3150 l126/61`, the paired `b2` line `n2741 l1 d11 o2037 p113 x69 i0/0K h24/3150K`, and the final `pt` line `c5548 7068/6994/73/16577`.
@@ -3151,9 +3151,9 @@ python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu174/log.log" --test "74
 
 The boot used board source `ef0da73` (same kernel input `90bac53d`, patched `d89af3e9`), bundle a3d66 (CDHash `4fe73857`, NativeMetal patch `644cf86a`), and gpu184's exact command line without `gta4l-ddr-max=1` or `gta4l-nm-ubwc=1` (payload `3a64352b`, BOOT `eb0153d0`, 996 effective argument bytes). All 18 gates passed, BOOT readback and protected checks matched; p69 changed from `f39e6c83` to `374298bd`. The SM-T505N left TWRP at 2 s, reached Apple USB at 193 s and returned to TWRP at 767 s. Generation 418 slot 0 had 3,805 blocks, 4,713,838 bytes and zero missing, torn or truncated blocks (raw log window SHA-256 prefix `c6813039cb61bbf2`, decoded log prefix `8840c881e3e518d8`).
 
-HIMAX reached stage 11 (`exit st=11 err=0 id=002e1083 ...`, fixed exit diagnostics), `NativeHidInput` started at 86.66 s and `IOHIDEventDriver` at 162.42 s; the 22 touch loops ran with 146–165 frames each. Loops 8–21 measured 745 MHz with no thermal cap (peak `max-dc=526`, 52.6 °C), fault, rejection, recovery or timeout. All 5,567 flips used exact fences with `back_reuse=0`, `gpu_timeouts=0`, `latch_timeouts=0` and `fails=0`; the bounded audit covered 1,280 frames (`black returns=0`, `flip_frames=114`, `flip_tiles=315`, `same_surface=3`, `copybacks=1278`) and `fa=0/0/0` from loop 6 through loop 21.
+HIMAX reached stage 11 (`exit st=11 err=0 id=002e1083 ...`, fixed exit diagnostics), `NativeHidInput` started at 86.66 s and `IOHIDEventDriver` at 162.42 s; loops 8–21 ran with 146–165 frames each (62–165 across all 22 loops). Loops 8–21 measured 745 MHz with no thermal cap (peak `max-dc=526`, 52.6 °C), fault, rejection, recovery or timeout. All 5,567 flips used exact fences with `back_reuse=0`, `gpu_timeouts=0`, `latch_timeouts=0` and `fails=0`; the bounded audit covered 1,280 frames (`black returns=0`, `flip_frames=114`, `flip_tiles=315`, `same_surface=3`, `copybacks=1278`) and `fa=0/0/0` from loop 6 through loop 21.
 
-Above 2 MiB the coalesced cache clean now splits into four cache-line-aligned byte-balanced parts (two for 1–2 MiB). The final `bs` report had cache-clean `c963/1` µs versus gpu184's `c1261/2` µs (first report `c824/0` versus `c1105/1`), with phase-1a `a2146` vs `2231` µs and PM4 emission `e1108` vs `1120` µs. Commit wall mean/median fell to 6,369/6,293 µs from gpu184's 7,068/6,994 µs and gpu174's 7,141/7,069 µs.
+Above 2 MiB the coalesced cache clean now splits into four cache-line-aligned byte-balanced parts (two for 1–2 MiB). The final `bs` report had cache-clean `c963/1` µs versus gpu184's `c1261/2` µs (first report `c824/0` versus `c1105/1`), with phase-1a `a2146` vs `2231` µs and PM4 emission `e1108` vs `1120` µs. Commit wall mean / pre-handoff mean fell to 6,369/6,293 µs from gpu184's 7,068/6,994 µs and gpu174's 7,141/7,069 µs.
 
 | Loops 8–21 | gpu174 | gpu185 (four-way clean) | Δ |
 | --- | ---: | ---: | ---: |
@@ -3166,10 +3166,10 @@ Above 2 MiB the coalesced cache clean now splits into four cache-line-aligned by
 | Motion kernel job | 3.94 ms | 3.93 ms | −0.01 ms |
 | Input p95 | 240.29 ms | 238.30 ms | −1.99 ms |
 | First response | 173.90 ms | 190.62 ms | +16.73 ms |
-| Commit wall mean / median | 7.14 / 7.07 ms | 6.37 / 6.29 ms | −0.77 / −0.78 ms |
+| Commit wall / pre-handoff mean | 7.14 / 7.07 ms | 6.37 / 6.29 ms | −0.77 / −0.78 ms |
 | Missed refreshes on GPU fence | 392 | 369 | −23 |
 
-Per-gesture medians over loops 8–21: Widgets 34.29 FPS (WS 20.26 ms), Back 44.00 (15.18), Search 40.80 (15.12), Home 42.02 (9.62; tiny-redraw share 64.3% versus 71.4% on gpu174). The first response moved with 22 late/unknown request timestamps in touch response accounting, not a latency fault. The final `bs` line was `a2146/721/125 s106 e1108 c963/1 k616 r27/3110 l133/635`, paired `b2` `n2723 l1 d11 o1952 p114 x68 i0/0K h27/3110K`, and final `pt` `c5187 6369/6293/75/16938`.
+Per-gesture medians over loops 8–21: Widgets 34.29 FPS (WS 20.26 ms), Back 44.00 (15.18), Search 40.80 (15.12), Home 42.02 (9.62; tiny-redraw share 64.3% versus 71.4% on gpu174). The 22 unknown misses all fell in loop 8, which had a 383.33 ms latch gap; the 16-entry tick history deliberately classifies gaps that size as unknown, so this does not establish 22 missing request timestamps. Excluding loop 8, the median is 41.49 FPS. The final `bs` line was `a2146/721/125 s106 e1108 c963/1 k616 r27/3110 l133/635`, paired `b2` `n2723 l1 d11 o1952 p114 x68 i0/0K h27/3110K`, and final `pt` `c5187 6369/6293/75/16938`.
 
 Replay:
 
@@ -3183,7 +3183,7 @@ python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu174/log.log" --test "74
 
 The boot used board source `943e779` (same kernel input `90bac53d`, patched `d89af3e9`), bundle a3d67 (CDHash `cce2a025`, NativeMetal patch `b8e2892b`), and gpu185's command line plus `gta4l-nm-ubwc=1` (payload `261bf23a`, BOOT `f2e71873`, 1,012 effective argument bytes). All 18 gates passed, BOOT readback and protected checks matched; p69 changed from `374298bd` to `7caab8c9`. The SM-T505N left TWRP at 2 s, reached Apple USB at 193 s and returned to TWRP at 764 s. Generation 419 slot 1 had 3,816 blocks, 4,711,315 bytes and zero missing, torn or truncated blocks (raw log window SHA-256 prefix `62adeba8ac97bb62`, decoded log prefix `9bf20b6a2515ba31`).
 
-HIMAX reached stage 11 (`exit st=11 err=0 id=002e1083 hid=1/0/0 ...`), `NativeHidInput` started at 86.72 s and `IOHIDEventDriver` at 162.17 s; loops 8–21 ran with 153–201 frames each. Loops 8–21 measured 745 MHz with no thermal cap (peak `max-dc=532`, 53.2 °C), GPU fault, VM fault, rejection, recovery or timeout. All 5,769 flips used exact fences with `back_reuse=0`, `gpu_timeouts=0`, `latch_timeouts=0` and `fails=0`; the bounded audit covered 1,280 frames (`black returns=0`, `flip_frames=130`, `flip_tiles=388`, `same_surface=5`, `copybacks=1278`) and `fa=0/0/0` from loop 6 through loop 21.
+HIMAX reached stage 11 (`exit st=11 err=0 id=002e1083 hid=1/0/0 ...`), `NativeHidInput` started at 86.72 s and `IOHIDEventDriver` at 162.17 s; loops 8–21 ran with 153–201 frames each (110–201 across all 22 loops). Loops 8–21 measured 745 MHz with no thermal cap (peak `max-dc=532`, 53.2 °C), GPU fault, VM fault, rejection, recovery or timeout. All 5,769 flips used exact fences with `back_reuse=0`, `gpu_timeouts=0`, `latch_timeouts=0` and `fails=0`; the bounded audit covered 1,280 frames (`black returns=0`, `flip_frames=130`, `flip_tiles=388`, `same_surface=5`, `copybacks=1278`) and `fa=0/0/0` from loop 6 through loop 21.
 
 The lone-draw skip bypassed occlusion analysis for passes with at most one draw; combined with UBWC (`ubwc1 n172 244x404 f80`, census `uM q1358/0 r19/1/0/0/1/0/66/0`), the final `bs`/`b2` stages were `a1940/705/121 s93 e1121 c935/2 k618 r26/2994 l130/624` and `n2765 l1 d10 o1753 p113 x63 i0/0K h25/2994K`. Against gpu185, occlusion `o` fell 1,952→1,753 µs, cache clean 963→935 µs, GPU job 10.93→10.54 ms, motion WS 14.14→13.83 ms, and commit wall 6.369/6.293→6.109/6.039 ms.
 
@@ -3198,7 +3198,7 @@ The lone-draw skip bypassed occlusion analysis for passes with at most one draw;
 | Motion kernel job | 3.94 ms | 3.95 ms | +0.01 ms |
 | Input p95 | 240.29 ms | 238.60 ms | −1.70 ms |
 | First response | 173.90 ms | 172.33 ms | −1.57 ms |
-| Commit wall mean / median | 7.14 / 7.07 ms | 6.11 / 6.04 ms | −1.03 / −1.03 ms |
+| Commit wall / pre-handoff mean | 7.14 / 7.07 ms | 6.11 / 6.04 ms | −1.03 / −1.03 ms |
 | Missed refreshes on GPU fence | 392 | 376 | −16 |
 
 Per-gesture medians over loops 8–21: Widgets 38.04 FPS (WS 18.85 ms), Back 45.26 (13.83), Search 40.80 (15.23), Home 42.69 (9.61; tiny-redraw share 71.4%, matching gpu174). The final `pt` line was `c5625 6109/6039/70/16576`.
@@ -3210,3 +3210,9 @@ python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu174/log.log" --test "74
 ```
 
 **Reading.** This is the best measured aggregate so far: 42.06 FPS, 61.32% one-refresh, 10.54 ms GPU job, 6.11/6.04 ms commit wall and 1.75 ms occlusion CPU, with zero audit signals or faults. Against gpu185 the lone-draw skip cut occlusion 0.20 ms and UBWC cut GPU job 0.39 ms; the +0.65 FPS change is still below the 1.5 FPS isolation threshold. Keep the three CPU changes and UBWC in the diagnostic command line; whether UBWC should become default awaits the GPT Astra 6.3 High direction audit requested after gpu186.
+
+#### GPT Astra 6.3 High direction audit after gpu186 [S]
+
+Astra replayed gpu174 and gpu183–186 and accepted the three NativeMetal CPU changes (gpu184 occlusion refusal fast path, gpu185 four-way cache clean, gpu186 lone-draw skip) as low correctness risk. Its corrections: the second `pt` value is mean pre-handoff `commitBuffer` time, not a median; the recorded touch-loop ranges for gpu183–185 were loops 8–21 (all-loop ranges 33–158, 93–175 and 62–165); and gpu185's 22 unknown misses all occurred in loop 8 (383.33 ms latch gap, classified unknown by the 16-entry tick history), so excluding loop 8 gives 41.49 FPS.
+
+Astra's strategy finding is that CPU savings are real (commit wall −14.5% vs gpu174) but insufficient for sustained 60 FPS: gpu186's normalized motion GPU work exceeded 16.67 ms in all 14 measured loops, Widgets alone takes 18.85 ms of compositor GPU work before kernel jobs, and Home misses also involve submission timing/pipeline overlap. It showed a modeled sensitivity of 43.50 FPS if every missed fence is recovered within 2 ms and 49.29 FPS within 5 ms. Recommended path: keep the CPU savings, 745 MHz, native resolution and mandatory copyback; leave DDR scaling off and **UBWC opt-in** because the A610 compute pre-scan rejects every UBWC-layout resource in compute-containing batches while the allocation predicate can allow a private render target that is shader-readable and later sampled by compute. Next experiment: profile the surviving full-screen compositor draws on the current bundle at 745 MHz with UBWC off using `gta4l-nm-pass-prof=2 gta4l-nm-pp-fast=1 gta4l-nm-draw-prof=1` (gpu187), then target the largest proven redundant draw or intermediate; useful intermediate milestones are 45 and 50 FPS. Suggested test hardening: explicit zero-read/partial-cover/side-effect tests for gpu184, unaligned/fragmented four-way clean fixtures for gpu185, and a single-draw-skip counter for gpu186 telemetry.
