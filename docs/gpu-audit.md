@@ -3178,3 +3178,35 @@ python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu174/log.log" --test "74
 ```
 
 **Reading.** Four-way cleaning cut the cache-clean stage by about 0.30 ms per batch and commit wall by about 0.70 ms against gpu184, with no faults, caps or audit signals. Swipe rate was only +0.16 FPS over gpu174 (below the isolation threshold) while one-refresh share rose 2.45 pp; Widgets remained on the slower boot-to-boot workload. Keep four-way cleaning. Next, gpu186 tests the lone-draw occlusion skip (`943e779`) and UBWC (`gta4l-nm-ubwc=1`).
+
+#### gpu186, lone-draw occlusion skip plus UBWC [H]
+
+The boot used board source `943e779` (same kernel input `90bac53d`, patched `d89af3e9`), bundle a3d67 (CDHash `cce2a025`, NativeMetal patch `b8e2892b`), and gpu185's command line plus `gta4l-nm-ubwc=1` (payload `261bf23a`, BOOT `f2e71873`, 1,012 effective argument bytes). All 18 gates passed, BOOT readback and protected checks matched; p69 changed from `374298bd` to `7caab8c9`. The SM-T505N left TWRP at 2 s, reached Apple USB at 193 s and returned to TWRP at 764 s. Generation 419 slot 1 had 3,816 blocks, 4,711,315 bytes and zero missing, torn or truncated blocks (raw log window SHA-256 prefix `62adeba8ac97bb62`, decoded log prefix `9bf20b6a2515ba31`).
+
+HIMAX reached stage 11 (`exit st=11 err=0 id=002e1083 hid=1/0/0 ...`), `NativeHidInput` started at 86.72 s and `IOHIDEventDriver` at 162.17 s; loops 8–21 ran with 153–201 frames each. Loops 8–21 measured 745 MHz with no thermal cap (peak `max-dc=532`, 53.2 °C), GPU fault, VM fault, rejection, recovery or timeout. All 5,769 flips used exact fences with `back_reuse=0`, `gpu_timeouts=0`, `latch_timeouts=0` and `fails=0`; the bounded audit covered 1,280 frames (`black returns=0`, `flip_frames=130`, `flip_tiles=388`, `same_surface=5`, `copybacks=1278`) and `fa=0/0/0` from loop 6 through loop 21.
+
+The lone-draw skip bypassed occlusion analysis for passes with at most one draw; combined with UBWC (`ubwc1 n172 244x404 f80`, census `uM q1358/0 r19/1/0/0/1/0/66/0`), the final `bs`/`b2` stages were `a1940/705/121 s93 e1121 c935/2 k618 r26/2994 l130/624` and `n2765 l1 d10 o1753 p113 x63 i0/0K h25/2994K`. Against gpu185, occlusion `o` fell 1,952→1,753 µs, cache clean 963→935 µs, GPU job 10.93→10.54 ms, motion WS 14.14→13.83 ms, and commit wall 6.369/6.293→6.109/6.039 ms.
+
+| Loops 8–21 | gpu174 | gpu186 (lone-draw + UBWC) | Δ |
+| --- | ---: | ---: | ---: |
+| Swipe rate | 41.25 FPS | 42.06 FPS | +0.81 FPS |
+| One-refresh share | 58.96% | 61.32% | +2.36 pp |
+| Flip gap over 34 ms | 5.80% | 5.56% | −0.24 pp |
+| Flip gap p95 | 34.71 ms | 35.84 ms | +1.12 ms |
+| Compositor GPU job | 10.90 ms | 10.54 ms | −0.36 ms |
+| Motion WS job | 14.46 ms | 13.83 ms | −0.63 ms |
+| Motion kernel job | 3.94 ms | 3.95 ms | +0.01 ms |
+| Input p95 | 240.29 ms | 238.60 ms | −1.70 ms |
+| First response | 173.90 ms | 172.33 ms | −1.57 ms |
+| Commit wall mean / median | 7.14 / 7.07 ms | 6.11 / 6.04 ms | −1.03 / −1.03 ms |
+| Missed refreshes on GPU fence | 392 | 376 | −16 |
+
+Per-gesture medians over loops 8–21: Widgets 38.04 FPS (WS 18.85 ms), Back 45.26 (13.83), Search 40.80 (15.23), Home 42.69 (9.61; tiny-redraw share 71.4%, matching gpu174). The final `pt` line was `c5625 6109/6039/70/16576`.
+
+Replay:
+
+```sh
+python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu174/log.log" --test "745:$LOGS/gpu186/log.log"
+```
+
+**Reading.** This is the best measured aggregate so far: 42.06 FPS, 61.32% one-refresh, 10.54 ms GPU job, 6.11/6.04 ms commit wall and 1.75 ms occlusion CPU, with zero audit signals or faults. Against gpu185 the lone-draw skip cut occlusion 0.20 ms and UBWC cut GPU job 0.39 ms; the +0.65 FPS change is still below the 1.5 FPS isolation threshold. Keep the three CPU changes and UBWC in the diagnostic command line; whether UBWC should become default awaits the GPT Astra 6.3 High direction audit requested after gpu186.
