@@ -65,7 +65,12 @@ def home_frame(fields):
 
 
 def gesture_metrics(group, motion, intervals, misses):
-    """Reconcile per-gesture sums with the mode-5 latch histogram and CP job means."""
+    """Reconcile per-gesture sums with the mode-5 latch histogram and CP job means.
+
+    A gesture with no measured intervals (one latch and no skipped refresh) is
+    internally consistent; its FPS is unavailable rather than zero. A gesture
+    with no jobs of an owner has an unavailable mean for that owner.
+    """
     if len(group) != len(GESTURES):
         raise ValueError("incomplete gestures")
     gaps_total = misses_total = 0
@@ -74,22 +79,25 @@ def gesture_metrics(group, motion, intervals, misses):
     for g, name in enumerate(GESTURES, 1):
         row = group[g]
         gaps, lost = int(row["gaps"]), int(row["misses"])
-        if gaps <= 0 or lost < 0:
+        if gaps < 0 or lost < 0 or (gaps == 0 and lost != 0):
             raise ValueError("invalid gesture intervals")
         gaps_total += gaps
         misses_total += lost
-        result[f"{name} FPS"] = 60 * gaps / (gaps + lost)
+        result[f"{name} FPS"] = None if gaps == 0 else 60 * gaps / (gaps + lost)
         for owner, total in totals.items():
             n, us = map(int, row[owner + "_sum"].removesuffix("us").split("/"))
-            if n <= 0 or us <= 0:
+            if n < 0 or us < 0 or (n == 0 and us != 0) or (n > 0 and us == 0):
                 raise ValueError("missing gesture jobs")
+            if n == 0:
+                result[f"{name} {owner} ms"] = None
+                continue
             total[0] += n
             total[1] += us
             result[f"{name} {owner} ms"] = us / (1000 * n)
     if (gaps_total, misses_total) != (intervals, misses):
         raise ValueError("gesture intervals disagree with latch histogram")
     for owner, (n, us) in totals.items():
-        if motion[owner] != f"{n}/{us // n}us":
+        if motion[owner] != f"{n}/{us // n if n else 0}us":
             raise ValueError("gesture jobs disagree with motion totals")
     return result
 
@@ -180,7 +188,13 @@ def summarize(lines, mhz, window=WINDOW, *, selection_only=False):
                     tiny += 1
         except (KeyError, ValueError) as error:
             raise ValueError(f"loop {index}: {error}") from error
-    result = {key: median(row[key] for row in samples) for key in samples[0]}
+    keys = dict.fromkeys(key for row in samples for key in row)
+    result = {}
+    result["_samples"] = {}
+    for key in keys:
+        values = [row[key] for row in samples if row.get(key) is not None]
+        result[key] = median(values) if values else None
+        result["_samples"][key] = (len(values), len(samples))
     if home:
         result["home tiny %"] = 100 * tiny / len(home)
         observed = [frame for frame in home if frame is not None]
@@ -223,11 +237,21 @@ def main():
         print("Clock selection only. No frequency measurements.")
     labels = [f"{side}{i + 1}" for side in ("base", "test") for i in range(n)]
     print(f"{'loops 8-21':18}" + "".join(f"{s:>10}" for s in labels) + "     delta")
-    for key in dict.fromkeys(k for boot in boots for k in boot):
+    keys = [key for key in dict.fromkeys(k for boot in boots for k in boot) if not key.startswith("_")]
+    for key in keys:
         values = [boot.get(key) for boot in boots]
         cells = "".join(f"{v:10.3f}" if v is not None else f"{'-':>10}" for v in values)
-        delta = "-" if None in values else f"{mean(values[n:]) - mean(values[:n]):+.3f}"
+        delta = "-" if any(v is None for v in values) else f"{mean(values[n:]) - mean(values[:n]):+.3f}"
         print(f"{key:18}{cells}{delta:>10}")
+    partial = []
+    for label, boot in zip(labels, boots):
+        counts = boot.get("_samples", {})
+        odd = [f"{key}={counts[key][0]}/{counts[key][1]}" for key in keys
+               if key in counts and counts[key][0] != counts[key][1]]
+        if odd:
+            partial.append(f"{label}: " + ", ".join(odd))
+    if partial:
+        print("samples (present/total): " + "; ".join(partial))
 
 
 if __name__ == "__main__":

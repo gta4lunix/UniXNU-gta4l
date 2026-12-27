@@ -40,6 +40,27 @@ class TestPacing(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "incomplete gesture"):
             summarize((log + (LOOP + MOTION).replace("loop 8", "loop 9")).splitlines(), 465, [8, 9])
 
+    def test_zero_gap_and_zero_job_gestures_are_missing_not_invalid(self):
+        motion = "touch motion loop 8 req=3 queue=1 fence=9 armed=1 unknown=0 late2=2 late5=6 ws=61/17000us kern=61/3300us\n"
+        rows = (
+            "touch gesture loop 8 g=1 gaps=0 misses=0 ws_sum=1/17000us kern_sum=0/0us\n"
+            "touch gesture loop 8 g=2 gaps=2 misses=3 ws_sum=20/340000us kern_sum=21/69300us\n"
+            "touch gesture loop 8 g=3 gaps=3 misses=4 ws_sum=20/340000us kern_sum=20/66000us\n"
+            "touch gesture loop 8 g=4 gaps=5 misses=7 ws_sum=20/340000us kern_sum=20/66000us\n"
+        )
+        result = sample(LOOP + motion + rows)
+        self.assertIsNone(result["widgets FPS"])
+        self.assertIsNone(result["widgets kern ms"])
+        self.assertEqual(result["widgets ws ms"], 17)
+        self.assertEqual(result["back kern ms"], 3.3)
+        self.assertEqual(result["_samples"]["widgets FPS"], (0, 1))
+        self.assertEqual(result["_samples"]["widgets ws ms"], (1, 1))
+        for bad in (rows.replace("gaps=0 misses=0", "gaps=0 misses=1"),
+                    rows.replace("ws_sum=1/17000us", "ws_sum=0/17000us"),
+                    rows.replace("kern_sum=0/0us", "kern_sum=0/1us")):
+            with self.assertRaises(ValueError):
+                sample(LOOP + motion + bad)
+
     def test_selection_only_requires_explicit_unmeasured_logs(self):
         log = LOOP.replace("gfx3d=465001 msel=465 mv=0", "gfx3d=0 msel=0 mv=4")
         with self.assertRaises(ValueError):
