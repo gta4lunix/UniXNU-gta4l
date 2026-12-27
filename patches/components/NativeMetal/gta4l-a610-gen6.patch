@@ -1662,7 +1662,7 @@ index 9ebe7e1..754c4e0 100644
          out_dwords[3] |= A6XX_TEX_MEMOBJ_3_TILE_ALL;
      }
 diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
-index daae07a..7121590 100644
+index daae07a..6727f45 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
 @@ -9,6 +9,9 @@
@@ -2428,12 +2428,12 @@ index daae07a..7121590 100644
 +                        std::memcpy(&p, batch_bytes + hdr.payload_offset + c.payload_offset, sizeof(p));
 +                        pipe_valid = true;
 +                        pipe_blend = p.blend_enable != 0u;
-+                        const auto reads_dst = [](uint32_t f) {
-+                            return f == 6u || f == 7u || f == 8u || f == 9u;
-+                        };
-+                        pipe_dst = pipe_blend &&
-+                                   (reads_dst(p.dst_rgb_factor) || reads_dst(p.dst_alpha_factor) ||
-+                                    p.rgb_blend_op >= 3u || p.alpha_blend_op >= 3u);
++                        // Any nonzero destination factor (including ONE_MINUS_SRC_ALPHA, 5) or a MIN/MAX op makes the
++                        // draw depend on the destination pixel; a blend with dst factor ZERO and ADD/SUB is a write-only
++                        // draw (opaque for the census).
++                        const bool reads_dst = p.dst_rgb_factor != 0u || p.dst_alpha_factor != 0u ||
++                                               p.rgb_blend_op >= 3u || p.alpha_blend_op >= 3u;
++                        pipe_dst = pipe_blend && reads_dst;
 +                        pipe_fbf = (p.fs_flags >> 8u) & 0xFFu;
 +                    } else {
 +                        pipe_valid = pipe_blend = pipe_dst = false;
@@ -18957,17 +18957,17 @@ index 4bbae3f..d13b0f0 100644
      /// Maps a BO CPU view (`IOConnectMapMemory64`) directly on a `Tunnel`-mode IOKit connection
      /// without requiring mutable access to the owning transport or holding `DeviceInner`.
 diff --git a/rust/harness-host/src/smoke_3d.rs b/rust/harness-host/src/smoke_3d.rs
-index 694a39a..de7bd54 100644
+index 694a39a..5c0e2cd 100644
 --- a/rust/harness-host/src/smoke_3d.rs
 +++ b/rust/harness-host/src/smoke_3d.rs
-@@ -1575,8 +1575,23 @@ pub fn build_sysmem_probe_batch(
+@@ -1575,8 +1575,24 @@ pub fn build_sysmem_probe_batch(
      use_vs_tri: bool,
      num_draws: u32,
  ) -> Result<Vec<u8>, String> {
 -    let width = 256u32;
 -    let height = 256u32;
 +    build_sysmem_probe_batch_sized(
-+        batch_id, as_gen, shader_tok, shader_va, rt_tok, rt_va, 256, 256, use_vs_tri, num_draws,
++        batch_id, as_gen, shader_tok, shader_va, rt_tok, rt_va, 256, 256, use_vs_tri, num_draws, false,
 +    )
 +}
 +
@@ -18982,11 +18982,29 @@ index 694a39a..de7bd54 100644
 +    height: u32,
 +    use_vs_tri: bool,
 +    num_draws: u32,
++    blend: bool,
 +) -> Result<Vec<u8>, String> {
      let reg = register_smoke_resources(
          as_gen, shader_tok, shader_va, rt_tok, rt_va, width, height, false,
      )?;
-@@ -1907,3 +1922,63 @@ mod tests {
+@@ -1604,7 +1620,15 @@ pub fn build_sysmem_probe_batch(
+     };
+     let fs_offs = [OFF_FS_RED, OFF_FS_GREEN, OFF_FS_YELLOW];
+     for d in 0..num_draws {
+-        let pso = make_smoke_pso(shader_tok, vs_off, vs_out, fs_offs[(d as usize) % 3]);
++        let mut pso = make_smoke_pso(shader_tok, vs_off, vs_out, fs_offs[(d as usize) % 3]);
++        if blend {
++            // Premultiplied alpha (ONE / ONE_MINUS_SRC_ALPHA), as in the compositor's full-panel blend.
++            pso.blend_enable = true;
++            pso.src_rgb_factor = BlendFactor::One;
++            pso.dst_rgb_factor = BlendFactor::OneMinusSrcAlpha;
++            pso.src_alpha_factor = BlendFactor::One;
++            pso.dst_alpha_factor = BlendFactor::OneMinusSrcAlpha;
++        }
+         plan.bind_render_pipeline(pso)
+             .map_err(|e| format!("bind_render_pipeline: {e:?}"))?;
+         plan.set_viewport_and_scissor(
+@@ -1907,3 +1931,84 @@ mod tests {
          let _ = std::fs::remove_dir_all(&td);
      }
  }
@@ -19028,7 +19046,7 @@ index 694a39a..de7bd54 100644
 +
 +        // Full-panel pass census: 1200x2000, 6 draws, scissor full target, 1 linear BGRA8 target.
 +        let full = build_sysmem_probe_batch_sized(
-+            18, 1, shader_tok, 0x1_0010_0000u64, rt_tok, 0x1_0020_0000u64, 1200, 2000, false, 6,
++            18, 1, shader_tok, 0x1_0010_0000u64, rt_tok, 0x1_0020_0000u64, 1200, 2000, false, 6, false,
 +        )
 +        .unwrap();
 +        unsafe { nm_pm4_a610_work_arm(1) };
@@ -19043,11 +19061,32 @@ index 694a39a..de7bd54 100644
 +        assert_eq!(c[4], 1); // full_main_passes
 +        assert_eq!(c[5], 0); // full_small_passes
 +        assert_eq!(c[6], 6); // full_main_draws
++        assert_eq!(c[8], 6); // large_opaque_draws
++        assert_eq!(c[9], 0); // large_blend_draws
++        assert_eq!(c[12], 6); // full_sc_opaque_draws
++        assert_eq!(c[13], 0); // full_sc_blend_draws
 +        // target_layout linear (index 0), target_format bgra8 (index 0), area 2400 kpx.
 +        assert_eq!(c[19], 1);
 +        assert_eq!(c[23], 1);
 +        assert_eq!(c[31], 2400);
-+        assert_eq!(c[32], 0);
++        assert_eq!(c[32], 0); // blend_area_kpx
++
++        // Premultiplied-alpha blend (ONE / ONE_MINUS_SRC_ALPHA) counts as blended, not opaque.
++        let blended = build_sysmem_probe_batch_sized(
++            19, 1, shader_tok, 0x1_0010_0000u64, rt_tok, 0x1_0020_0000u64, 1200, 2000, false, 6, true,
++        )
++        .unwrap();
++        unsafe { nm_pm4_a610_work_arm(1) };
++        emit_batch_to_ibs(&blended, 1, None).unwrap();
++        let mut c = [0u32; 64];
++        let valid = unsafe { nm_pm4_a610_work_take(c.as_mut_ptr()) };
++        unsafe { nm_pm4_a610_work_arm(0) };
++        assert_eq!(valid, 1);
++        assert_eq!(c[8], 0); // large_opaque_draws
++        assert_eq!(c[9], 6); // large_blend_draws
++        assert_eq!(c[12], 0); // full_sc_opaque_draws
++        assert_eq!(c[13], 6); // full_sc_blend_draws
++        assert_eq!(c[32], 6 * 2400); // blend_area_kpx
 +    }
 +}
 diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
