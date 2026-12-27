@@ -164,7 +164,7 @@ enum gta4l_wifi_status {
 #define GTA4L_WIFI_RPM_RES_ID_QUP 0u
 #define GTA4L_WIFI_RPM_RES_ID_IPA 0u
 #define GTA4L_WIFI_RPM_RES_ID_CE 0u
-#define GTA4L_WIFI_RPM_RATE_MAX 0x7fffffffu
+#define GTA4L_WIFI_RPM_RATE_MAX 2147483u /* Linux handoff: DIV_ROUND_UP(INT_MAX, 1000) kHz */
 #define GTA4L_WIFI_RPM_DDR_MAX_KHZ 1804800u
 #define GTA4L_WIFI_RPM_LDO_L8 8u
 #define GTA4L_WIFI_RPM_LDO_L16 16u

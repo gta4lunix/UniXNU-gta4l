@@ -106,7 +106,7 @@ def check_static():
             '#define GTA4L_WIFI_RPM_RES_QUP_CLK 0x00707571u',
             '#define GTA4L_WIFI_RPM_RES_IPA_CLK 0x00617069u',
             '#define GTA4L_WIFI_RPM_RES_CE_CLK 0x00006563u',
-            '#define GTA4L_WIFI_RPM_RATE_MAX 0x7fffffffu',
+            '#define GTA4L_WIFI_RPM_RATE_MAX 2147483u',
             '#define GTA4L_WIFI_RPM_DDR_MAX_KHZ 1804800u',
             '#define GTA4L_WIFI_WLFW_SERVICE 0x45u',
             '#define GTA4L_WIFI_SERVLOC_SERVICE 0x40u',
