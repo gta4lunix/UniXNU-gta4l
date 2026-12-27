@@ -3064,3 +3064,13 @@ python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu174/log.log" --test "74
 ```
 
 **Reading.** Interrupt-driven eMMC I/O works as designed with no polling fallback, but performance stayed inside run spread: FPS −0.89 (below noise), commit wall +0.28 ms, GPU job +0.35 ms. It is not a demonstrated win; keep `gta4l-emmc-irq=1` off by default. Next, gpu181 tests the corrected full RPM handoff (`gta4l-ddr-max=1`, all SM6115 RPM clocks voted active+sleep before scaling, BIMC 1804.8 MHz) at 745 MHz to verify DDR 1805 MHz and bus pinning without the gpu177 failure.
+
+#### gpu181, corrected RPM handoff reaches DDR 1805 MHz but HIMAX touch fails [H]
+
+The boot used source `a50ac1b` (kernel input `c00516b2`, patched `80ab21dc`), bundle a3d64, and gpu174's command line plus `gta4l-ddr-max=1` (payload `97c4a141`, BOOT `3ae735a3`, 1,012 effective argument bytes). All 18 gates passed, BOOT readback and protected checks matched; p69 changed from `92c18d43` to `810137ab`. The SM-T505N reached Apple USB at 189 s and returned to TWRP at 764 s. Generation 414 had 3,662 blocks, 4,663,521 bytes and zero missing or torn blocks (decoded log SHA-256 prefix `eb9e2c7ec0f80207`).
+
+All 20 handoff votes (11 active + 11 sleep, including qdss and all bus/MMAXI/QUP/IPA/CE1/BIMC clocks) and both scaling-enable votes returned `result=1`. `metal cpu` reported `ddr=1805MHz` at t=0, t=4 and t=40, PLL0 locked at 745 MHz (`gpu-dc` peak 46.7 °C, no thermal cap), and WiFi preload timing was normal (`modem.b22` read done 53.8 s, `w3-preload ok` 64.2 s, `pas-auth ok` 64.5 s), with no panic or boot slowdown.
+
+However, the HIMAX touch driver failed to initialize: `GTA4L-HIMAX: exit st=8 err=-2 id=002e1083 hid=0/0/0` (normal boots: `exit st=11 err=0 ... hid=1/0/0`). The touch script ran all 22 loops but got `frames=0` (`gfx3d=0 bimc_gpu=0 snoc=0 msel=0 mv=1`) except one loop-5 latch, because the injected gestures never reached a live touch/HID path; no compositor workload or FPS could be measured. Prime suspect: our handoff rate votes sent raw `INT_MAX` (2,147,483,647) for bus/QUP clocks, whereas Linux `clk_smd_rpm_prepare` converts `.rate = INT_MAX` Hz through `to_active_sleep()` and sends `DIV_ROUND_UP(INT_MAX, 1000) = 2,147,483 kHz`; the 1000x value can corrupt the QUP clock request even though RPM ACKs it.
+
+**Reading.** The full handoff fixed the panic and verified `ddr=1805MHz` with normal eMMC/WiFi timing. The HIMAX failure leaves FPS unmeasured; gpu182 will use the Linux-converted handoff rate 2,147,483 kHz for all RATE-key handoff clocks and retest at 745 MHz.
