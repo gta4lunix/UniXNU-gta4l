@@ -3322,3 +3322,55 @@ python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu191/log.log" --test "74
 ```
 
 **Reading.** The schema 2 diagnostic disturbance is −0.46 FPS, below the 1.5 FPS isolation threshold; GPU job and motion WS are within noise, commit wall is +0.10 ms, and the only missing median sample is Widgets FPS/WS in gpu190 loop 8 (zero measured gaps and zero kernel jobs, now handled without rejecting the loop). The pair preserves reliable fence/class accounting and narrows the candidate population to Widgets and Back, but it cannot prove an avoidable ≥2 ms per candidate frame or establish reuse eligibility because the durable log lacks the mid/reuse fields. Keep mandatory copyback, 745 MHz, native 1200×2000, DDR scaling off and UBWC opt-in; build the revised read-only diagnostic and repeat with a matched control before designing any optimization.
+
+
+#### gpu192, schema 3 intermediate-chain and reuse work census [H]
+
+The boot used board source `1e8d582` (kernel input `e0e1234d`, patched `98afce53`), bundle a3d70 (CDHash `db971fe1`, NativeMetal patch `7c79578d`, CI run 52120057278 macos-26 artifact) and addon `dc9f1d57` with the pinned trust cache (`1f32e3cb`), on gpu191's command line plus `gta4l-nm-work=1` (payload `87513d84`, BOOT `b8690fde`, first block `aa9fc38a`, 1,012 effective argument bytes; configured 718 B, `check_bootargs` 1,003 B with 20 B headroom). All 18 gates passed, BOOT readback and protected checks matched; p69 changed from `513cbf52` to `f7a6c885`. The SM-T505N left TWRP at 2 s, reached Apple USB at 187 s and returned to TWRP at 763 s. Generation 425 slot 1 had 4,094 blocks, 4,712,145 bytes and zero missing, torn or truncated blocks (raw log window SHA-256 prefix `cba167788abe42f9`, decoded log prefix `ca968c8f85075071`).
+
+HIMAX reached stage 11 (`exit st=11 err=0 id=002e1083 hid=1/0/0`), `NativeHidInput` started at 86.68 s and `IOHIDEventDriver` at 163.08 s. Loops 0–21 ran 39–158 active frames each (3,063 active latches; 1,376 phase-1 work frames, 9–83 per loop). Loops 8–21 measured 745 MHz with no thermal cap (peak `max-dc=529`, 52.9 °C), GPU fault, VM fault or rejection; all 24 `metal gpu` samples were `vmf0/0 rej0`. All 5,435 flips used exact fences with `back_reuse=0`, `gpu_timeouts=0`, `latch_timeouts=0` and `fails=0`; the bounded audit covered 1,280 frames (`black returns=0`, `tiles=0`, `peak=0`, `flip_frames=115`, `flip_tiles=388`, `same_surface=1`, `copybacks=1278`) and `fa=0/0/0` from loop 6 through loop 21. The `wk` lines reported `c2069 f0 s0 u49/292` and `c4718 f0 s0 u60/1926` (Note calls, zero failures/skips, mean/max tunnel time in µs).
+
+The census met its coverage and inventory gates: 1,376/1,376 phase-1 frames matched a valid Note (100%), 1,376/1,376 had a valid CP timeline slot (100%), and torn/missing/exhausted/stale/duplicate/conflict counters were all zero. Class miss sums equaled the motion stage totals in every loop (666 = 73 request + 1 queue + 583 fence + 9 armed + 0 unknown), gesture class miss sums matched the gesture-loop misses (Widgets 142, Back 197, Search 174, Home 153), and every loop emitted the durable mid/reuse/gcp lines (`gcp` CP counts sum to the matched frames in each loop). All overflow flags and independent causes (`ovfe`, `ovf16`, `ovf8`, `ovfcap`) were zero, confirming that the 32-bit blend-area sum removed the schema 2 saturation defect; the previously unusable blend-area means are now quantitative below.
+
+| Class (all loops) | Frames | Misses | CP timeline mean | Large area mean | Blend area mean | Candidate frames (misses) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1: one full-panel main pass | 85 | 27 | 7.749 ms | 2,400 kpx | 25,910 kpx | 0 |
+| 2: extra full-panel pass(es) | 811 | 340 | 12.071 ms | 11,794 kpx | 103,053 kpx | 0 |
+| 4: extra full-panel and mid passes | 480 | 299 | 19.598 ms | 13,507 kpx | 94,133 kpx | 167 (74) |
+| 4 candidate | 167 | 74 | 19.334 ms | — | — | 167 |
+| 4 remaining | 313 | 225 | 19.739 ms | — | — | 0 |
+
+Loops 8–21 repeat the picture: 963/963 matched and valid-CP, classes 1/2/4 have 83/560/320 frames, 26/206/174 misses, CP means 7.934/11.662/19.284 ms, blend-area means 26,534/100,856/94,029 kpx; C4 candidate frames (106) average 18.983 ms vs 19.432 ms for remaining C4 (214 frames). Candidate frames occur only in Widgets (43 frames, 11 misses, CP mean 22.326 ms vs 19.313 ms for remaining Widgets frames) and Back (124 frames, 63 misses, 18.297 vs 14.957 ms), none in Search or Home; these whole-gesture means mix lighter classes, so the same-class C4 comparison is the relevant one.
+
+Schema 3 also produced its first durable intermediate-pass inventory: 985 mid passes and 2,522 mid-pass draws over 981 distinct mid targets (4 repeated target writes), zero unresolved targets, 985 graphics-sampled mid targets and zero compute-sampled targets; the maximal target was 972×1615 and most loops report a 487×807 maximum, while every candidate names a 483×803 source consumed by a 1200×2000 full-panel blend (candidate area 400,800 kpx total). All 985 mid targets were classified external (`mid_external=985`, `mid_private=0`, target actions include load-load, load-clear and store-store); the aggregate mid flag set (`f1cb`) contains load-load, load-clear, store-store, external, consumed-full-blend, consumed-other, sampled-gfx, chain, cand-strict and cand-ambig. Candidate counting is still a conservative command-order proxy rather than proof of sampling by a draw: the batch has 167 candidate passes, 167 strict candidate blend draws and 167 ambiguous blend draws.
+
+Shadow pass-reuse eligibility was rejected before any check: `reuse chk=0`, `hit=0`, zero hit draws/kpx/mid/full passes, with 13,969 external-target rejects and 10,901 load-action rejects (0 body, 0 untracked rejects). No compositor pass reached a reusable state under the existing fail-closed rules, and the external-target reject dominates because the mid targets are shared/scanout surfaces. Copy-back ordering was 615 forward (614 adjacent, 1 intervening) / 761 reverse / 0 same / 0 invalid; the 158/21/436 gap buckets (0–100/101–500/>500 µs) had 135/15/358 misses, and the forward-gap settlement subset was 154 frames/132 misses (0.857) vs 461/376 (0.816) for the rest (software copy-back pending at 1,376 swaps, hardware incomplete at 862).
+
+**Reading.** Schema 3 fixed the schema 2 overflow defect and made the intermediate-chain and reuse question answerable: the compositor has many external mid targets and 167 strict full-panel blend candidates, but candidate frames do not carry a ≥2 ms/frame penalty (within class 4 they average 0.405 ms *less* CP time than remaining C4 frames), and shadow pass reuse has zero eligible passes or hits under the current safe rules. This run therefore does not justify implementing pass reuse or any rendering change; keep mandatory copyback, 745 MHz default, native 1200×2000, DDR scaling off and UBWC opt-in.
+
+#### gpu193, schema 3 control [H]
+
+The control boot used the same board source `1e8d582`, kernel `98afce53`, bundle a3d70 and addon `dc9f1d57`, with gpu192's command line without `gta4l-nm-work=1` (payload `e35f08ec`, BOOT `84d34a76`, first block `e8f17486`, 996 effective argument bytes; configured 702 B, `check_bootargs` 987 B with 36 B headroom). All 18 gates passed, BOOT readback and protected checks matched; p69 changed from `f7a6c885` to `e77363dc`. The SM-T505N left TWRP at 2 s, reached Apple USB at 188 s and returned to TWRP at 767 s. Generation 426 slot 0 had 3,817 blocks, 4,713,026 bytes and zero missing, torn or truncated blocks (raw log window SHA-256 prefix `47e261fcab4e2a2e`, decoded log prefix `017a9bf645d65aec`).
+
+HIMAX reached stage 11, `NativeHidInput` started at 86.73 s and `IOHIDEventDriver` at 159.58 s. Loops 0–21 ran 31–160 active frames each (3,077 active latches). Loops 8–21 measured 745 MHz with no thermal cap (peak `max-dc=560`, 56.0 °C), GPU fault, VM fault or rejection; all 25 `metal gpu` samples were `vmf0/0 rej0`. All 5,483 flips used exact fences with `back_reuse=0`, `gpu_timeouts=0`, `latch_timeouts=0` and `fails=0`; the bounded audit covered 1,280 frames (`black returns=0`, `tiles=0`, `peak=0`, `flip_frames=96`, `flip_tiles=344`, `same_surface=2`, `copybacks=1278`) and `fa=0/0/0` from loop 7 through loop 21 (loop 6 carried six frames across the audit boundary). The log has zero `touch work` lines and two `wk c0 f0 s0 u0/0` reports, confirming zero Note calls.
+
+| Loops 8–21 | gpu193 control | gpu192 census | Δ (gpu192 − control) |
+| --- | ---: | ---: | ---: |
+| Swipe rate | 40.75 FPS | 41.31 FPS | +0.57 FPS |
+| One-refresh share | 60.47% | 60.16% | −0.31 pp |
+| Flip gap over 34 ms | 7.30% | 7.41% | +0.11 pp |
+| Flip gap p95 | 36.37 ms | 35.28 ms | −1.09 ms |
+| Compositor GPU job | 11.361 ms | 11.037 ms | −0.324 ms |
+| Motion WS job | 14.433 ms | 14.117 ms | −0.315 ms |
+| Input p95 | 240.47 ms | 235.89 ms | −4.57 ms |
+| Commit wall / pre-handoff mean | 6.364 / 6.293 ms | 6.838 / 6.748 ms | +0.474 / +0.455 ms |
+| Missed refreshes on GPU fence | 367 | 362 | −5 |
+| Missed request / queue / armed | 25 / 1 / 6 | 37 / 0 / 7 | +12 / −1 / +1 |
+
+Replay:
+
+```sh
+python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu193/log.log" --test "745:$LOGS/gpu192/log.log"
+```
+
+**Reading.** The schema 3 diagnostic disturbance is +0.57 FPS (below the 1.5 FPS isolation threshold), with GPU job, motion WS and input latency lower within noise and commit wall +0.47 ms higher (this pair's run-to-run spread is larger than gpu190/gpu191's +0.10 ms, so treat the CPU-side cost as unresolved rather than a proven regression). The control confirms the zero-Note path and clean hardware gates. The pair establishes that schema 3 reads reliably and that neither pass reuse nor the observed 483×803 blend candidates show an avoidable ≥2 ms/frame cost; keep the rendering defaults unchanged.
