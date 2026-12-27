@@ -25655,7 +25655,7 @@ index 0000000..d5c7340
 +    }
 +}
 diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
-index 662199a..31a84a9 100644
+index 662199a..38e331e 100644
 --- a/rust/native-metal-v2-ffi/src/lib.rs
 +++ b/rust/native-metal-v2-ffi/src/lib.rs
 @@ -214,6 +214,91 @@ struct NmPm4SegmentedResult {
@@ -32685,7 +32685,7 @@ index 662199a..31a84a9 100644
 +        let work_submit_dur_us = work_submit_t0
 +            .elapsed()
 +            .as_micros()
-+            .min(u64::from(u32::MAX)) as u32;
++            .min(u128::from(u32::MAX)) as u32;
 +        // gta4l-nm-work=1: one Note (kind 1 pass, 30 words) per real render-server submission, after the kernel fence
 +        // exists and never on the empty-batch fence-reuse paths above or a failed submit. Diagnostic only.
 +        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
@@ -32711,7 +32711,7 @@ index 662199a..31a84a9 100644
 +                    &words,
 +                )
 +                .is_ok();
-+                let us = t0.elapsed().as_micros().min(u64::from(u32::MAX)) as u64;
++                let us = t0.elapsed().as_micros().min(u128::from(u32::MAX)) as u64;
 +                work_note_record(ok, us);
 +            } else {
 +                WORK_NOTE_SKIPPED.fetch_add(1, Ordering::Relaxed);
