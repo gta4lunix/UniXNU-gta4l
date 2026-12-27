@@ -227,6 +227,94 @@ int main(void)
     CHECK(gta4l_work_timeline_ok(0xfffffffeu, 7u, 7u, 7u, 2u, 2u, 1u, 2u, 31u, 1000u, 1920u + 1000u, &us));
     CHECK(!gta4l_work_timeline_ok(0xfffffffeu, 7u, 7u, 7u, 2u, 2u, 0xfffffffeu + 64u, 0xfffffffeu + 64u, 31u, 1000u, 2920u, &us));
 
+    // gpu194 schema 4 (GWP4) shares the pass Note ring with schema 3: a newer GWP4 row with the
+    // same fence is skipped by the schema 3 lookup (never counted torn or shadowing GWK3).
+    memset(ring, 0, sizeof ring);
+    pack(w, 21u, 0x80u);
+    row[0] = GTA4L_WORK_WORDS; row[1] = 1234u;
+    memcpy(&row[2], w, sizeof w);
+    memcpy(&ring[0], row, sizeof row);
+    uint32_t p4[GTA4L_WORK2_WORDS];
+    memset(p4, 0, sizeof p4);
+    p4[0] = GTA4L_WORK2_MAGIC;
+    p4[1] = 5u;
+    p4[2] = 0x80u;
+    p4[3] = 0u;
+    p4[4] = (1u << 12) | (1u << 6) | (1u << 7) | (1u << 8) | (1u << 9) | (1u << 10) |
+            (1u << 11) | (4u << 16) | (1u << 3) | 1u;
+    p4[5] = 2u | (2u << 16);
+    p4[6] = 10200u;
+    p4[7] = 10000u;
+    p4[8] = 10000u;
+    p4[9] = 0u;
+    p4[10] = 200u;
+    p4[11] = 10000u;
+    p4[12] = 1200u | (2000u << 16);
+    p4[13] = 0x300u | (80u << 16);
+    p4[14] = 1u | (80u << 1) | (1u << 13);
+    p4[15] = 28u | (100u << 16) | (1u << 24);
+    p4[16] = 2200u;
+    p4[17] = 6400u;
+    p4[18] = 1400u;
+    p4[19] = 1u | (1u << 1) | (0u << 5) | (1u << 12);
+    p4[20] = 1u | (1u << 1) | (5u << 5) | (1u << 12) | (5u << 16);
+    p4[21] = 32u | (32u << 16);
+    p4[22] = 1184u | (1984u << 16);
+    p4[23] = 0u;
+    p4[24] = 0u;
+    p4[25] = 483u | (803u << 16);
+    p4[26] = 1u | (80u << 1) | (1u << 12);
+    p4[27] = 0x12345678u;
+    p4[28] = 0xabcdu | (1u << 16) | (2u << 24);
+    p4[29] = gta4l_work2_checksum(p4);
+    row[0] = GTA4L_WORK2_WORDS;
+    memcpy(&row[2], p4, sizeof p4);
+    memcpy(&ring[row_words], row, sizeof row);
+    torn = dup = conf = 0u;
+    CHECK(gta4l_work_scan_rows(ring, 2u, 256u, 0x80u, &r, &torn, &dup, &conf) == 0 && r.seq == 21u);
+    CHECK(torn == 0u && dup == 0u && conf == 0u);
+
+    // GWP4 record decode, guards, checksum and geometry/bbox helpers.
+    struct gta4l_work2_record w2;
+    CHECK(gta4l_work2_row_decode(row, &w2) == 0 && w2.valid == 1u);
+    CHECK(w2.sample_seq == 5u && w2.fence == 0x80ull);
+    CHECK(w2.pattern == 1u && w2.sample_mode == 1u && w2.class_id == 4u);
+    CHECK((w2.meta & GTA4L_WORK2_META_DETAIL_VALID) != 0u &&
+          (w2.meta & GTA4L_WORK2_META_GEOM0) != 0u && (w2.meta & GTA4L_WORK2_META_GEOM1) != 0u &&
+          (w2.meta & GTA4L_WORK2_META_TARGET_ATTR) != 0u && (w2.meta & GTA4L_WORK2_META_TEX0_ATTR) != 0u &&
+          (w2.meta & GTA4L_WORK2_META_SAMPLER0) != 0u && (w2.meta & GTA4L_WORK2_META_TIMING_OK) != 0u &&
+          (w2.meta & GTA4L_WORK2_META_CENSUS_OVF) == 0u);
+    CHECK(w2.total_passes == 2u && w2.timed_passes == 2u);
+    CHECK(w2.body_us == 10200u && w2.timed_pass_us == 10000u && w2.full_us == 10000u && w2.mid_us == 0u);
+    CHECK(w2.tail_us == 200u && w2.slow_us == 10000u);
+    CHECK(w2.target_w == 1200u && w2.target_h == 2000u && w2.slow_flags == 0x300u && w2.slow_fmt == 80u);
+    CHECK((w2.target_attr & GTA4L_WORK2_ATTR_RESOLVED) != 0u &&
+          (w2.target_attr & GTA4L_WORK2_ATTR_SCANOUT_CAP) != 0u);
+    CHECK(w2.slow_draws == 28u && w2.slow_scissor == 100u && w2.slow_mrt == 1u);
+    CHECK(w2.d0_us == 2200u && w2.d1_us == 6400u && w2.pair_tail_us == 1400u);
+    CHECK(w2.bbox0[0] == 32u && w2.bbox0[1] == 32u && w2.bbox0[2] == 1184u && w2.bbox0[3] == 1984u);
+    CHECK(gta4l_work2_bbox_kpx(w2.bbox0) == 2249u);
+    CHECK(gta4l_work2_bbox_kpx(w2.bbox1) == 0u);
+    CHECK(w2.tex0_w == 483u && w2.tex0_h == 803u && (w2.tex0_attr & GTA4L_WORK2_ATTR_EXT_SHARED) != 0u);
+    CHECK(w2.sampler0 == 0x12345678u && w2.shader_hash == 0xabcdu);
+    CHECK(w2.tex_count == 1u && w2.tex_more == 2u);
+    // Every word is covered by checksum/guards.
+    for (unsigned i = 0; i < GTA4L_WORK2_WORDS; ++i) {
+        uint32_t b4w[GTA4L_WORK2_WORDS];
+        memcpy(b4w, p4, sizeof b4w);
+        b4w[i] ^= 1u;
+        CHECK(gta4l_work2_decode(b4w, 0x80u, &w2) != 0);
+        CHECK(gta4l_work2_decode(b4w, 0u, &w2) != 0);
+    }
+    CHECK(gta4l_work2_row_decode(row, &w2) == 0);
+    row[0] = 29u;
+    CHECK(gta4l_work2_row_decode(row, &w2) != 0);
+    row[0] = GTA4L_WORK2_WORDS;
+    CHECK(gta4l_work2_decode(p4, 0x81u, &w2) != 0);
+    CHECK(gta4l_work2_decode(p4, 0u, &w2) == 0);
+    CHECK(gta4l_work2_bbox_kpx((uint32_t[4]){0, 0, 1200, 2000}) == 2400u);
+    CHECK(gta4l_work2_bbox_kpx((uint32_t[4]){10, 10, 10, 20}) == 0u);
+
     if (failures) return 1;
     printf("PASS gta4l gpu work (%d checks)\n", checks);
     return 0;

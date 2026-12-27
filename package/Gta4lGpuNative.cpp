@@ -873,6 +873,53 @@ volatile uint32_t gWorkCopySubFrames, gWorkCopySubMiss, gWorkCopySubAdjFrames, g
 volatile uint32_t gWorkCopySwPend, gWorkCopyHwInc;
 volatile uint32_t gWorkCopyOrder[5], gWorkCopyOrderMiss[5], gWorkCopyInv[6];
 volatile uint32_t gWorkLastMatchedSeq, gWorkSeqEpoch;
+// gta4l-nm-work=2 (gpu194): fence-correlated pass-profile sample join state. Bounded tables: 128 latch records
+// awaiting an asynchronous profile Note and 32 sampled Notes awaiting their latch. No rendering effect.
+#define GTA4L_WORK2_LATCH_MAX 128u
+#define GTA4L_WORK2_SAMPLE_MAX 32u
+#define GTA4L_WORK2_TTL 4u
+struct Work2Latch {
+    uint64_t fence;
+    uint32_t valid, loop, gesture, pattern, class_id, interval_us, missed, cp_us;
+    uint32_t copy_cat, copy_gap, copy_blocked, arm_wait_us, latch_us, gen, seq;
+};
+struct Work2SampleWait {
+    uint32_t valid, gen;
+    struct gta4l_work2_record rec;
+};
+struct Work2LoopStats {
+    uint32_t samples, samples_seen, late_samples, detail, geom0, geom1, target_known, tex_known, sampler_known;
+    uint32_t timing_bad, census_ovf, pattern_mismatch, blend0_en, blend1_en;
+    uint32_t blend0_premul, blend1_premul;
+    uint32_t pat_samples[5], pat_detail[5], pat_geom0[5], pat_geom1[5], pat_target_known[5], pat_tex_known[5];
+    uint32_t pat_tgt_cls[5][4], pat_tex_cls[5][4];
+    uint32_t pat_tgt_wmax[5], pat_tgt_hmax[5], pat_tgt_fmt[5], pat_tgt_fmt_alt[5];
+    uint32_t pat_tgt_lay[5], pat_tgt_lay_alt[5], pat_tgt_ls[5][4];
+    uint32_t pat_tex_wmax[5], pat_tex_hmax[5], pat_tex_fmt[5], pat_tex_fmt_alt[5];
+    uint32_t pat_tex_lay[5], pat_tex_lay_alt[5];
+    uint32_t pat_sampler_lin[5], pat_sampler_near[5], pat_shader[5], pat_shader_alt[5];
+    uint32_t pat_blend0_en[5], pat_blend1_en[5], pat_blend0_premul[5], pat_blend1_premul[5];
+    uint32_t mode_samples[4];
+    uint64_t mode_body[4];
+    uint32_t gest_samples[5], gest_samp_n[5];
+    uint64_t gest_body[5], gest_samp_us[5];
+    uint64_t body_us, timed_us, full_us, mid_us, tail_us, slow_us, d0_us, d1_us, pair_tail_us;
+    uint64_t pat_body[5], pat_timed[5], pat_full[5], pat_mid[5], pat_tail[5], pat_slow[5];
+    uint64_t pat_d0[5], pat_d1[5], pat_pair_tail[5], pat_bbox0[5], pat_bbox1[5], pat_tgt_kpx[5];
+    uint64_t cp_all_n[5], cp_all_us[5], cp_samp_n[5], cp_samp_us[5];
+};
+struct Work2LateEntry {
+    uint32_t valid, origin, samples, detail, gest, pat, mode;
+    uint64_t body_us, cp_us, d0_us, d1_us;
+};
+static Work2Latch gWork2Latches[GTA4L_WORK2_LATCH_MAX];
+static Work2SampleWait gWork2Wait[GTA4L_WORK2_SAMPLE_MAX];
+static Work2LoopStats gWork2Cur, gWork2LogCopy;
+static Work2LateEntry gWork2Late[8], gWork2LogLate[8];
+static IOSimpleLock *gWork2Lock;
+static uint32_t gWork2ScanTotal, gWork2LastSeq, gWork2Gen, gWork2LoopNow;
+static uint32_t gWork2Init, gWork2DropLatch, gWork2DropSample, gWork2Torn, gWork2Dup, gWork2Stale, gWork2ExpiredLatch, gWork2ExpiredSample, gWork2LateLogs;
+static uint32_t gWork2RetryRow, gWork2RetryN, gWork2LatchSeq, gWork2EvictLatch, gWork2Epoch, gWork2Pid;
 volatile uint64_t gActiveLatchVsyncPrev, gActiveLatchUsPrev;
 volatile int32_t gActiveLastSlot = -1;
 volatile uint64_t gTouchLastEventUs, gGestureFirstDownUs;
@@ -1872,7 +1919,8 @@ void presentOpen()
 {
     Present &p = gPresent;
     PE_parse_boot_argn("gta4l-nm-work", &gWork, sizeof gWork);
-    if (gWork != 1) gWork = 0;
+    if (gWork != 1 && gWork != 2) gWork = 0;
+    if (!gWork2Lock) gWork2Lock = IOSimpleLockAlloc();
     PE_parse_boot_argn("gta4l-fb-gpu", &gFbGpu, sizeof gFbGpu);
     PE_parse_boot_argn("gta4l-fb-gpu-timeout-us", &gFbGpuTimeoutUs, sizeof gFbGpuTimeoutUs);
     PE_parse_boot_argn("gta4l-fb-gpu-async", &gFbGpuAsync, sizeof gFbGpuAsync);
@@ -2768,6 +2816,9 @@ struct FlipAsync {
     uint32_t copyEpoch;
     bool copyPendingSw, copyHwIncomplete;
     uint32_t workValid, workClass, workSeqKind;
+    uint32_t workPattern;        // gpu194: pattern class 0 remaining / 1 pair / 2 single blend / 3 mid chain
+    uint64_t workCpUs;           // gpu194: CP timeline duration (us)
+    uint8_t workCpOk;            // gpu194: strict CP timeline slot valid
     uint8_t workCopyGapBucket;   // 0..2 valid CP gap bucket, 3 invalid
     uint8_t workCandidate;       // Note is a full-panel blend consuming a mid target
     uint8_t workCopyCat;         // 0 no copy / 1 forward / 2 reverse / 3 same / 4 invalid
@@ -2877,6 +2928,444 @@ static void workResetLoop()
     for (unsigned b = 0; b < 6u; ++b) gWorkCopyInv[b] = 0;
     gWorkCopySubFrames = 0; gWorkCopySubMiss = 0; gWorkCopySubAdjFrames = 0; gWorkCopySubAdjMiss = 0;
     gWorkCopySwPend = 0; gWorkCopyHwInc = 0;
+}
+// gta4l-nm-work=2 (gpu194): pattern classification shared with NativeMetal's GWP4 packer.
+static uint32_t work2Pattern(const struct gta4l_work_record *wr)
+{
+    if (!wr) return 0u;
+    if ((wr->features & GTA4L_WORK_F_PAIR) != 0u) return 1u;
+    if (wr->mid_passes != 0u && (wr->mid_flags & GTA4L_WORK_MID_F_CHAIN) != 0u) return 3u;
+    if ((wr->full_main_passes + wr->full_small_passes) == 1u && wr->large_blend_draws != 0u) return 2u;
+    return 0u;
+}
+static uint32_t work2TargetClass(uint32_t attr)
+{
+    if ((attr & GTA4L_WORK2_ATTR_RESOLVED) == 0u) return 3u;
+    if ((attr & (GTA4L_WORK2_ATTR_EXT_KIND | GTA4L_WORK2_ATTR_EXT_SHARED | GTA4L_WORK2_ATTR_HOST_IMPORT)) != 0u) return 2u;
+    if ((attr & GTA4L_WORK2_ATTR_SCANOUT_CAP) != 0u) return 1u;
+    return 0u;
+}
+static bool work2BlendPremul(uint32_t bw)
+{
+    return (bw & 1u) != 0u && ((bw >> 1) & 0xFu) == 1u && ((bw >> 5) & 0xFu) == 5u;
+}
+static void work2FirstAlt(uint32_t *first, uint32_t *alt, uint32_t v)
+{
+    if (!*first) *first = v;
+    else if (*first != v) *alt = *alt + 1u;
+}
+
+static void work2Lock(void) { if (gWork2Lock) IOSimpleLockLock(gWork2Lock); }
+static void work2Unlock(void) { if (gWork2Lock) IOSimpleLockUnlock(gWork2Lock); }
+static void work2JoinLocked(const struct gta4l_work2_record *rec, const Work2Latch *la)
+{
+    Work2LoopStats &s = gWork2Cur;
+    const uint32_t pat = rec->pattern < 5u ? rec->pattern : 0u;
+    const uint32_t mode = rec->sample_mode < 4u ? rec->sample_mode : 0u;
+    const uint32_t gest = la->gesture < 5u ? la->gesture : 0u;
+    if (la->loop != gWork2LoopNow) {
+        s.late_samples = s.late_samples + 1u;
+        gWork2LateLogs = gWork2LateLogs + 1u;
+        Work2LateEntry *le = nullptr;
+        for (unsigned i = 0; i < 8u; ++i) {
+            if (gWork2Late[i].valid && gWork2Late[i].origin == la->loop) {le = &gWork2Late[i]; break;}
+        }
+        if (!le) for (unsigned i = 0; i < 8u; ++i) {
+            if (!gWork2Late[i].valid) {
+                le = &gWork2Late[i];
+                le->valid = 1u;
+                le->origin = la->loop;
+                le->samples = 0u; le->detail = 0u;
+                le->body_us = 0ull; le->cp_us = 0ull; le->d0_us = 0ull; le->d1_us = 0ull;
+                break;
+            }
+        }
+        if (le) {
+            le->samples = le->samples + 1u;
+            le->gest = gest; le->pat = pat; le->mode = mode;
+            if (rec->flags & GTA4L_WORK2_META_DETAIL_VALID) le->detail = le->detail + 1u;
+            le->body_us += rec->body_us;
+            le->cp_us += la->cp_us;
+            le->d0_us += rec->d0_us;
+            le->d1_us += rec->d1_us;
+        }
+        return;
+    }
+    s.samples = s.samples + 1u;
+    s.pat_samples[pat] = s.pat_samples[pat] + 1u;
+    s.mode_samples[mode] = s.mode_samples[mode] + 1u;
+    s.gest_samples[gest] = s.gest_samples[gest] + 1u;
+    s.mode_body[mode] = s.mode_body[mode] + rec->body_us;
+    s.gest_body[gest] = s.gest_body[gest] + rec->body_us;
+    s.body_us += rec->body_us;
+    s.timed_us += rec->timed_pass_us;
+    s.full_us += rec->full_us;
+    s.mid_us += rec->mid_us;
+    s.tail_us += rec->tail_us;
+    s.slow_us += rec->slow_us;
+    s.d0_us += rec->d0_us;
+    s.d1_us += rec->d1_us;
+    s.pair_tail_us += rec->pair_tail_us;
+    s.pat_body[pat] += rec->body_us;
+    s.pat_timed[pat] += rec->timed_pass_us;
+    s.pat_full[pat] += rec->full_us;
+    s.pat_mid[pat] += rec->mid_us;
+    s.pat_tail[pat] += rec->tail_us;
+    s.pat_slow[pat] += rec->slow_us;
+    s.pat_d0[pat] += rec->d0_us;
+    s.pat_d1[pat] += rec->d1_us;
+    s.pat_pair_tail[pat] += rec->pair_tail_us;
+    s.pat_bbox0[pat] += gta4l_work2_bbox_kpx(rec->bbox0);
+    s.pat_bbox1[pat] += gta4l_work2_bbox_kpx(rec->bbox1);
+    s.cp_samp_n[pat] = s.cp_samp_n[pat] + 1u;
+    s.cp_samp_us[pat] = s.cp_samp_us[pat] + la->cp_us;
+    s.gest_samp_n[gest] = s.gest_samp_n[gest] + 1u;
+    s.gest_samp_us[gest] = s.gest_samp_us[gest] + la->cp_us;
+    if (rec->flags & GTA4L_WORK2_META_DETAIL_VALID) {
+        s.detail = s.detail + 1u;
+        s.pat_detail[pat] = s.pat_detail[pat] + 1u;
+    }
+    if (rec->flags & GTA4L_WORK2_META_GEOM0) {
+        s.geom0 = s.geom0 + 1u;
+        s.pat_geom0[pat] = s.pat_geom0[pat] + 1u;
+    }
+    if (rec->flags & GTA4L_WORK2_META_GEOM1) {
+        s.geom1 = s.geom1 + 1u;
+        s.pat_geom1[pat] = s.pat_geom1[pat] + 1u;
+    }
+    if (rec->slow_flags & (1u << 8)) s.pat_tgt_ls[pat][0] = s.pat_tgt_ls[pat][0] + 1u;
+    if (rec->slow_flags & (1u << 9)) s.pat_tgt_ls[pat][1] = s.pat_tgt_ls[pat][1] + 1u;
+    if (rec->slow_flags & (1u << 3)) s.pat_tgt_ls[pat][2] = s.pat_tgt_ls[pat][2] + 1u;
+    if (rec->slow_flags & (1u << 4)) s.pat_tgt_ls[pat][3] = s.pat_tgt_ls[pat][3] + 1u;
+    if ((rec->flags & GTA4L_WORK2_META_TARGET_ATTR) != 0u) {
+        const uint32_t tcls = work2TargetClass(rec->target_attr);
+        const bool first = s.pat_target_known[pat] == 0u;
+        s.target_known = s.target_known + 1u;
+        s.pat_target_known[pat] = s.pat_target_known[pat] + 1u;
+        s.pat_tgt_cls[pat][tcls] = s.pat_tgt_cls[pat][tcls] + 1u;
+        if (rec->target_w > s.pat_tgt_wmax[pat]) s.pat_tgt_wmax[pat] = rec->target_w;
+        if (rec->target_h > s.pat_tgt_hmax[pat]) s.pat_tgt_hmax[pat] = rec->target_h;
+        if (rec->target_w && rec->target_h)
+            s.pat_tgt_kpx[pat] += (uint64_t(rec->target_w) * rec->target_h + 999ull) / 1000ull;
+        if (first) s.pat_tgt_fmt[pat] = rec->slow_fmt;
+        else if (s.pat_tgt_fmt[pat] != rec->slow_fmt) s.pat_tgt_fmt_alt[pat] = s.pat_tgt_fmt_alt[pat] + 1u;
+        const uint32_t tlay = (rec->target_attr >> 9) & 3u;
+        if (first) s.pat_tgt_lay[pat] = tlay;
+        else if (s.pat_tgt_lay[pat] != tlay) s.pat_tgt_lay_alt[pat] = s.pat_tgt_lay_alt[pat] + 1u;
+    } else {
+        s.pat_tgt_cls[pat][3] = s.pat_tgt_cls[pat][3] + 1u;
+    }
+    if ((rec->flags & GTA4L_WORK2_META_TEX0_ATTR) != 0u) {
+        const uint32_t xcls = work2TargetClass(rec->tex0_attr);
+        const bool first = s.pat_tex_known[pat] == 0u;
+        s.tex_known = s.tex_known + 1u;
+        s.pat_tex_known[pat] = s.pat_tex_known[pat] + 1u;
+        s.pat_tex_cls[pat][xcls] = s.pat_tex_cls[pat][xcls] + 1u;
+        if (rec->tex0_w > s.pat_tex_wmax[pat]) s.pat_tex_wmax[pat] = rec->tex0_w;
+        if (rec->tex0_h > s.pat_tex_hmax[pat]) s.pat_tex_hmax[pat] = rec->tex0_h;
+        const uint32_t xfmt = (rec->tex0_attr >> 1) & 0xFFu;
+        const uint32_t xlay = (rec->tex0_attr >> 9) & 3u;
+        if (first) { s.pat_tex_fmt[pat] = xfmt; s.pat_tex_lay[pat] = xlay; }
+        else {
+            if (s.pat_tex_fmt[pat] != xfmt) s.pat_tex_fmt_alt[pat] = s.pat_tex_fmt_alt[pat] + 1u;
+            if (s.pat_tex_lay[pat] != xlay) s.pat_tex_lay_alt[pat] = s.pat_tex_lay_alt[pat] + 1u;
+        }
+    }
+    if ((rec->flags & GTA4L_WORK2_META_SAMPLER0) != 0u) {
+        s.sampler_known = s.sampler_known + 1u;
+        const uint32_t mag = (rec->sampler0 >> 1) & 3u, min = (rec->sampler0 >> 3) & 3u;
+        if (mag || min) s.pat_sampler_lin[pat] = s.pat_sampler_lin[pat] + 1u;
+        else s.pat_sampler_near[pat] = s.pat_sampler_near[pat] + 1u;
+    }
+    if (rec->shader_hash) work2FirstAlt(&s.pat_shader[pat], &s.pat_shader_alt[pat], rec->shader_hash);
+    if ((rec->flags & GTA4L_WORK2_META_TIMING_OK) == 0u) s.timing_bad = s.timing_bad + 1u;
+    if ((rec->flags & GTA4L_WORK2_META_CENSUS_OVF) != 0u) s.census_ovf = s.census_ovf + 1u;
+    if (rec->pattern != la->pattern) s.pattern_mismatch = s.pattern_mismatch + 1u;
+    if ((rec->blend0 & 1u) != 0u) {
+        s.blend0_en = s.blend0_en + 1u;
+        s.pat_blend0_en[pat] = s.pat_blend0_en[pat] + 1u;
+    }
+    if ((rec->blend1 & 1u) != 0u) {
+        s.blend1_en = s.blend1_en + 1u;
+        s.pat_blend1_en[pat] = s.pat_blend1_en[pat] + 1u;
+    }
+    if (work2BlendPremul(rec->blend0)) {
+        s.blend0_premul = s.blend0_premul + 1u;
+        s.pat_blend0_premul[pat] = s.pat_blend0_premul[pat] + 1u;
+    }
+    if (work2BlendPremul(rec->blend1)) {
+        s.blend1_premul = s.blend1_premul + 1u;
+        s.pat_blend1_premul[pat] = s.pat_blend1_premul[pat] + 1u;
+    }
+}
+static void work2OnSampleLocked(const struct gta4l_work2_record *rec)
+{
+    if (rec->sample_seq == 0u) {gWork2Torn = gWork2Torn + 1u; return;}
+    if (gWork2LastSeq != 0u && (int32_t)(rec->sample_seq - gWork2LastSeq) <= 0) {
+        if (rec->sample_seq == gWork2LastSeq) gWork2Dup = gWork2Dup + 1u;
+        else gWork2Stale = gWork2Stale + 1u;
+        return;
+    }
+    gWork2LastSeq = rec->sample_seq;
+    gWork2Cur.samples_seen = gWork2Cur.samples_seen + 1u;
+    if (rec->fence == 0ull) {gWork2DropSample = gWork2DropSample + 1u; return;}
+    for (uint32_t i = 0; i < GTA4L_WORK2_LATCH_MAX; ++i) {
+        if (gWork2Latches[i].valid && gWork2Latches[i].fence == rec->fence) {
+            Work2Latch la = gWork2Latches[i];
+            gWork2Latches[i].valid = 0u;
+            work2JoinLocked(rec, &la);
+            return;
+        }
+    }
+    for (uint32_t i = 0; i < GTA4L_WORK2_SAMPLE_MAX; ++i) {
+        if (gWork2Wait[i].valid && gWork2Wait[i].rec.fence == rec->fence) {
+            gWork2Dup = gWork2Dup + 1u;
+            return;
+        }
+        if (!gWork2Wait[i].valid) {
+            gWork2Wait[i].valid = 1u;
+            gWork2Wait[i].gen = gWork2Gen;
+            gWork2Wait[i].rec = *rec;
+            return;
+        }
+    }
+    gWork2DropSample = gWork2DropSample + 1u;
+}
+static void work2ScanNotesLocked(void)
+{
+    if (gWork != 2) return;
+    volatile uint32_t *rows = native_adreno_pass_log;
+    if (!rows) return;
+    const uint32_t total = __atomic_load_n(&native_adreno_pass_count, __ATOMIC_ACQUIRE);
+    const uint32_t epoch = native_adreno_recovery[0];
+    if (!gWork2Init) {
+        gWork2ScanTotal = total; gWork2Init = 1u; gWork2Epoch = epoch; gWork2Pid = 0u;
+        return;
+    }
+    if (epoch != gWork2Epoch) {gWork2Epoch = epoch; gWork2LastSeq = 0u; gWork2Pid = 0u;}
+    uint32_t last = gWork2ScanTotal;
+    if (total < last) last = 0u;
+    uint32_t delta = total - last;
+    if (delta > GTA4L_WORK_ROWS) {
+        gWork2DropSample = gWork2DropSample + (delta - GTA4L_WORK_ROWS);
+        last = total - GTA4L_WORK_ROWS;
+    }
+    for (uint32_t n = last; n < total; ++n) {
+        volatile uint32_t *row = rows + (n % GTA4L_WORK_ROWS) * (2u + GTA4L_WORK2_WORDS);
+        // The writer reserves a row (count increment) before filling it. A row that is not a
+        // finished GWP4 yet stays pending; only repeated failure retires it as torn.
+        if (row[0] == 0u) {
+            if (gWork2RetryRow == n + 1u && ++gWork2RetryN >= 8u) {
+                gWork2Torn = gWork2Torn + 1u;
+                gWork2ScanTotal = n + 1u;
+                gWork2RetryRow = gWork2RetryN = 0u;
+                continue;
+            }
+            gWork2RetryRow = n + 1u;
+            break;
+        }
+        if (row[0] != GTA4L_WORK2_WORDS) {gWork2ScanTotal = n + 1u; continue;}
+        const uint32_t pid = row[1];
+        if (pid && gWork2Pid && pid != gWork2Pid) gWork2LastSeq = 0u;
+        if (pid) gWork2Pid = pid;
+        uint32_t words[GTA4L_WORK2_WORDS];
+        for (unsigned i = 0; i < GTA4L_WORK2_WORDS; ++i) words[i] = row[2u + i];
+        if (words[0] != GTA4L_WORK2_MAGIC) {
+            if (words[0] == GTA4L_WORK_MAGIC) {
+                // A finished schema 3 census row sharing the ring: skip without touching counters.
+                gWork2RetryRow = gWork2RetryN = 0u;
+                gWork2ScanTotal = n + 1u;
+                continue;
+            }
+            // Magic not written yet (old row or reserved slot): bounded retry.
+            if (gWork2RetryRow == n + 1u && ++gWork2RetryN >= 8u) {
+                gWork2Torn = gWork2Torn + 1u;
+                gWork2ScanTotal = n + 1u;
+                gWork2RetryRow = gWork2RetryN = 0u;
+                continue;
+            }
+            gWork2RetryRow = n + 1u;
+            break;
+        }
+        struct gta4l_work2_record rec;
+        if (gta4l_work2_decode(words, 0u, &rec) != 0) {
+            __asm__ volatile("dmb ish" ::: "memory");
+            for (unsigned i = 0; i < GTA4L_WORK2_WORDS; ++i) words[i] = row[2u + i];
+            if (gta4l_work2_decode(words, 0u, &rec) != 0) {
+                if (gWork2RetryRow == n + 1u && ++gWork2RetryN >= 8u) {
+                    gWork2Torn = gWork2Torn + 1u;
+                    gWork2ScanTotal = n + 1u;
+                    gWork2RetryRow = gWork2RetryN = 0u;
+                    continue;
+                }
+                gWork2RetryRow = n + 1u;
+                break;
+            }
+        }
+        gWork2RetryRow = gWork2RetryN = 0u;
+        work2OnSampleLocked(&rec);
+        gWork2ScanTotal = n + 1u;
+    }
+}
+static void work2AddLatch(const FlipAsync &a, uint32_t intervalUs, uint32_t missed)
+{
+    if (gWork != 2) return;
+    work2Lock();
+    Work2Latch l{};
+    l.fence = (a.exactFence && a.exactRing == 0u && a.exactWant != 0u &&
+               a.recovery0 == native_adreno_recovery[0]) ? uint64_t(a.exactWant) : 0ull;
+    l.loop = gWork2LoopNow;
+    l.gesture = gGestureIdx <= 4u ? gGestureIdx : 0u;
+    l.pattern = a.workPattern;
+    l.class_id = a.workValid ? a.workClass : 0u;
+    l.interval_us = intervalUs;
+    l.missed = missed;
+    l.cp_us = a.workCpOk ? (uint32_t)(a.workCpUs > 0xFFFFFFFFull ? 0xFFFFFFFFull : a.workCpUs) : 0u;
+    l.copy_cat = a.workCopyCat;
+    l.copy_gap = a.workCopyGapBucket;
+    l.copy_blocked = a.workCopyBlocked ? 1u : 0u;
+    l.arm_wait_us = (uint32_t)((a.armUs > a.swapUs ? a.armUs - a.swapUs : 0ull) > 0xFFFFFFFFull
+                               ? 0xFFFFFFFFull : (a.armUs > a.swapUs ? a.armUs - a.swapUs : 0ull));
+    l.latch_us = (uint32_t)(a.latchUs > 0xFFFFFFFFull ? 0xFFFFFFFFull : a.latchUs);
+    l.gen = gWork2Gen;
+    l.seq = ++gWork2LatchSeq;
+    l.valid = 1u;
+    work2ScanNotesLocked();
+    if (l.fence != 0ull) {
+        for (uint32_t i = 0; i < GTA4L_WORK2_SAMPLE_MAX; ++i) {
+            if (gWork2Wait[i].valid && gWork2Wait[i].rec.fence == l.fence) {
+                struct gta4l_work2_record rec = gWork2Wait[i].rec;
+                gWork2Wait[i].valid = 0u;
+                work2JoinLocked(&rec, &l);
+                work2Unlock();
+                return;
+            }
+        }
+        uint32_t slot = GTA4L_WORK2_LATCH_MAX;
+        for (uint32_t i = 0; i < GTA4L_WORK2_LATCH_MAX; ++i) {
+            if (!gWork2Latches[i].valid) {slot = i; break;}
+        }
+        if (slot == GTA4L_WORK2_LATCH_MAX) {
+            // Only ~1 in 8 submissions is sampled, so unsampled latches would otherwise fill
+            // the table and drop sampled ones; evict the oldest latch instead.
+            slot = 0u;
+            for (uint32_t i = 1; i < GTA4L_WORK2_LATCH_MAX; ++i) {
+                if ((int32_t)(gWork2Latches[i].seq - gWork2Latches[slot].seq) < 0) slot = i;
+            }
+            gWork2EvictLatch = gWork2EvictLatch + 1u;
+        }
+        gWork2Latches[slot] = l;
+        work2Unlock();
+        return;
+    }
+    gWork2DropLatch = gWork2DropLatch + 1u;
+    work2Unlock();
+}
+static void work2AttributeFrame(uint32_t pattern, bool cpOk, uint64_t cpUs)
+{
+    if (gWork != 2 || !cpOk) return;
+    if (pattern >= 5u) pattern = 0u;
+    work2Lock();
+    gWork2Cur.cp_all_n[pattern] = gWork2Cur.cp_all_n[pattern] + 1u;
+    gWork2Cur.cp_all_us[pattern] = gWork2Cur.cp_all_us[pattern] + cpUs;
+    work2Unlock();
+}
+static void work2ResetLoop(uint32_t loop)
+{
+    if (gWork != 2) return;
+    work2Lock();
+    gWork2LoopNow = loop;
+    gWork2Gen = gWork2Gen + 1u;
+    memset(&gWork2Cur, 0, sizeof gWork2Cur);
+    for (uint32_t i = 0; i < GTA4L_WORK2_LATCH_MAX; ++i) {
+        if (gWork2Latches[i].valid && gWork2Gen > gWork2Latches[i].gen + GTA4L_WORK2_TTL) {
+            gWork2Latches[i].valid = 0u;
+            gWork2ExpiredLatch = gWork2ExpiredLatch + 1u;
+        }
+    }
+    for (uint32_t i = 0; i < GTA4L_WORK2_SAMPLE_MAX; ++i) {
+        if (gWork2Wait[i].valid && gWork2Gen > gWork2Wait[i].gen + GTA4L_WORK2_TTL) {
+            gWork2Wait[i].valid = 0u;
+            gWork2ExpiredSample = gWork2ExpiredSample + 1u;
+        }
+    }
+    work2ScanNotesLocked();
+    work2Unlock();
+}
+static void work2LogLoop(uint32_t loop)
+{
+    if (gWork != 2) return;
+    work2Lock();
+    work2ScanNotesLocked();
+    gWork2LogCopy = gWork2Cur;
+    uint32_t pendL = 0u, pendS = 0u;
+    for (uint32_t i = 0; i < GTA4L_WORK2_LATCH_MAX; ++i) if (gWork2Latches[i].valid) ++pendL;
+    for (uint32_t i = 0; i < GTA4L_WORK2_SAMPLE_MAX; ++i) if (gWork2Wait[i].valid) ++pendS;
+    const uint32_t dropL = gWork2DropLatch, dropS = gWork2DropSample, torn = gWork2Torn,
+        dup = gWork2Dup, stale = gWork2Stale, expL = gWork2ExpiredLatch, expS = gWork2ExpiredSample,
+        lateLogs = gWork2LateLogs, evictL = gWork2EvictLatch;
+    memcpy(gWork2LogLate, gWork2Late, sizeof gWork2Late);
+    memset(gWork2Late, 0, sizeof gWork2Late);
+    work2Unlock();
+    Work2LoopStats &s = gWork2LogCopy;
+    GN_LOG("touch work2 loop %u seen=%u s=%u late=%u detail=%u geom=%u/%u tgt=%u tex=%u samp=%u tbad=%u ovf=%u pmis=%u blend=%u/%u/%u/%u dropL=%u dropS=%u evictL=%u torn=%u dup=%u stale=%u expL=%u expS=%u pendL=%u pendS=%u lateLog=%u mode=%u/%u/%u/%u",
+           loop, s.samples_seen, s.samples, s.late_samples, s.detail, s.geom0, s.geom1,
+           s.target_known, s.tex_known, s.sampler_known, s.timing_bad, s.census_ovf, s.pattern_mismatch,
+           s.blend0_en, s.blend1_en, s.blend0_premul, s.blend1_premul,
+           dropL, dropS, evictL, torn, dup, stale, expL, expS, pendL, pendS, lateLogs,
+           s.mode_samples[0], s.mode_samples[1], s.mode_samples[2], s.mode_samples[3]);
+    GN_LOG("touch work2 mode loop %u m0=%u/%llu m1=%u/%llu m2=%u/%llu m3=%u/%llu",
+           loop, s.mode_samples[0], (unsigned long long)s.mode_body[0], s.mode_samples[1],
+           (unsigned long long)s.mode_body[1], s.mode_samples[2], (unsigned long long)s.mode_body[2],
+           s.mode_samples[3], (unsigned long long)s.mode_body[3]);
+    GN_LOG("touch work2 gest loop %u g1=%u/%llu/%u/%llu g2=%u/%llu/%u/%llu g3=%u/%llu/%u/%llu g4=%u/%llu/%u/%llu",
+           loop, s.gest_samples[1], (unsigned long long)s.gest_body[1], s.gest_samp_n[1],
+           (unsigned long long)s.gest_samp_us[1], s.gest_samples[2], (unsigned long long)s.gest_body[2],
+           s.gest_samp_n[2], (unsigned long long)s.gest_samp_us[2], s.gest_samples[3],
+           (unsigned long long)s.gest_body[3], s.gest_samp_n[3], (unsigned long long)s.gest_samp_us[3],
+           s.gest_samples[4], (unsigned long long)s.gest_body[4], s.gest_samp_n[4],
+           (unsigned long long)s.gest_samp_us[4]);
+    {
+        char wl[512];
+        size_t used = (size_t)snprintf(wl, sizeof wl, "touch work2 cp loop %u", loop);
+        for (unsigned p = 0; p < 5u && used < sizeof wl; ++p) {
+            used += (size_t)snprintf(wl + used, sizeof wl - used, " p%u=%llu/%llu/%llu/%llu", p,
+                (unsigned long long)s.cp_all_n[p], (unsigned long long)s.cp_samp_n[p],
+                (unsigned long long)s.cp_all_us[p], (unsigned long long)s.cp_samp_us[p]);
+        }
+        if (used < sizeof wl) GN_LOG("%s", wl);
+    }
+    for (unsigned p = 0; p < 5u; ++p) {
+        if (!s.pat_samples[p] && !s.cp_all_n[p] && !s.pat_tgt_cls[p][0] && !s.pat_tgt_cls[p][1] &&
+            !s.pat_tgt_cls[p][2] && !s.pat_tgt_cls[p][3]) continue;
+        GN_LOG("touch work2 pat loop %u p%u s=%u det=%u g=%u/%u tg=%u/%u/%u/%u tx=%u b=%llu t=%llu f=%llu m=%llu tl=%llu sl=%llu d0=%llu d1=%llu pt=%llu bb=%llu/%llu tk=%llu",
+               loop, p, s.pat_samples[p], s.pat_detail[p], s.pat_geom0[p], s.pat_geom1[p],
+               s.pat_tgt_cls[p][0], s.pat_tgt_cls[p][1], s.pat_tgt_cls[p][2], s.pat_tgt_cls[p][3],
+               s.pat_tex_known[p], (unsigned long long)s.pat_body[p], (unsigned long long)s.pat_timed[p],
+               (unsigned long long)s.pat_full[p], (unsigned long long)s.pat_mid[p],
+               (unsigned long long)s.pat_tail[p], (unsigned long long)s.pat_slow[p],
+               (unsigned long long)s.pat_d0[p], (unsigned long long)s.pat_d1[p],
+               (unsigned long long)s.pat_pair_tail[p], (unsigned long long)s.pat_bbox0[p],
+               (unsigned long long)s.pat_bbox1[p], (unsigned long long)s.pat_tgt_kpx[p]);
+        if (!s.pat_samples[p]) continue;
+        GN_LOG("touch work2 meta loop %u p%u tw=%u/%u tfg=%u/%u tly=%u/%u tls=%u/%u/%u/%u tc=%u/%u/%u/%u txw=%u/%u txf=%u/%u txly=%u/%u sm=%u/%u/%u sh=%04x/%u b=%u/%u/%u/%u",
+               loop, p, s.pat_tgt_wmax[p], s.pat_tgt_hmax[p], s.pat_tgt_fmt[p], s.pat_tgt_fmt_alt[p],
+               s.pat_tgt_lay[p], s.pat_tgt_lay_alt[p], s.pat_tgt_ls[p][0], s.pat_tgt_ls[p][1],
+               s.pat_tgt_ls[p][2], s.pat_tgt_ls[p][3], s.pat_tex_cls[p][0], s.pat_tex_cls[p][1],
+               s.pat_tex_cls[p][2], s.pat_tex_cls[p][3], s.pat_tex_wmax[p], s.pat_tex_hmax[p],
+               s.pat_tex_fmt[p], s.pat_tex_fmt_alt[p], s.pat_tex_lay[p], s.pat_tex_lay_alt[p],
+               s.pat_sampler_lin[p] + s.pat_sampler_near[p], s.pat_sampler_lin[p], s.pat_sampler_near[p],
+               s.pat_shader[p], s.pat_shader_alt[p], s.pat_blend0_en[p], s.pat_blend0_premul[p],
+               s.pat_blend1_en[p], s.pat_blend1_premul[p]);
+    }
+    for (unsigned i = 0; i < 8u; ++i) {
+        if (!gWork2LogLate[i].valid) continue;
+        GN_LOG("touch work2 late origin=%u now=%u n=%u det=%u g=%u p=%u m=%u body=%llu cp=%llu d0=%llu d1=%llu",
+               gWork2LogLate[i].origin, loop, gWork2LogLate[i].samples, gWork2LogLate[i].detail,
+               gWork2LogLate[i].gest, gWork2LogLate[i].pat, gWork2LogLate[i].mode,
+               (unsigned long long)gWork2LogLate[i].body_us, (unsigned long long)gWork2LogLate[i].cp_us,
+               (unsigned long long)gWork2LogLate[i].d0_us, (unsigned long long)gWork2LogLate[i].d1_us);
+    }
 }
 // The IRQ records just its timestamp. The finish worker classifies only actual
 // skipped refreshes. No inferred vsync times on the polled fallback path.
@@ -3047,6 +3536,7 @@ void flipAsyncFinish()
                 a.workValid = haveNote ? 1u : 0u;
                 a.workClass = cls;
                 a.workCandidate = cand ? 1u : 0u;
+                a.workPattern = haveNote ? work2Pattern(&wr) : 0u;
                 a.workSeqKind = 0u;
                 a.workCopyGapBucket = 3u;
                 a.workCopyBlocked = false;
@@ -3127,6 +3617,9 @@ void flipAsyncFinish()
                 } else {
                     gWorkCpInvalid = gWorkCpInvalid + 1u;
                 }
+                a.workCpOk = cpOk ? 1u : 0u;
+                a.workCpUs = cpOk ? cus : 0ull;
+                if (gWork == 2) work2AttributeFrame(a.workPattern, cpOk, cus);
                 if (a.copyFence) {
                     if (a.copyPendingSw) gWorkCopySwPend = gWorkCopySwPend + 1u;
                     if (a.copyHwIncomplete) gWorkCopyHwInc = gWorkCopyHwInc + 1u;
@@ -3186,9 +3679,11 @@ void flipAsyncFinish()
                 if (a.workCopyCat < 5u)
                     gWorkCopyOrder[a.workCopyCat] = gWorkCopyOrder[a.workCopyCat] + 1u;
             }
+            uint32_t work2IntUs = 0u, work2Missed = 0u;
             if (gActiveLatchUsPrev && a.latchUs > gActiveLatchUsPrev) {
                 const uint64_t dtUs = a.latchUs - gActiveLatchUsPrev;
                 if (phase == 1) {
+                    work2IntUs = dtUs > 0xFFFFFFFFull ? 0xFFFFFFFFu : uint32_t(dtUs);
                     if (gActiveLatchN < 1024) {
                         gActiveLatchGapsUs[gActiveLatchN] = uint32_t(dtUs);
                         gActiveLatchN = gActiveLatchN + 1;
@@ -3220,11 +3715,13 @@ void flipAsyncFinish()
                     }
                     if (dticks > 1) {
                         const uint32_t missed = uint32_t(dticks - 1);
+                        work2Missed = missed;
                         gActiveLatchMisses = gActiveLatchMisses + missed;
                         noteMisses(a, gActiveLatchVsyncPrev, gActiveLatchUsPrev, missed);
                     }
                 }
             }
+            if (phase == 1 && gWork == 2) work2AddLatch(a, work2IntUs, work2Missed);
             gActiveLatchUsPrev = a.latchUs;
             gActiveLatchVsyncPrev = a.latchVsync;
             if (phase == 1 && a.inputUs && a.latchUs >= a.inputUs) {
@@ -4152,6 +4649,7 @@ void touchScript(void *, wait_result_t)
             gArmLate2ms = 0;
             gArmLate5ms = 0;
             workResetLoop();
+            if (gWork == 2) work2ResetLoop(k);
             gActiveLatchUsPrev = 0;
             gActiveLatchVsyncPrev = 0;
             gActiveLastSlot = -1;
@@ -4455,6 +4953,7 @@ void touchScript(void *, wait_result_t)
                     if (used < sizeof wl) GN_LOG("%s", wl);
                 }
             }
+            if (gWork == 2) work2LogLoop(k);
             for (unsigned g = 0; g < 4; ++g) {
                 const GestureCost &c = costs[g];
                 // Unlike the motion line, log the sums so replay can check both counts and means.

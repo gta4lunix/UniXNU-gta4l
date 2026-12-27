@@ -236,6 +236,160 @@ static inline int gta4l_work_row_decode(const uint32_t row[2u + GTA4L_WORK_WORDS
 }
 
 /*
+ * gta4l-nm-work=2 (gpu194): schema 4 fence-correlated compositor pass-profile sample record.
+ * The same Method 18 kind 1 ring row layout (count=30, pid, words[0..29]) is used. Magic 'GWP4';
+ * words[29] is FNV-1a over words[0..28]. Samples are reaped asynchronously by NativeMetal after
+ * their GPU fence completes and keyed by the original producer fence; the kernel joins them to its
+ * bounded latch table and logs durable per-loop/per-pattern/per-gesture summaries.
+ */
+#define GTA4L_WORK2_MAGIC 0x47575034u /* 'GWP4' */
+#define GTA4L_WORK2_WORDS 30u
+#define GTA4L_WORK2_META_PATTERN_MASK 7u
+#define GTA4L_WORK2_META_MODE_SHIFT 3u
+#define GTA4L_WORK2_META_MODE_MASK 7u
+#define GTA4L_WORK2_META_DETAIL_VALID (1u << 6)
+#define GTA4L_WORK2_META_GEOM0 (1u << 7)
+#define GTA4L_WORK2_META_GEOM1 (1u << 8)
+#define GTA4L_WORK2_META_TARGET_ATTR (1u << 9)
+#define GTA4L_WORK2_META_TEX0_ATTR (1u << 10)
+#define GTA4L_WORK2_META_SAMPLER0 (1u << 11)
+#define GTA4L_WORK2_META_TIMING_OK (1u << 12)
+#define GTA4L_WORK2_META_CENSUS_OVF (1u << 15)
+#define GTA4L_WORK2_META_CLASS_SHIFT 16u
+#define GTA4L_WORK2_ATTR_RESOLVED (1u << 0)
+#define GTA4L_WORK2_ATTR_EXT_KIND (1u << 11)
+#define GTA4L_WORK2_ATTR_EXT_SHARED (1u << 12)
+#define GTA4L_WORK2_ATTR_SCANOUT_CAP (1u << 13)
+#define GTA4L_WORK2_ATTR_HOST_IMPORT (1u << 14)
+#define GTA4L_WORK2_ATTR_VIEW (1u << 15)
+
+struct gta4l_work2_record {
+    uint32_t valid;
+    uint32_t sample_seq;
+    uint32_t fence_lo;
+    uint32_t fence_hi;
+    uint32_t meta;
+    uint32_t pattern;
+    uint32_t sample_mode;
+    uint32_t class_id;
+    uint32_t flags;
+    uint32_t total_passes;
+    uint32_t timed_passes;
+    uint32_t body_us;
+    uint32_t timed_pass_us;
+    uint32_t full_us;
+    uint32_t mid_us;
+    uint32_t tail_us;
+    uint32_t slow_us;
+    uint32_t target_w;
+    uint32_t target_h;
+    uint32_t slow_flags;
+    uint32_t slow_fmt;
+    uint32_t target_attr;
+    uint32_t slow_draws;
+    uint32_t slow_scissor;
+    uint32_t slow_mrt;
+    uint32_t d0_us;
+    uint32_t d1_us;
+    uint32_t pair_tail_us;
+    uint32_t blend0;
+    uint32_t blend1;
+    uint32_t bbox0[4];
+    uint32_t bbox1[4];
+    uint32_t tex0_w;
+    uint32_t tex0_h;
+    uint32_t tex0_attr;
+    uint32_t sampler0;
+    uint32_t shader_hash;
+    uint32_t tex_count;
+    uint32_t tex_more;
+    uint64_t fence;
+};
+
+static inline uint32_t gta4l_work2_checksum(const uint32_t words[GTA4L_WORK2_WORDS])
+{
+    uint32_t h = 0x811C9DC5u;
+    for (unsigned i = 0; i < 29u; ++i) {
+        h ^= words[i];
+        h *= 0x01000193u;
+    }
+    return h;
+}
+
+static inline uint32_t gta4l_work2_lo16(uint32_t w) { return w & 0xFFFFu; }
+static inline uint32_t gta4l_work2_hi16(uint32_t w) { return w >> 16; }
+
+static inline int gta4l_work2_decode(const uint32_t words[GTA4L_WORK2_WORDS], uint32_t fence_lo,
+                                     struct gta4l_work2_record *out)
+{
+    if (!words || !out) return -1;
+    memset(out, 0, sizeof *out);
+    if (words[0] != GTA4L_WORK2_MAGIC) return -1;
+    if (words[29] != gta4l_work2_checksum(words)) return -1;
+    if (fence_lo != 0u && words[2] != fence_lo) return -1;
+    out->valid = 1u;
+    out->sample_seq = words[1];
+    out->fence_lo = words[2];
+    out->fence_hi = words[3];
+    out->fence = (uint64_t)words[2] | ((uint64_t)words[3] << 32);
+    out->meta = words[4];
+    out->pattern = words[4] & GTA4L_WORK2_META_PATTERN_MASK;
+    out->sample_mode = (words[4] >> GTA4L_WORK2_META_MODE_SHIFT) & GTA4L_WORK2_META_MODE_MASK;
+    out->class_id = (words[4] >> GTA4L_WORK2_META_CLASS_SHIFT) & 0xFu;
+    out->flags = words[4];
+    out->total_passes = gta4l_work2_lo16(words[5]);
+    out->timed_passes = gta4l_work2_hi16(words[5]);
+    out->body_us = words[6];
+    out->timed_pass_us = words[7];
+    out->full_us = words[8];
+    out->mid_us = words[9];
+    out->tail_us = words[10];
+    out->slow_us = words[11];
+    out->target_w = gta4l_work2_lo16(words[12]);
+    out->target_h = gta4l_work2_hi16(words[12]);
+    out->slow_flags = gta4l_work2_lo16(words[13]);
+    out->slow_fmt = gta4l_work2_hi16(words[13]);
+    out->target_attr = words[14];
+    out->slow_draws = gta4l_work2_lo16(words[15]);
+    out->slow_scissor = (words[15] >> 16) & 0xFFu;
+    out->slow_mrt = (words[15] >> 24) & 0xFFu;
+    out->d0_us = words[16];
+    out->d1_us = words[17];
+    out->pair_tail_us = words[18];
+    out->blend0 = words[19];
+    out->blend1 = words[20];
+    out->bbox0[0] = gta4l_work2_lo16(words[21]);
+    out->bbox0[1] = gta4l_work2_hi16(words[21]);
+    out->bbox0[2] = gta4l_work2_lo16(words[22]);
+    out->bbox0[3] = gta4l_work2_hi16(words[22]);
+    out->bbox1[0] = gta4l_work2_lo16(words[23]);
+    out->bbox1[1] = gta4l_work2_hi16(words[23]);
+    out->bbox1[2] = gta4l_work2_lo16(words[24]);
+    out->bbox1[3] = gta4l_work2_hi16(words[24]);
+    out->tex0_w = gta4l_work2_lo16(words[25]);
+    out->tex0_h = gta4l_work2_hi16(words[25]);
+    out->tex0_attr = words[26];
+    out->sampler0 = words[27];
+    out->shader_hash = words[28] & 0xFFFFu;
+    out->tex_count = (words[28] >> 16) & 0xFFu;
+    out->tex_more = (words[28] >> 24) & 0xFFu;
+    return 0;
+}
+
+static inline int gta4l_work2_row_decode(const uint32_t row[2u + GTA4L_WORK2_WORDS],
+                                         struct gta4l_work2_record *out)
+{
+    if (!row || row[0] != GTA4L_WORK2_WORDS) return -1;
+    return gta4l_work2_decode(&row[2], 0u, out);
+}
+
+static inline uint32_t gta4l_work2_bbox_kpx(const uint32_t b[4])
+{
+    if (b[2] <= b[0] || b[3] <= b[1]) return 0u;
+    return (uint32_t)(((uint64_t)(b[2] - b[0]) * (uint64_t)(b[3] - b[1]) + 999u) / 1000u);
+}
+
+/*
  * Newest-first bounded scan of the 512-row Note ring: validates magic/checksum/guards and a
  * stable snapshot; counts torn candidates, duplicate same-sequence rows and conflicting
  * same-fence rows with different sequences. A conflict rejects the lookup (ambiguity).
@@ -260,6 +414,8 @@ static inline int gta4l_work_scan_rows(const volatile uint32_t *rows, uint32_t c
         const uint32_t r0 = row[0];
         uint32_t w[GTA4L_WORK_WORDS];
         for (uint32_t i = 0; i < GTA4L_WORK_WORDS; ++i) w[i] = row[2u + i];
+        // Schema 4 profile samples share the ring with schema 3 census rows; never count them as torn schema 3.
+        if (w[0] == GTA4L_WORK2_MAGIC) continue;
         if (w[2] != fence_lo) continue;
         const uint32_t r0b = row[0];
         const int stable = r0 == GTA4L_WORK_WORDS && r0b == r0 &&
