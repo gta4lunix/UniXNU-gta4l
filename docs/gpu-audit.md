@@ -3114,3 +3114,35 @@ python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu174/log.log" --test "74
 ```
 
 **Reading.** The GENI SPI FIFO acknowledgment-order fix restored HIMAX initialization and the `NativeHidInput`/`IOHIDEventDriver` stack on which the button path depends. DDR 1805 MHz ran cleanly at 745 MHz with normal eMMC/WiFi timing and zero faults, cutting commit wall by 0.39 ms, GPU job by 0.27 ms, motion WS job by 0.81 ms and motion kernel job by 0.35 ms, raising one-refresh share by 1.04 pp and reducing missed GPU fences by 17. Aggregate swipe rate was 0.53 FPS lower than gpu174 (below the 1.5 FPS isolation threshold) with shifted Widgets/Home workloads (Home tiny-redraw share 92.9% versus 71.4%), so global RPM/DDR scaling is not a demonstrated FPS win. Keep `gta4l-ddr-max=0` as the release default and leave `=1` diagnostic-only; the QUP-only retry is no longer needed. The next safe candidates remain opt-in UBWC (gpu178 cut GPU job 0.60 ms and WS job 0.69 ms without an FPS win), buffer/texture cache-range tracking, the occlusion fast path and background daemon quieting.
+
+#### gpu184, occlusion pipeline-check fast path [H]
+
+The boot used board source `4995e79` (kernel input `90bac53d`, patched `d89af3e9`; includes the HIMAX exit-log fix `589b0da`), UniXNU `e6176d3` pinning `QcomGeniSpi` `69c304e`, bundle a3d65 (CDHash `9620ce39`, NativeMetal patch `0216b4f1`), and gpu174's exact command line without `gta4l-ddr-max=1` (payload `305ab240`, BOOT `0a870d32`, 996 effective argument bytes). All 18 gates passed, BOOT readback and protected checks matched; p69 changed from `ef422728` to `f39e6c83`. The SM-T505N left TWRP at 2 s, reached Apple USB at 193 s and returned to TWRP at 768 s. Generation 417 slot 1 had 3,759 blocks, 4,705,112 bytes and zero missing, torn or truncated blocks (raw log window SHA-256 prefix `4d67130fe24628a4`, decoded log prefix `1b862c5a88a8c3e8`).
+
+HIMAX reached stage 11 with the fixed exit diagnostics (`exit st=11 err=0 id=002e1083 hid=1/0/0 mc=00000000 cc=eabe6523/eabe6523 tr=1/1 gs=00000000/00000000/0 rcg=00100000/80000000`), `NativeHidInput` started at 86.72 s and `IOHIDEventDriver` at 160.45 s; all 22 touch loops ran with 144–175 frames. Loops 8–21 measured 745 MHz with no cap (peak `max-dc=513`, 51.3 °C), fault, rejection, recovery or timeout. All 5,634 flips used exact fences with `back_reuse=0`, `gpu_timeouts=0`, `latch_timeouts=0` and `fails=0`; the bounded audit covered 1,280 frames (`black returns=0`, `flip_frames=127`, `flip_tiles=264`, `same_surface=0`, `copybacks=1278`) and `fa=0/0/0` from loop 6 through loop 21.
+
+The occlusion change checks pipeline/raster refusal flags before fetching vertex buffers or projecting vertices, and projects candidate occluders once. The `b2` occlusion stage fell from gpu174's 2,510 µs in the final window (2,620 µs earlier) to 2,037 µs (2,081 µs earlier), cutting phase-1a (`a`) from 2,703 to 2,231 µs; commit wall mean/median was 7,068/6,994 µs versus gpu174's 7,141/7,069 µs.
+
+| Loops 8–21 | gpu174 | gpu184 (occlusion fast path) | Δ |
+| --- | ---: | ---: | ---: |
+| Swipe rate | 41.25 FPS | 41.49 FPS | +0.24 FPS |
+| One-refresh share | 58.96% | 59.08% | +0.12 pp |
+| Flip gap over 34 ms | 5.80% | 5.10% | −0.70 pp |
+| Flip gap p95 | 34.71 ms | 34.09 ms | −0.62 ms |
+| Compositor GPU job | 10.90 ms | 11.01 ms | +0.11 ms |
+| Motion WS job | 14.46 ms | 14.56 ms | +0.10 ms |
+| Motion kernel job | 3.94 ms | 3.96 ms | +0.02 ms |
+| Input p95 | 240.29 ms | 236.88 ms | −3.42 ms |
+| First response | 173.90 ms | 183.36 ms | +9.47 ms |
+| Commit wall mean / median | 7.14 / 7.07 ms | 7.07 / 6.99 ms | −0.07 / −0.08 ms |
+| Missed refreshes on GPU fence | 392 | 373 | −19 |
+
+Per-gesture medians over loops 8–21: Widgets 38.82 FPS (WS 19.43 ms), Back 43.72 (15.23), Search 38.77 (15.49), Home 43.17 (10.23; tiny-redraw share 42.9% versus 71.4% on gpu174). The final `bs` line was `a2231/715/123 s100 e1120 c1261/2 k672 r24/3150 l126/61`, the paired `b2` line `n2741 l1 d11 o2037 p113 x69 i0/0K h24/3150K`, and the final `pt` line `c5548 7068/6994/73/16577`.
+
+Replay:
+
+```sh
+python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu174/log.log" --test "745:$LOGS/gpu184/log.log"
+```
+
+**Reading.** The fast path cut about 0.47 ms of occlusion CPU and phase-1a time with no GPU, frame-audit or input regression; the +0.24 FPS aggregate change is below the 1.5 FPS threshold and the Home workload shifted (tiny-redraw share 42.9% versus 71.4%), so keep it as a CPU saving rather than a demonstrated FPS win. Next, gpu185 tests four-way cache cleaning (`ef0da73`) on this baseline.
