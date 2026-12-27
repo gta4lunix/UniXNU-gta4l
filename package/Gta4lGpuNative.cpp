@@ -47,6 +47,7 @@
 #include "AdrenoPM4.h"
 #include "Gta4lGpuNative.h"
 #include "Gta4lGpuPresent.h"
+#include "Gta4lGpuWork.h"
 extern "C" {
 #include "Gta4lGpuCore.h"
 #include "Gta4lGpuHw.h"
@@ -788,6 +789,10 @@ extern volatile uint32_t native_adreno_table_switches[8], native_adreno_scanout_
 extern volatile uint64_t native_adreno_job_owner[2][4];   // jobs by submitter, [1] the render server (NativeAdrenoSubmit.h)
 extern volatile uint64_t native_adreno_job_kernel[4] __attribute__((weak));   // optional 3rd bucket: kernel (owner == 0)
 bool native_adreno_both_rings_fences(uint32_t *r0_sub, uint32_t *r0_hw, uint32_t *r1_sub, uint32_t *r1_hw);
+bool native_adreno_ring_done_lockfree(uint32_t ring_done[2], uint32_t *recovery_epoch);
+// gta4l-nm-work=1 (gpu188): NativeAdrenoPublish.cpp's 512-row Note ring (kind 1 rows: count, pid, 30 words).
+extern volatile uint32_t *native_adreno_pass_log;
+extern volatile uint32_t native_adreno_pass_count;
 bool native_adreno_surface_fence(uint64_t phys0, uint64_t bytes, uint32_t *ring, uint32_t *fence,
                                  uint32_t *gen, uint32_t *hwDone) __attribute__((weak));
 bool native_adreno_peek_cb_fault(uint32_t out[4]);   // the GPU context bank's latched fault, read only
@@ -834,6 +839,21 @@ volatile uint32_t gLatchRefreshHist[6], gActiveLatchMisses;
 constexpr unsigned kTickHistory = 16;
 uint64_t gTickUs[kTickHistory];
 volatile uint32_t gMissStage[GTA4L_WAIT_COUNT], gArmLate2ms, gArmLate5ms;
+// gta4l-nm-work=1 (gpu188): phase-1 workload census attribution. Frames count phase-1 latches; class 0 is unknown/no note;
+// classes 1..5 are gta4l_work_class. Miss counts sum to the existing stage totals including class 0.
+uint32_t gWork;
+volatile uint32_t gWorkFrames, gWorkMatched, gWorkTorn, gWorkMissing, gWorkExhausted, gWorkStale, gWorkDup;
+volatile uint32_t gWorkCpValid, gWorkCpInvalid;
+volatile uint32_t gWorkClsFrames[GTA4L_WORK_CLASS_COUNT], gWorkClsMiss[GTA4L_WORK_CLASS_COUNT],
+    gWorkClsLate2[GTA4L_WORK_CLASS_COUNT], gWorkClsLate5[GTA4L_WORK_CLASS_COUNT],
+    gWorkClsArmed[GTA4L_WORK_CLASS_COUNT], gWorkClsCpN[GTA4L_WORK_CLASS_COUNT];
+volatile uint64_t gWorkClsCpUs[GTA4L_WORK_CLASS_COUNT], gWorkClsArea[GTA4L_WORK_CLASS_COUNT],
+    gWorkClsBlend[GTA4L_WORK_CLASS_COUNT];
+volatile uint32_t gWorkGestFrames[5], gWorkGestMatch[5], gWorkGestMiss[5][GTA4L_WORK_CLASS_COUNT];
+volatile uint32_t gWorkCopySeq[3], gWorkCopyGap[3], gWorkCopyGapMiss[3];
+volatile uint32_t gWorkCopySubFrames, gWorkCopySubMiss, gWorkCopySubAdjFrames, gWorkCopySubAdjMiss;
+volatile uint32_t gWorkCopySwPend, gWorkCopyHwInc;
+volatile uint32_t gWorkLastMatchedSeq, gWorkSeqEpoch;
 volatile uint64_t gActiveLatchVsyncPrev, gActiveLatchUsPrev;
 volatile int32_t gActiveLastSlot = -1;
 volatile uint64_t gTouchLastEventUs, gGestureFirstDownUs;
@@ -1514,7 +1534,7 @@ volatile uint32_t gBackEarly, gBackLate, gBackLateWhy, gBackOrdered;
 // it (gBackWatch*), the last one seen retired on ring 0 with no recovery since (gBackSettledFence), and how many GPU recoveries
 // a retire found after its copy-back had already settled (fr: another job's hang, not the copy-back's; gBackForeign tells
 // flipAsyncFinish to reset the display's damage history once).
-volatile uint64_t gBackWatchFence, gBackSettledFence;
+volatile uint64_t gBackWatchFence, gBackSettledFence, gBackSettledUs;
 volatile uint32_t gBackWatchRec, gBackForeignRec;
 volatile bool gBackForeign;
 // From the GPU interrupt and the vsync interrupt (lock-free): the last copy-back flipBackSubmit queued has retired on ring 0
@@ -1532,6 +1552,7 @@ void presentBackSettle()
     if (native_adreno_recovery[0] != recoveries) return;
     // A newer copy-back published meanwhile: its count may be the one read above; leave it to the next interrupt.
     if (__atomic_load_n(&gBackWatchFence, __ATOMIC_ACQUIRE) != fence) return;
+    __atomic_store_n(&gBackSettledUs, naNow(nullptr), __ATOMIC_RELAXED);
     __atomic_store_n(&gBackSettledFence, fence, __ATOMIC_RELEASE);
 }
 static void postNote(unsigned which, uint64_t us)
@@ -1831,6 +1852,8 @@ void presentWorker(void *, wait_result_t);   // gta4l-fb-present-thread (below)
 void presentOpen()
 {
     Present &p = gPresent;
+    PE_parse_boot_argn("gta4l-nm-work", &gWork, sizeof gWork);
+    if (gWork != 1) gWork = 0;
     PE_parse_boot_argn("gta4l-fb-gpu", &gFbGpu, sizeof gFbGpu);
     PE_parse_boot_argn("gta4l-fb-gpu-timeout-us", &gFbGpuTimeoutUs, sizeof gFbGpuTimeoutUs);
     PE_parse_boot_argn("gta4l-fb-gpu-async", &gFbGpuAsync, sizeof gFbGpuAsync);
@@ -2715,12 +2738,19 @@ struct FlipAsync {
     int slot;
     uint32_t addr, stride, want0, want1;
     bool exactFence;
-    uint32_t exactRing, exactWant;
+    uint32_t exactRing, exactWant, exactGen, recovery0;
     uint64_t swapUs, armUs, latchUs, latchVsync, inputUs, needBytes;
     uint64_t reqUs;      // the display's validateSwap of this swap (gta4l_gpu_present_req), 0 unknown
     int32_t reqArea;     // its damage rectangle in thousands of pixels, 0 the whole frame, -1 unknown
     uint64_t submitUs;   // when flipAsyncFinish submitted the copy-back (kPostSr), 0 without one
     uint32_t inputSeq;
+    // gta4l-nm-work=1 (gpu188): previous copy-back state captured at swap, and the phase-1 decoded workload summary.
+    uint64_t copyFence;
+    uint32_t copyEpoch;
+    bool copyPendingSw, copyHwIncomplete;
+    uint32_t workValid, workClass, workSeqKind;
+    uint8_t workCopyGapBucket;   // 0..2 valid CP gap bucket, 3 invalid
+    bool workCopyBlocked;        // producer submitted while the previous copy-back still ran (observed fence)
     PresentSurface *src, *dst;
     gta4l_present_copy back;
     void (*done)(void *, int);
@@ -2730,12 +2760,132 @@ struct FlipAsync {
     bool worker;
 };
 FlipAsync gAsync{};
+// gta4l-nm-work=1: newest-first bounded lookback over the 512-row Note ring. Validates magic, checksum, duplicate guards,
+// count and a stable snapshot of the guard words; tracks missing/torn/exhausted/stale/duplicate matches separately.
+static bool workLookupNote(const FlipAsync &a, struct gta4l_work_record *out)
+{
+    if (!gWork) return false;
+    if (!a.exactFence || a.exactRing != 0u || a.exactWant == 0u ||
+        a.recovery0 != native_adreno_recovery[0]) {
+        gWorkMissing = gWorkMissing + 1;
+        return false;
+    }
+    volatile uint32_t *const rows = native_adreno_pass_log;
+    if (!rows) {gWorkMissing = gWorkMissing + 1; return false;}
+    const uint32_t epoch = native_adreno_recovery[0];
+    if (gWorkSeqEpoch != epoch) {gWorkSeqEpoch = epoch; gWorkLastMatchedSeq = 0;}
+    const uint32_t count = native_adreno_pass_count;
+    if (!count) {gWorkMissing = gWorkMissing + 1; return false;}
+    const uint32_t look = count < 256u ? count : 256u;
+    constexpr uint32_t kRows = 512u, kRowWords = 2u + GTA4L_WORK_WORDS;
+    bool found = false;
+    struct gta4l_work_record best{};
+    uint32_t torn_cand = 0u, dup = 0u;
+    for (uint32_t k = 0; k < look; ++k) {
+        const uint32_t pos = (count - 1u - k) & (kRows - 1u);
+        volatile uint32_t *const row = rows + pos * kRowWords;
+        const uint32_t r0 = row[0];
+        uint32_t w[GTA4L_WORK_WORDS];
+        for (uint32_t i = 0; i < GTA4L_WORK_WORDS; ++i) w[i] = row[2u + i];
+        if (w[2] != a.exactWant) continue;
+        const uint32_t r0b = row[0];
+        const bool stable = r0 == GTA4L_WORK_WORDS && r0b == r0 &&
+            w[1] == row[3] && w[2] == row[4] && w[27] == row[2u + 27u] &&
+            w[28] == row[2u + 28u] && w[29] == row[2u + 29u];
+        struct gta4l_work_record rec{};
+        const bool ok = stable && w[3] == 0u &&
+            gta4l_work_decode(w, a.exactWant, &rec) == 0;
+        if (!ok) {
+            if (!found) torn_cand = torn_cand + 1u;
+            continue;
+        }
+        if (!found) {
+            best = rec;
+            found = true;
+        } else if (rec.seq == best.seq) {
+            dup = dup + 1u;
+        }
+    }
+    if (!found) {
+        if (torn_cand) gWorkTorn = gWorkTorn + torn_cand;
+        else if (look < count) gWorkExhausted = gWorkExhausted + 1;
+        else gWorkMissing = gWorkMissing + 1;
+        return false;
+    }
+    if (torn_cand) gWorkTorn = gWorkTorn + torn_cand;
+    if (dup) gWorkDup = gWorkDup + dup;
+    const uint32_t last = gWorkLastMatchedSeq;
+    if (last != 0u && (int32_t)(best.seq - last) <= 0) {
+        gWorkStale = gWorkStale + 1;
+        return false;
+    }
+    gWorkLastMatchedSeq = best.seq;
+    *out = best;
+    return true;
+}
+// Strict CP-timeline slot ownership check (gpu188): exact ring 0 fence, unchanged recovery epoch, hardware completion,
+// submitted fence <64 ahead checked before and after the read, status 31, nonzero start/end and plausible duration.
+static bool workTimelineUs(uint32_t fence, uint32_t epoch0, uint64_t *outStart, uint64_t *outEnd, uint64_t *outUs)
+{
+    if (!gRing || !fence) return false;
+    uint32_t done[2] = {}, f0[4] = {}, ep = 0;
+    if (!native_adreno_ring_done_lockfree(done, &ep)) return false;
+    if (!native_adreno_both_rings_fences(&f0[0], &f0[1], &f0[2], &f0[3]) || f0[2] || f0[3]) return false;
+    uint64_t start = 0, end = 0;
+    const uint32_t status = gRing->timeline(fence, &start, &end);
+    uint32_t done2[2] = {}, f1[4] = {}, ep2 = 0;
+    if (!native_adreno_both_rings_fences(&f1[0], &f1[1], &f1[2], &f1[3]) || f1[2] || f1[3]) return false;
+    if (!native_adreno_ring_done_lockfree(done2, &ep2)) return false;
+    uint64_t us = 0;
+    if (!gta4l_work_timeline_ok(fence, epoch0, ep, ep2, done[0], done2[0], f0[0], f1[0],
+                                status, start, end, &us))
+        return false;
+    *outStart = start;
+    *outEnd = end;
+    *outUs = us;
+    return true;
+}
+static void workResetLoop()
+{
+    gWorkFrames = 0; gWorkMatched = 0; gWorkTorn = 0; gWorkMissing = 0;
+    gWorkExhausted = 0; gWorkStale = 0; gWorkDup = 0;
+    gWorkCpValid = 0; gWorkCpInvalid = 0;
+    for (unsigned c = 0; c < GTA4L_WORK_CLASS_COUNT; ++c) {
+        gWorkClsFrames[c] = 0; gWorkClsMiss[c] = 0; gWorkClsLate2[c] = 0; gWorkClsLate5[c] = 0;
+        gWorkClsArmed[c] = 0; gWorkClsCpN[c] = 0;
+        gWorkClsCpUs[c] = 0; gWorkClsArea[c] = 0; gWorkClsBlend[c] = 0;
+        for (unsigned g = 0; g < 5u; ++g) gWorkGestMiss[g][c] = 0;
+    }
+    for (unsigned g = 0; g < 5u; ++g) {gWorkGestFrames[g] = 0; gWorkGestMatch[g] = 0;}
+    for (unsigned b = 0; b < 3u; ++b) {gWorkCopySeq[b] = 0; gWorkCopyGap[b] = 0; gWorkCopyGapMiss[b] = 0;}
+    gWorkCopySubFrames = 0; gWorkCopySubMiss = 0; gWorkCopySubAdjFrames = 0; gWorkCopySubAdjMiss = 0;
+    gWorkCopySwPend = 0; gWorkCopyHwInc = 0;
+}
 // The IRQ records just its timestamp. The finish worker classifies only actual
 // skipped refreshes. No inferred vsync times on the polled fallback path.
+static void workAttributeMiss(const FlipAsync &a, uint32_t stage, uint32_t lateUs, uint32_t n)
+{
+    if (!gWork || !n) return;
+    const uint32_t cls = a.workValid && a.workClass < GTA4L_WORK_CLASS_COUNT ? a.workClass : 0u;
+    const uint32_t gi = gGestureIdx <= 4u ? gGestureIdx : 0u;
+    for (uint32_t i = 0; i < n; ++i) {
+        gWorkClsMiss[cls] = gWorkClsMiss[cls] + 1u;
+        gWorkGestMiss[gi][cls] = gWorkGestMiss[gi][cls] + 1u;
+        if (stage == GTA4L_WAIT_LATCH) gWorkClsArmed[cls] = gWorkClsArmed[cls] + 1u;
+        if (stage == GTA4L_WAIT_ARM && lateUs <= 2000u) gWorkClsLate2[cls] = gWorkClsLate2[cls] + 1u;
+        if (stage == GTA4L_WAIT_ARM && lateUs <= 5000u) gWorkClsLate5[cls] = gWorkClsLate5[cls] + 1u;
+        if (a.workCopyGapBucket < 3u) gWorkCopyGapMiss[a.workCopyGapBucket] = gWorkCopyGapMiss[a.workCopyGapBucket] + 1u;
+        if (a.workCopyBlocked) {
+            gWorkCopySubMiss = gWorkCopySubMiss + 1u;
+            if (a.workSeqKind == 1u) gWorkCopySubAdjMiss = gWorkCopySubAdjMiss + 1u;
+        }
+    }
+}
 static void noteMisses(const FlipAsync &a, uint64_t prevTick, uint64_t prevUs, uint32_t missed)
 {
     if (!prevTick || !a.latchVsync || a.latchVsync <= prevTick || missed >= kTickHistory) {
         gMissStage[GTA4L_WAIT_UNKNOWN] = gMissStage[GTA4L_WAIT_UNKNOWN] + missed;
+        workAttributeMiss(a, GTA4L_WAIT_UNKNOWN, 0u, missed);
         return;
     }
     for (uint32_t i = 1; i <= missed; ++i) {
@@ -2746,6 +2896,7 @@ static void noteMisses(const FlipAsync &a, uint64_t prevTick, uint64_t prevUs, u
             if (a.armUs - tick <= 2000) gArmLate2ms = gArmLate2ms + 1;
             if (a.armUs - tick <= 5000) gArmLate5ms = gArmLate5ms + 1;
         }
+        workAttributeMiss(a, uint32_t(stage), stage == GTA4L_WAIT_ARM ? uint32_t(a.armUs - tick) : 0u, 1u);
     }
 }
 // The monitor's `metal flip async` line: flips shown, armed on the swap, by the GPU interrupt, by a vsync, by the worker, GPU
@@ -2863,6 +3014,67 @@ void flipAsyncFinish()
             gActiveLatches = gActiveLatches + 1;
             if (a.slot != gActiveLastSlot) gActiveNewSurfLatches = gActiveNewSurfLatches + 1;
             gActiveLastSlot = a.slot;
+            if (phase == 1 && gWork) {
+                const uint32_t gi = gGestureIdx <= 4u ? gGestureIdx : 0u;
+                gWorkGestFrames[gi] = gWorkGestFrames[gi] + 1u;
+                struct gta4l_work_record wr{};
+                const bool haveNote = workLookupNote(a, &wr);
+                const uint32_t cls = haveNote && wr.primary_class < GTA4L_WORK_CLASS_COUNT
+                    ? wr.primary_class : 0u;
+                a.workValid = haveNote ? 1u : 0u;
+                a.workClass = cls;
+                a.workSeqKind = 0u;
+                a.workCopyGapBucket = 3u;
+                a.workCopyBlocked = false;
+                gWorkFrames = gWorkFrames + 1u;
+                gWorkClsFrames[cls] = gWorkClsFrames[cls] + 1u;
+                if (haveNote) {
+                    gWorkMatched = gWorkMatched + 1u;
+                    gWorkGestMatch[gi] = gWorkGestMatch[gi] + 1u;
+                    gWorkClsArea[cls] = gWorkClsArea[cls] + wr.large_area_kpx;
+                    gWorkClsBlend[cls] = gWorkClsBlend[cls] + wr.blend_area_kpx;
+                }
+                if (a.copyFence) {
+                    if (a.copyPendingSw) gWorkCopySwPend = gWorkCopySwPend + 1u;
+                    if (a.copyHwIncomplete) gWorkCopyHwInc = gWorkCopyHwInc + 1u;
+                }
+                uint64_t cs = 0, ce = 0, cus = 0;
+                const bool cpOk = a.exactFence && a.exactRing == 0u &&
+                    a.recovery0 == native_adreno_recovery[0] &&
+                    workTimelineUs(a.exactWant, a.recovery0, &cs, &ce, &cus);
+                if (cpOk) {
+                    gWorkCpValid = gWorkCpValid + 1u;
+                    gWorkClsCpN[cls] = gWorkClsCpN[cls] + 1u;
+                    gWorkClsCpUs[cls] = gWorkClsCpUs[cls] + cus;
+                    if (a.copyFence && a.copyFence <= 0xFFFFFFFFull && a.copyEpoch == a.recovery0 &&
+                        gta4l_fence_before(uint32_t(a.copyFence), a.exactWant)) {
+                        uint64_t bs = 0, be = 0, bus = 0;
+                        if (workTimelineUs(uint32_t(a.copyFence), a.copyEpoch, &bs, &be, &bus) && be <= cs) {
+                            const uint64_t gapUs = ((cs - be) * 10u) / 192u;
+                            const int bucket = gta4l_work_gap_bucket(gapUs);
+                            const uint32_t seqKind =
+                                (uint32_t(a.exactWant) - uint32_t(a.copyFence)) == 1u ? 1u : 2u;
+                            gWorkCopySeq[seqKind] = gWorkCopySeq[seqKind] + 1u;
+                            gWorkCopyGap[bucket] = gWorkCopyGap[bucket] + 1u;
+                            a.workSeqKind = seqKind;
+                            a.workCopyGapBucket = uint8_t(bucket);
+                            const uint64_t settledFence =
+                                __atomic_load_n(&gBackSettledFence, __ATOMIC_ACQUIRE);
+                            const uint64_t settledUs = __atomic_load_n(&gBackSettledUs, __ATOMIC_ACQUIRE);
+                            if (haveNote && wr.submit_time_us &&
+                                settledFence == uint64_t(uint32_t(a.copyFence)) &&
+                                settledUs > wr.submit_time_us &&
+                                a.recovery0 == native_adreno_recovery[0]) {
+                                a.workCopyBlocked = true;
+                                gWorkCopySubFrames = gWorkCopySubFrames + 1u;
+                                if (seqKind == 1u) gWorkCopySubAdjFrames = gWorkCopySubAdjFrames + 1u;
+                            }
+                        }
+                    }
+                } else {
+                    gWorkCpInvalid = gWorkCpInvalid + 1u;
+                }
+            }
             if (gActiveLatchUsPrev && a.latchUs > gActiveLatchUsPrev) {
                 const uint64_t dtUs = a.latchUs - gActiveLatchUsPrev;
                 if (phase == 1) {
@@ -3073,6 +3285,20 @@ int flipAsyncLocked(IOMemoryDescriptor *source, uint64_t stride, IOMemoryDescrip
             break;
         }
     }
+    // gta4l-nm-work=1 (gpu188): previous copy-back state at swap (recorded before presentRetire below clears it).
+    bool prevCopyPendingSw = false, prevCopyHwIncomplete = false;
+    uint64_t prevCopyFence = 0;
+    uint32_t prevCopyEpoch = 0;
+    if (p.pendingFence && p.pendingFlipBack) {
+        prevCopyPendingSw = true;
+        prevCopyFence = p.pendingFence;
+        prevCopyEpoch = p.pendingRecoveries;
+        uint32_t pcF[4] = {};
+        if (!native_adreno_both_rings_fences(&pcF[0], &pcF[1], &pcF[2], &pcF[3]))
+            prevCopyHwIncomplete = true;
+        else
+            prevCopyHwIncomplete = int32_t(pcF[1] - uint32_t(prevCopyFence)) < 0;
+    }
     // Retire any in-flight copy-back before touching slots so eviction never races p.pendingFence. gta4l-fb-flip-back-wait=2
     // leaves a flip copy-back alone pending when both surfaces already hold slots (no import, no eviction): this flip is then
     // ordered behind it by its fences below (flipBackEarly), and flipAsyncFinish retires it before the next verify.
@@ -3107,7 +3333,7 @@ int flipAsyncLocked(IOMemoryDescriptor *source, uint64_t stride, IOMemoryDescrip
         GN_LOG("present flip async worker started");
     }
     bool exactFence = false;
-    uint32_t exactRing = 0, exactWant = 0;
+    uint32_t exactRing = 0, exactWant = 0, exactGen = 0;
     if (gFbFlipExactFence == 1 && &native_adreno_surface_fence) {
         IOByteCount segLen = 0;
         const addr64_t phys0 = source->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
@@ -3118,6 +3344,7 @@ int flipAsyncLocked(IOMemoryDescriptor *source, uint64_t stride, IOMemoryDescrip
             exactFence = true;
             exactRing = ring;
             exactWant = fence;
+            exactGen = gen;
             gAsyncExactHits = gAsyncExactHits + 1;
         } else {
             gAsyncExactMisses = gAsyncExactMisses + 1;
@@ -3144,6 +3371,17 @@ int flipAsyncLocked(IOMemoryDescriptor *source, uint64_t stride, IOMemoryDescrip
     a.exactFence = exactFence;
     a.exactRing = exactRing;
     a.exactWant = exactWant;
+    a.exactGen = exactGen;
+    a.recovery0 = native_adreno_recovery[0];
+    a.copyFence = prevCopyFence;
+    a.copyEpoch = prevCopyEpoch;
+    a.copyPendingSw = prevCopyPendingSw;
+    a.copyHwIncomplete = prevCopyHwIncomplete;
+    a.workValid = 0u;
+    a.workClass = 0u;
+    a.workSeqKind = 0u;
+    a.workCopyGapBucket = 3u;
+    a.workCopyBlocked = false;
     a.src = src;
     a.dst = dst;
     a.back = presentCut({presentIova(src), dst ? presentIova(dst) : 0, uint32_t(stride), uint32_t(stride), width, height, wide}, 0);
@@ -3783,6 +4021,7 @@ void touchScript(void *, wait_result_t)
             for (auto &count : gMissStage) count = 0;
             gArmLate2ms = 0;
             gArmLate5ms = 0;
+            workResetLoop();
             gActiveLatchUsPrev = 0;
             gActiveLatchVsyncPrev = 0;
             gActiveLastSlot = -1;
@@ -3988,6 +4227,42 @@ void touchScript(void *, wait_result_t)
                    gMissStage[GTA4L_WAIT_LATCH], gMissStage[GTA4L_WAIT_UNKNOWN], gArmLate2ms, gArmLate5ms,
                    (unsigned long long)motionWsN, avg(motionWsUs, motionWsN),
                    (unsigned long long)motionKernN, avg(motionKernUs, motionKernN));
+            if (gWork) {
+                GN_LOG("touch work loop %u f=%u m=%u cpv=%u cpbad=%u torn=%u missing=%u exh=%u stale=%u dup=%u",
+                       k, gWorkFrames, gWorkMatched, gWorkCpValid, gWorkCpInvalid, gWorkTorn, gWorkMissing,
+                       gWorkExhausted, gWorkStale, gWorkDup);
+                GN_LOG("touch work copy loop %u sw=%u hw=%u seq=%u/%u gap=%u/%u/%u gmiss=%u/%u/%u blk=%u/%u blkadj=%u/%u",
+                       k, gWorkCopySwPend, gWorkCopyHwInc, gWorkCopySeq[1], gWorkCopySeq[2],
+                       gWorkCopyGap[0], gWorkCopyGap[1], gWorkCopyGap[2], gWorkCopyGapMiss[0],
+                       gWorkCopyGapMiss[1], gWorkCopyGapMiss[2], gWorkCopySubFrames, gWorkCopySubMiss,
+                       gWorkCopySubAdjFrames, gWorkCopySubAdjMiss);
+                for (unsigned blk = 0; blk < 2u; ++blk) {
+                    char wl[384];
+                    size_t used = (size_t)snprintf(wl, sizeof wl, "touch work class%c loop %u", blk ? 'B' : 'A', k);
+                    for (unsigned c = blk * 3u; c < blk * 3u + 3u && used < sizeof wl; ++c) {
+                        const uint32_t frames = gWorkClsFrames[c];
+                        const uint64_t cpMean = gWorkClsCpN[c] ? gWorkClsCpUs[c] / gWorkClsCpN[c] : 0u;
+                        const uint64_t areaMean = frames ? gWorkClsArea[c] / frames : 0u;
+                        const uint64_t blendMean = frames ? gWorkClsBlend[c] / frames : 0u;
+                        used += (size_t)snprintf(wl + used, sizeof wl - used,
+                            " c%u=%u/%u/%u/%u/%u/%u/%llu/%llu/%llu", c, frames, gWorkClsMiss[c], gWorkClsLate2[c],
+                            gWorkClsLate5[c], gWorkClsArmed[c], gWorkClsCpN[c], (unsigned long long)cpMean,
+                            (unsigned long long)areaMean, (unsigned long long)blendMean);
+                    }
+                    if (used < sizeof wl) GN_LOG("%s", wl);
+                }
+                {
+                    char wl[384];
+                    size_t used = (size_t)snprintf(wl, sizeof wl, "touch work gest loop %u", k);
+                    for (unsigned g = 0; g < 5u && used < sizeof wl; ++g) {
+                        used += (size_t)snprintf(wl + used, sizeof wl - used,
+                            " g%u=%u/%u/%u/%u/%u/%u/%u/%u", g, gWorkGestFrames[g], gWorkGestMatch[g],
+                            gWorkGestMiss[g][0], gWorkGestMiss[g][1], gWorkGestMiss[g][2], gWorkGestMiss[g][3],
+                            gWorkGestMiss[g][4], gWorkGestMiss[g][5]);
+                    }
+                    if (used < sizeof wl) GN_LOG("%s", wl);
+                }
+            }
             for (unsigned g = 0; g < 4; ++g) {
                 const GestureCost &c = costs[g];
                 // Unlike the motion line, log the sums so replay can check both counts and means.

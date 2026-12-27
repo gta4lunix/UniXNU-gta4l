@@ -41,6 +41,8 @@ HW_TEST = ROOT / 'scripts' / 'test-gta4l-gpu-hw.c'
 BRINGUP_TEST = ROOT / 'scripts' / 'test-gta4l-gpu-bringup.c'
 PRESENT_HEADER = ROOT / 'package' / 'Gta4lGpuPresent.h'
 PRESENT_TEST = ROOT / 'scripts' / 'test-gta4l-gpu-present.c'
+WORK_HEADER = ROOT / 'package' / 'Gta4lGpuWork.h'
+WORK_TEST = ROOT / 'scripts' / 'test-gta4l-gpu-work.c'
 PACING_TEST = ROOT / 'scripts' / 'test-gta4l-gpu-pacing.py'
 NATIVE = ROOT / 'package' / 'Gta4lGpuNative.cpp'
 DISPLAY = ROOT / 'scripts' / 'build-gta4l-legacy-display-22H390.py'
@@ -514,6 +516,28 @@ def check_present(scratch):
     assert int(re.search(r'\((\d+) checks\)', out).group(1)) >= 1000
 
 
+def check_work(scratch):
+    # gta4l-nm-work=1 (gpu188): 30-word Note record validation and fence/timeline helpers.
+    header = WORK_HEADER.read_text()
+    assert '#define GTA4L_WORK_MAGIC 0x47574B01u' in header
+    assert '#define GTA4L_WORK_WORDS 30u' in header
+    native = NATIVE.read_text()
+    assert '#include "Gta4lGpuWork.h"' in native
+    assert 'PE_parse_boot_argn("gta4l-nm-work", &gWork' in native
+    assert 'gWork = 0;' in native
+    assert 'workLookupNote' in native and 'workTimelineUs' in native
+    assert 'native_adreno_pass_log' in native and 'native_adreno_pass_count' in native
+    out = compile_run(scratch, 'test-gpu-work', [WORK_TEST],
+                      r'^PASS gta4l gpu work \((\d+) checks\)$')
+    assert int(re.search(r'\((\d+) checks\)', out).group(1)) >= 20
+    # Same magic and schema across NativeMetal and the kernel header.
+    ff = ROOT / '.cache/gpu-native/NativeMetal/rust/native-metal-v2-ffi/src/lib.rs'
+    if ff.is_file():
+        text = ff.read_text()
+        assert 'const WORK_MAGIC: u32 = 0x4757_4B01;' in text
+        assert 'const WORK_WORDS: usize = 30;' in text
+
+
 def check_bringup(scratch):
     include = scratch / 'adapter-include'
     for name, text in ADAPTER_STUBS.items():
@@ -533,7 +557,8 @@ def main():
     args = parser.parse_args()
     inputs = [HEADER, CORE, PROBE, WIFI_CORE, WIFI_HEADER, TEST_C,
               ADAPTER_TEST, HW_HEADER, HW, BRINGUP, VENDOR, HW_TEST,
-              BRINGUP_TEST, PRESENT_HEADER, PRESENT_TEST, PACING_TEST, NATIVE, DISPLAY,
+              BRINGUP_TEST, PRESENT_HEADER, PRESENT_TEST, WORK_HEADER, WORK_TEST,
+              PACING_TEST, NATIVE, DISPLAY,
               BUILD, PATCH, AUDIT, BOOT_ARGS, BOARD,
               PAYLOAD_CHECK, DEFAULTS, *DEFCONFIGS, *SERIES]
     for path in inputs:
@@ -556,6 +581,7 @@ def main():
         check_hw(scratch)
         check_bringup(scratch)
         check_present(scratch)
+        check_work(scratch)
     print('PASS gta4l gpu host G1/G2/G3 (static rules, ASan/UBSan core, '
           'fuzz, G1 simulated-MMIO adapter, power-order model, hw_init '
           'table, PM4, G2/G3 rung with SMMU/TZ/CP models, GPU presentation '
