@@ -4,7 +4,7 @@
 
 import unittest
 
-from gta4l_gpu_pacing import hardware_violations, summarize
+from gta4l_gpu_pacing import hardware_violations, parse_window, summarize
 
 
 LOOP = """touch active loop 8 gaps=20 over34=3 p95=40000 mhz=465 gfx3d=465001 msel=465 mv=0
@@ -136,6 +136,13 @@ class TestPacing(unittest.TestCase):
             with self.subTest(line=line.strip()):
                 self.assertEqual(len(hardware_violations([line])), 1)
         self.assertEqual(len(hardware_violations(bad)), len(bad))
+
+    def test_parse_window(self):
+        self.assertEqual(list(parse_window("50:63")), list(range(50, 64)))
+        self.assertEqual(list(parse_window("8:21")), list(range(8, 22)))
+        for bad in ("8", "a:9", "-1:5", "9:8"):
+            with self.assertRaises(ValueError):
+                parse_window(bad)
 
     def test_invalid_data_cannot_shrink_window(self):
         for old, new in (("msel=465", ""), ("mv=0", "mv=1"), ("gfx3d=465001", "gfx3d=19200"),

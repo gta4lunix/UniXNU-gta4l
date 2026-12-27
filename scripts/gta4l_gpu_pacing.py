@@ -234,18 +234,35 @@ def summarize(lines, mhz, window=WINDOW, *, selection_only=False):
     return result
 
 
+def parse_window(text):
+    try:
+        start, end = (int(part) for part in text.split(":", 1))
+    except ValueError:
+        raise ValueError("window must be START:END") from None
+    if start < 0 or end < start:
+        raise ValueError("window must satisfy 0 <= START <= END")
+    return range(start, end + 1)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--selection-only", action="store_true",
                         help="compare unmeasured boots only (mv=4, msel=0, gfx3d=0)")
     for side in ("base", "test"):
         parser.add_argument(f"--{side}", nargs="+", required=True, metavar="MHz:LOG")
+        parser.add_argument(f"--{side}-window", default="8:21", metavar="START:END",
+                            help="inclusive loop indices for this side (default 8:21)")
     args = parser.parse_args()
     if len(args.base) != len(args.test):
         parser.error("supply equal numbers of baseline and test boots")
+    try:
+        windows = {"base": parse_window(args.base_window), "test": parse_window(args.test_window)}
+    except ValueError as error:
+        parser.error(str(error))
     seen = set()
     boots = []
-    for spec in args.base + args.test:
+    specs = [("base", spec) for spec in args.base] + [("test", spec) for spec in args.test]
+    for side, spec in specs:
         try:
             clock, name = spec.split(":", 1)
             path = Path(name).resolve(strict=True)
@@ -257,14 +274,17 @@ def main():
                 bad = hardware_violations(lines)
                 if bad:
                     raise ValueError("hardware recovery/fault gate: " + "; ".join(bad[:3]))
-                boots.append(summarize(lines, int(clock), selection_only=args.selection_only))
+                boots.append(summarize(lines, int(clock), window=windows[side],
+                                       selection_only=args.selection_only))
         except (OSError, ValueError) as error:
             parser.error(f"boot {len(boots) + 1}: {error}")
     n = len(args.base)
     if args.selection_only:
         print("Clock selection only. No frequency measurements.")
     labels = [f"{side}{i + 1}" for side in ("base", "test") for i in range(n)]
-    print(f"{'loops 8-21':18}" + "".join(f"{s:>10}" for s in labels) + "     delta")
+    loop_label = ("loops 8-21" if args.base_window == "8:21" and args.test_window == "8:21"
+                  else f"loops {args.base_window}/{args.test_window}")
+    print(f"{loop_label:18}" + "".join(f"{s:>10}" for s in labels) + "     delta")
     keys = [key for key in dict.fromkeys(k for boot in boots for k in boot) if not key.startswith("_")]
     for key in keys:
         values = [boot.get(key) for boot in boots]
