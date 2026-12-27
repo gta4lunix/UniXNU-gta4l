@@ -19574,10 +19574,10 @@ index 1e3beb4..f9469a5 100644
 +}
 diff --git a/rust/metal-plan/src/draw_occlude.rs b/rust/metal-plan/src/draw_occlude.rs
 new file mode 100644
-index 0000000..41f600b
+index 0000000..c89da1d
 --- /dev/null
 +++ b/rust/metal-plan/src/draw_occlude.rs
-@@ -0,0 +1,2639 @@
+@@ -0,0 +1,2660 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +//! Hidden-draw elimination (`gta4l-nm-occlude=1`, default off).
 +//!
@@ -20751,6 +20751,12 @@ index 0000000..41f600b
 +        };
 +        if let (PASS_OK, Some(d)) = (why, desc) {
 +            stats.passes_eligible += 1;
++            // A lone draw can neither hide another draw nor be hidden by a later one.
++            if n_draws <= 1 {
++                if let Some(t) = trace.as_deref_mut() {
++                    t.passes.push(ptrace);
++                }
++            } else {
 +            let rt = Rect {
 +                x0: 0.0,
 +                y0: 0.0,
@@ -20796,8 +20802,11 @@ index 0000000..41f600b
 +                ptrace.codes_len = codes.len().min(usize::from(u16::MAX)) as u16;
 +                t.codes.extend_from_slice(&codes[..usize::from(ptrace.codes_len)]);
 +            }
-+        }
-+        if let Some(t) = trace.as_deref_mut() {
++            if let Some(t) = trace.as_deref_mut() {
++                t.passes.push(ptrace);
++            }
++            }
++        } else if let Some(t) = trace.as_deref_mut() {
 +            t.passes.push(ptrace);
 +        }
 +        if pass_may_write_buffers(&ops[body.clone()], arenas) {
@@ -22215,6 +22224,18 @@ index 0000000..41f600b
 +        let good_reads = h.reads.get() - before;
 +        assert_eq!(n, 1);
 +        assert!(bad_reads < good_reads, "bad {bad_reads} good {good_reads}");
++    }
++
++    #[test]
++    fn lone_draw_pass_skips_geometry() {
++        let h = host();
++        let op = pipe(false, OPAQUE_FLAGS);
++        let before = h.reads.get();
++        let mut plan = plan_of(&[quad(&op, VB_FULL, IB_PERIM)]);
++        let (n, _st) = run(&mut plan, &h);
++        assert_eq!(n, 0);
++        assert_eq!(h.reads.get(), before);
++        assert_eq!(draw_count(&mut plan), 1);
 +    }
 +}
 diff --git a/rust/metal-plan/src/layout.rs b/rust/metal-plan/src/layout.rs
