@@ -19574,10 +19574,10 @@ index 1e3beb4..f9469a5 100644
 +}
 diff --git a/rust/metal-plan/src/draw_occlude.rs b/rust/metal-plan/src/draw_occlude.rs
 new file mode 100644
-index 0000000..1e668c6
+index 0000000..41f600b
 --- /dev/null
 +++ b/rust/metal-plan/src/draw_occlude.rs
-@@ -0,0 +1,2619 @@
+@@ -0,0 +1,2639 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +//! Hidden-draw elimination (`gta4l-nm-occlude=1`, default off).
 +//!
@@ -21168,6 +21168,44 @@ index 0000000..1e668c6
 +        info.site = record(stats, Reject::State(38), full);
 +        return info;
 +    };
++    if st.write_seen {
++        // An earlier draw in this pass may have written the buffers read below.
++        info.site = record(stats, Reject::Read(44), full);
++        return info;
++    }
++    // Occluder proof only needs pipeline/state facts; reject before reading vertex buffers or
++    // projecting vertices. A refused opaque draw can still be a hidden victim, so it keeps the
++    // scissor region above (conservative, and every full-screen cover still hides it).
++    let mut check_z = None;
++    if bl.opaque_full {
++        let ext2 = pipe.ext2.map(|e| e.ext2_flags).unwrap_or(0);
++        let link = pipe.linkage_ext.map(|l| l.flags).unwrap_or(0);
++        let smask = pipe.mrt_ext.map(|m| m.fs_smask_regid != 0xFC || m.fs_depth_regid != 0xFC).unwrap_or(false);
++        let eff_cull = if (st.db_flags & DB_HAS_CULL_STATE) != 0 {
++            (st.db_flags >> DB_CULL_SHIFT) & DB_CULL_MASK
++        } else {
++            cull_mode
++        };
++        if (occl.flags & OCCL_FS_WRITES_MRT0) == 0
++            || (occl.flags & (OCCL_FS_KILL | OCCL_FS_EXTRA_OUT | OCCL_FS_READS_DST)) != 0
++            || (ext2 & (ext2_flags::ALPHA_TO_COVERAGE | ext2_flags::RASTER_DISCARD | ext2_flags::LOGIC_OP_ENABLE)) != 0
++            || (link & (linkage_flags::FS_HAS_KILL | linkage_flags::DUAL_SRC_BLEND | linkage_flags::SAMPLE_SHADING)) != 0
++            || smask
++            || pipe.pso.sample_count > 1
++            || eff_cull != 0
++            || fill_mode != 0
++        {
++            info.site = record(stats, Reject::Pipe(40), full);
++            return info;
++        }
++        let neg1 = (st.vp_flags & VP_FLAG_DEPTH_CLIP_NEG1_TO_1) != 0
++            || (st.db_flags & DB_DEPTH_CLIP_NEG1_TO_1) != 0
++            || pipe
++                .ext2
++                .map(|e| (e.ext2_flags & ext2_flags::DEPTH_CLIP_NEG1_TO_1) != 0)
++                .unwrap_or(false);
++        check_z = if st.depth_clamp { None } else { Some(neg1) };
++    }
 +    let ctx = GeomCtx {
 +        host,
 +        dirty,
@@ -21176,11 +21214,6 @@ index 0000000..1e668c6
 +        binding_sizes: binding_sizes.of(&arenas.vb_sizes),
 +        attrs: attrs.of(&arenas.vb_attrs),
 +    };
-+    if st.write_seen {
-+        // An earlier draw in this pass may have written the buffers read below.
-+        info.site = record(stats, Reject::Read(44), full);
-+        return info;
-+    }
 +    let prim = match draw_vertices(op, host, dirty, &mut scratch.vertices) {
 +        Ok(v) => v,
 +        Err(r) => {
@@ -21223,14 +21256,9 @@ index 0000000..1e668c6
 +        info.site = record(stats, Reject::Geom(46), full);
 +        return info;
 +    }
-+    let neg1 = (st.vp_flags & VP_FLAG_DEPTH_CLIP_NEG1_TO_1) != 0
-+        || (st.db_flags & DB_DEPTH_CLIP_NEG1_TO_1) != 0
-+        || pipe
-+            .ext2
-+            .map(|e| (e.ext2_flags & ext2_flags::DEPTH_CLIP_NEG1_TO_1) != 0)
-+            .unwrap_or(false);
 +    // Victim bounds: projected bbox (no viewport clip: the hardware ignores viewport clip codes).
-+    if let Err(r) = to_window(&scratch.pos, vp, None, &mut scratch.win) {
++    // An occluder candidate checks depth clipping in the same projection pass.
++    if let Err(r) = to_window(&scratch.pos, vp, if bl.opaque_full { check_z } else { None }, &mut scratch.win) {
 +        info.site = record(stats, r, full);
 +        return info;
 +    }
@@ -21241,35 +21269,8 @@ index 0000000..1e668c6
 +        x1: bb.x1 + COVER_MARGIN,
 +        y1: bb.y1 + COVER_MARGIN,
 +    });
-+
-+    // Occluder proof.
 +    if !bl.opaque_full {
 +        info.site = record(stats, Reject::Blend(39), full);
-+        return info;
-+    }
-+    let ext2 = pipe.ext2.map(|e| e.ext2_flags).unwrap_or(0);
-+    let link = pipe.linkage_ext.map(|l| l.flags).unwrap_or(0);
-+    let smask = pipe.mrt_ext.map(|m| m.fs_smask_regid != 0xFC || m.fs_depth_regid != 0xFC).unwrap_or(false);
-+    let eff_cull = if (st.db_flags & DB_HAS_CULL_STATE) != 0 {
-+        (st.db_flags >> DB_CULL_SHIFT) & DB_CULL_MASK
-+    } else {
-+        cull_mode
-+    };
-+    if (occl.flags & OCCL_FS_WRITES_MRT0) == 0
-+        || (occl.flags & (OCCL_FS_KILL | OCCL_FS_EXTRA_OUT | OCCL_FS_READS_DST)) != 0
-+        || (ext2 & (ext2_flags::ALPHA_TO_COVERAGE | ext2_flags::RASTER_DISCARD | ext2_flags::LOGIC_OP_ENABLE)) != 0
-+        || (link & (linkage_flags::FS_HAS_KILL | linkage_flags::DUAL_SRC_BLEND | linkage_flags::SAMPLE_SHADING)) != 0
-+        || smask
-+        || pipe.pso.sample_count > 1
-+        || eff_cull != 0
-+        || fill_mode != 0
-+    {
-+        info.site = record(stats, Reject::Pipe(40), full);
-+        return info;
-+    }
-+    let check_z = if st.depth_clamp { None } else { Some(neg1) };
-+    if let Err(r) = to_window(&scratch.pos, vp, check_z, &mut scratch.win) {
-+        info.site = record(stats, r, full);
 +        return info;
 +    }
 +    if triangles(prim, scratch.pos.len(), &mut scratch.tris).is_none() {
@@ -22195,6 +22196,25 @@ index 0000000..1e668c6
 +        assert_eq!((tr.passes[0].why, tr.passes[0].draws, tr.passes[0].codes_len), (PASS_MSAA, 4, 0));
 +        assert_eq!((tr.passes[1].why, tr.passes[1].removed, tr.passes[1].codes_start), (PASS_OK, 3, 0));
 +        assert_eq!(st.pass_why[PASS_MSAA as usize], 1);
++    }
++
++    #[test]
++    fn refused_occluder_is_removed_as_victim_without_geometry_reads() {
++        let h = host();
++        let op = pipe(false, OPAQUE_FLAGS);
++        let bad = pipe(false, OPAQUE_FLAGS | OCCL_FS_EXTRA_OUT);
++        let before = h.reads.get();
++        let mut plan = plan_vp(&[quad(&bad, VB_FULL, IB_PERIM), quad(&op, VB_FULL, IB_PERIM)], false);
++        let (n, st) = run(&mut plan, &h);
++        let bad_reads = h.reads.get() - before;
++        assert_eq!(n, 1);
++        assert_eq!(st.rej_site[40], 1);
++        let before = h.reads.get();
++        let mut plan = plan_vp(&[quad(&op, VB_FULL, IB_PERIM), quad(&op, VB_FULL, IB_PERIM)], false);
++        let (n, _) = run(&mut plan, &h);
++        let good_reads = h.reads.get() - before;
++        assert_eq!(n, 1);
++        assert!(bad_reads < good_reads, "bad {bad_reads} good {good_reads}");
 +    }
 +}
 diff --git a/rust/metal-plan/src/layout.rs b/rust/metal-plan/src/layout.rs
