@@ -236,13 +236,13 @@ static inline int gta4l_work_row_decode(const uint32_t row[2u + GTA4L_WORK_WORDS
 }
 
 /*
- * gta4l-nm-work=2 (gpu194): schema 4 fence-correlated compositor pass-profile sample record.
- * The same Method 18 kind 1 ring row layout (count=30, pid, words[0..29]) is used. Magic 'GWP4';
+ * gta4l-nm-work=2 (gpu194/gpu199): schema 5 (GWP5) fence-correlated compositor pass-profile sample record.
+ * The same Method 18 kind 1 ring row layout (count=30, pid, words[0..29]) is used. Magic 'GWP5';
  * words[29] is FNV-1a over words[0..28]. Samples are reaped asynchronously by NativeMetal after
  * their GPU fence completes and keyed by the original producer fence; the kernel joins them to its
  * bounded latch table and logs durable per-loop/per-pattern/per-gesture summaries.
  */
-#define GTA4L_WORK2_MAGIC 0x47575034u /* 'GWP4' */
+#define GTA4L_WORK2_MAGIC 0x47575035u /* 'GWP5' */
 #define GTA4L_WORK2_WORDS 30u
 #define GTA4L_WORK2_META_PATTERN_MASK 7u
 #define GTA4L_WORK2_META_MODE_SHIFT 3u
@@ -254,8 +254,19 @@ static inline int gta4l_work_row_decode(const uint32_t row[2u + GTA4L_WORK_WORDS
 #define GTA4L_WORK2_META_TEX0_ATTR (1u << 10)
 #define GTA4L_WORK2_META_SAMPLER0 (1u << 11)
 #define GTA4L_WORK2_META_TIMING_OK (1u << 12)
+#define GTA4L_WORK2_META_SECOND_DRAW (1u << 13)
+#define GTA4L_WORK2_META_D0_TS_VALID (1u << 14)
 #define GTA4L_WORK2_META_CENSUS_OVF (1u << 15)
 #define GTA4L_WORK2_META_CLASS_SHIFT 16u
+#define GTA4L_WORK2_META_ENTRY_TRUNC (1u << 20)
+#define GTA4L_WORK2_META_DRAW_TRUNC (1u << 21)
+#define GTA4L_WORK2_META_D1_TS_VALID (1u << 22)
+#define GTA4L_WORK2_META_SAMP_ABSENT (1u << 23)
+#define GTA4L_WORK2_META_SAMP_UNRES (1u << 24)
+#define GTA4L_WORK2_META_SAMP_ZERO (1u << 25)
+#define GTA4L_WORK2_META_DRAW_TEX_OK (1u << 26)
+#define GTA4L_WORK2_META_SEL_SHIFT 28u
+#define GTA4L_WORK2_META_SEL_MASK 0xFu
 #define GTA4L_WORK2_ATTR_RESOLVED (1u << 0)
 #define GTA4L_WORK2_ATTR_EXT_KIND (1u << 11)
 #define GTA4L_WORK2_ATTR_EXT_SHARED (1u << 12)
@@ -286,6 +297,7 @@ struct gta4l_work2_record {
     uint32_t slow_flags;
     uint32_t slow_fmt;
     uint32_t target_attr;
+    uint32_t slow_pass_ord;
     uint32_t slow_draws;
     uint32_t slow_scissor;
     uint32_t slow_mrt;
@@ -299,6 +311,8 @@ struct gta4l_work2_record {
     uint32_t tex0_w;
     uint32_t tex0_h;
     uint32_t tex0_attr;
+    uint32_t d0_ord;
+    uint32_t d1_ord;
     uint32_t sampler0;
     uint32_t shader_hash;
     uint32_t tex_count;
@@ -349,7 +363,8 @@ static inline int gta4l_work2_decode(const uint32_t words[GTA4L_WORK2_WORDS], ui
     out->target_h = gta4l_work2_hi16(words[12]);
     out->slow_flags = gta4l_work2_lo16(words[13]);
     out->slow_fmt = gta4l_work2_hi16(words[13]);
-    out->target_attr = words[14];
+    out->target_attr = words[14] & 0xFFFFu;
+    out->slow_pass_ord = words[14] >> 16;
     out->slow_draws = gta4l_work2_lo16(words[15]);
     out->slow_scissor = (words[15] >> 16) & 0xFFu;
     out->slow_mrt = (words[15] >> 24) & 0xFFu;
@@ -368,7 +383,9 @@ static inline int gta4l_work2_decode(const uint32_t words[GTA4L_WORK2_WORDS], ui
     out->bbox1[3] = gta4l_work2_hi16(words[24]);
     out->tex0_w = gta4l_work2_lo16(words[25]);
     out->tex0_h = gta4l_work2_hi16(words[25]);
-    out->tex0_attr = words[26];
+    out->tex0_attr = words[26] & 0xFFFFu;
+    out->d0_ord = (words[26] >> 16) & 0xFFu;
+    out->d1_ord = (words[26] >> 24) & 0xFFu;
     out->sampler0 = words[27];
     out->shader_hash = words[28] & 0xFFFFu;
     out->tex_count = (words[28] >> 16) & 0xFFu;

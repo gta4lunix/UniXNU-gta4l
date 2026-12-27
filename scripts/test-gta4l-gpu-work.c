@@ -251,7 +251,7 @@ int main(void)
     p4[11] = 10000u;
     p4[12] = 1200u | (2000u << 16);
     p4[13] = 0x300u | (80u << 16);
-    p4[14] = 1u | (80u << 1) | (1u << 13);
+    p4[14] = 1u | (80u << 1) | (1u << 13) | (2u << 16);
     p4[15] = 28u | (100u << 16) | (1u << 24);
     p4[16] = 2200u;
     p4[17] = 6400u;
@@ -263,7 +263,7 @@ int main(void)
     p4[23] = 0u;
     p4[24] = 0u;
     p4[25] = 483u | (803u << 16);
-    p4[26] = 1u | (80u << 1) | (1u << 12);
+    p4[26] = 1u | (80u << 1) | (1u << 12) | (3u << 16) | (1u << 24);
     p4[27] = 0x12345678u;
     p4[28] = 0xabcdu | (1u << 16) | (2u << 24);
     p4[29] = gta4l_work2_checksum(p4);
@@ -296,6 +296,7 @@ int main(void)
     CHECK(gta4l_work2_bbox_kpx(w2.bbox0) == 2249u);
     CHECK(gta4l_work2_bbox_kpx(w2.bbox1) == 0u);
     CHECK(w2.tex0_w == 483u && w2.tex0_h == 803u && (w2.tex0_attr & GTA4L_WORK2_ATTR_EXT_SHARED) != 0u);
+    CHECK(w2.slow_pass_ord == 2u && w2.d0_ord == 3u && w2.d1_ord == 1u);
     CHECK(w2.sampler0 == 0x12345678u && w2.shader_hash == 0xabcdu);
     CHECK(w2.tex_count == 1u && w2.tex_more == 2u);
     // Every word is covered by checksum/guards.
