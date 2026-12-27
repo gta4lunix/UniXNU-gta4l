@@ -3034,3 +3034,33 @@ python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu174/log.log" --test "74
 ```
 
 **Reading.** Disabling occlusion saved about 1.7 ms of commit wall but cost 4.9 ms of compositor GPU job and 6.2 ms of WS time, dropping the swipe rate by 3.5 FPS and one-refresh share by 14.2 pp. Occlusion is essential; keep it enabled. Next, gpu180 tests `gta4l-emmc-irq=1` on the gpu174 baseline to replace the 10 µs eMMC polling with interrupts and measure whether it reduces CPU/jitter cost.
+
+#### gpu180, interrupt-driven eMMC I/O [H]
+
+The boot used the same kernel (`cecbe69`, input `9f690d52`, patched `8fb77198`) and bundle a3d64, with gpu174's command line plus `gta4l-emmc-irq=1` (payload `7f4895ac`, BOOT `cb0de614`, 1,013 effective argument bytes). All 18 gates passed, BOOT readback and protected checks matched; p69 changed from `a464a44f` to `92c18d43`. The SM-T505N reached Apple USB at 190 s and returned to TWRP at 771 s. Generation 413 had all 22 loops with zero missing or torn blocks (decoded log SHA-256 prefix `cde00da36834566c`).
+
+Loops 8–21 measured 745 MHz with no thermal cap (peak 54.8 °C), fault, rejection, recovery or timeout. All 5,320 flips used exact fences with `back_reuse=0`, `gpu_timeouts=0`, `latch_timeouts=0` and `fails=0`. The bounded audit's fifth summary covered 1,280 frames with `black returns=0`, `flip_frames=102`, `flip_tiles=353`, `same_surface=7`; `fa=0/0/0` from loop 6 through loop 21. The eMMC IRQ attached at INTID 380 and at 336 s had handled 649,500 of 651,171 waits with `slices=1671 lost=9 polled=0`; the interrupt path stayed on.
+
+| Loops 8–21 | gpu174 | gpu180 (eMMC IRQ) | Δ |
+| --- | ---: | ---: | ---: |
+| Swipe rate | 41.25 FPS | 40.36 FPS | −0.89 FPS |
+| One-refresh share | 58.96% | 55.65% | −3.31 pp |
+| Flip gap over 34 ms | 5.80% | 6.25% | +0.45 pp |
+| Flip gap p95 | 34.71 ms | 35.36 ms | +0.65 ms |
+| Compositor GPU job | 10.90 ms | 11.24 ms | +0.35 ms |
+| Motion WS job | 14.46 ms | 14.33 ms | −0.13 ms |
+| Motion kernel job | 3.94 ms | 3.94 ms | +0.01 ms |
+| Input p95 | 240.29 ms | 236.02 ms | −4.28 ms |
+| First response | 173.90 ms | 197.27 ms | +23.37 ms |
+| Commit wall mean / median | 7.14 / 7.07 ms | 7.43 / 7.35 ms | +0.28 ms |
+| Missed refreshes on GPU fence | 392 | 382 | −10 |
+
+Per-gesture medians: Widgets 33.81 FPS (WS 20.47 ms), Back 42.11 (14.89), Search 38.77 (15.48), Home 40.72 (10.01). Home's tiny-redraw share was 35.7% versus 71.4% on gpu174. The final `bs` line was `a2787/757/131 s108 e1185 c1285/1 k622 r27/3074 l135/64`.
+
+Replay:
+
+```sh
+python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu174/log.log" --test "745:$LOGS/gpu180/log.log"
+```
+
+**Reading.** Interrupt-driven eMMC I/O works as designed with no polling fallback, but performance stayed inside run spread: FPS −0.89 (below noise), commit wall +0.28 ms, GPU job +0.35 ms. It is not a demonstrated win; keep `gta4l-emmc-irq=1` off by default. Next, gpu181 tests the corrected full RPM handoff (`gta4l-ddr-max=1`, all SM6115 RPM clocks voted active+sleep before scaling, BIMC 1804.8 MHz) at 745 MHz to verify DDR 1805 MHz and bus pinning without the gpu177 failure.
