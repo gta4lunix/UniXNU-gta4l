@@ -3146,3 +3146,35 @@ python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu174/log.log" --test "74
 ```
 
 **Reading.** The fast path cut about 0.47 ms of occlusion CPU and phase-1a time with no GPU, frame-audit or input regression; the +0.24 FPS aggregate change is below the 1.5 FPS threshold and the Home workload shifted (tiny-redraw share 42.9% versus 71.4%), so keep it as a CPU saving rather than a demonstrated FPS win. Next, gpu185 tests four-way cache cleaning (`ef0da73`) on this baseline.
+
+#### gpu185, four-way cache cleaning [H]
+
+The boot used board source `ef0da73` (same kernel input `90bac53d`, patched `d89af3e9`), bundle a3d66 (CDHash `4fe73857`, NativeMetal patch `644cf86a`), and gpu184's exact command line without `gta4l-ddr-max=1` or `gta4l-nm-ubwc=1` (payload `3a64352b`, BOOT `eb0153d0`, 996 effective argument bytes). All 18 gates passed, BOOT readback and protected checks matched; p69 changed from `f39e6c83` to `374298bd`. The SM-T505N left TWRP at 2 s, reached Apple USB at 193 s and returned to TWRP at 767 s. Generation 418 slot 0 had 3,805 blocks, 4,713,838 bytes and zero missing, torn or truncated blocks (raw log window SHA-256 prefix `c6813039cb61bbf2`, decoded log prefix `8840c881e3e518d8`).
+
+HIMAX reached stage 11 (`exit st=11 err=0 id=002e1083 ...`, fixed exit diagnostics), `NativeHidInput` started at 86.66 s and `IOHIDEventDriver` at 162.42 s; the 22 touch loops ran with 146–165 frames each. Loops 8–21 measured 745 MHz with no thermal cap (peak `max-dc=526`, 52.6 °C), fault, rejection, recovery or timeout. All 5,567 flips used exact fences with `back_reuse=0`, `gpu_timeouts=0`, `latch_timeouts=0` and `fails=0`; the bounded audit covered 1,280 frames (`black returns=0`, `flip_frames=114`, `flip_tiles=315`, `same_surface=3`, `copybacks=1278`) and `fa=0/0/0` from loop 6 through loop 21.
+
+Above 2 MiB the coalesced cache clean now splits into four cache-line-aligned byte-balanced parts (two for 1–2 MiB). The final `bs` report had cache-clean `c963/1` µs versus gpu184's `c1261/2` µs (first report `c824/0` versus `c1105/1`), with phase-1a `a2146` vs `2231` µs and PM4 emission `e1108` vs `1120` µs. Commit wall mean/median fell to 6,369/6,293 µs from gpu184's 7,068/6,994 µs and gpu174's 7,141/7,069 µs.
+
+| Loops 8–21 | gpu174 | gpu185 (four-way clean) | Δ |
+| --- | ---: | ---: | ---: |
+| Swipe rate | 41.25 FPS | 41.41 FPS | +0.16 FPS |
+| One-refresh share | 58.96% | 61.41% | +2.45 pp |
+| Flip gap over 34 ms | 5.80% | 6.95% | +1.15 pp |
+| Flip gap p95 | 34.71 ms | 34.98 ms | +0.26 ms |
+| Compositor GPU job | 10.90 ms | 10.93 ms | +0.03 ms |
+| Motion WS job | 14.46 ms | 14.14 ms | −0.32 ms |
+| Motion kernel job | 3.94 ms | 3.93 ms | −0.01 ms |
+| Input p95 | 240.29 ms | 238.30 ms | −1.99 ms |
+| First response | 173.90 ms | 190.62 ms | +16.73 ms |
+| Commit wall mean / median | 7.14 / 7.07 ms | 6.37 / 6.29 ms | −0.77 / −0.78 ms |
+| Missed refreshes on GPU fence | 392 | 369 | −23 |
+
+Per-gesture medians over loops 8–21: Widgets 34.29 FPS (WS 20.26 ms), Back 44.00 (15.18), Search 40.80 (15.12), Home 42.02 (9.62; tiny-redraw share 64.3% versus 71.4% on gpu174). The first response moved with 22 late/unknown request timestamps in touch response accounting, not a latency fault. The final `bs` line was `a2146/721/125 s106 e1108 c963/1 k616 r27/3110 l133/635`, paired `b2` `n2723 l1 d11 o1952 p114 x68 i0/0K h27/3110K`, and final `pt` `c5187 6369/6293/75/16938`.
+
+Replay:
+
+```sh
+python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu174/log.log" --test "745:$LOGS/gpu185/log.log"
+```
+
+**Reading.** Four-way cleaning cut the cache-clean stage by about 0.30 ms per batch and commit wall by about 0.70 ms against gpu184, with no faults, caps or audit signals. Swipe rate was only +0.16 FPS over gpu174 (below the isolation threshold) while one-refresh share rose 2.45 pp; Widgets remained on the slower boot-to-boot workload. Keep four-way cleaning. Next, gpu186 tests the lone-draw occlusion skip (`943e779`) and UBWC (`gta4l-nm-ubwc=1`).
