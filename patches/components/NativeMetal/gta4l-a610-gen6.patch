@@ -19574,10 +19574,10 @@ index 1e3beb4..f9469a5 100644
 +}
 diff --git a/rust/metal-plan/src/draw_occlude.rs b/rust/metal-plan/src/draw_occlude.rs
 new file mode 100644
-index 0000000..c89da1d
+index 0000000..6585b10
 --- /dev/null
 +++ b/rust/metal-plan/src/draw_occlude.rs
-@@ -0,0 +1,2660 @@
+@@ -0,0 +1,2705 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +//! Hidden-draw elimination (`gta4l-nm-occlude=1`, default off).
 +//!
@@ -19666,6 +19666,8 @@ index 0000000..c89da1d
 +    pub removed_full: u64,
 +    /// Passes refused because they bind or declare a resource aliasing their colour target.
 +    pub passes_alias: u64,
++    /// Eligible passes skipped because they contain at most one draw.
++    pub single_draw_skipped: u64,
 +    /// Ineligible passes by reason (`PASS_*`).
 +    pub pass_why: [u64; PASS_WHY_N],
 +    /// Alias-refused passes by where the reference sits (bit `ALIAS_*` of `AliasHit::kinds`) and how it matched
@@ -19698,6 +19700,7 @@ index 0000000..c89da1d
 +            occluders_full: 0,
 +            removed_full: 0,
 +            passes_alias: 0,
++            single_draw_skipped: 0,
 +            pass_why: [0; PASS_WHY_N],
 +            alias_kind: [0; 8],
 +            alias_how: [0; 4],
@@ -20753,6 +20756,7 @@ index 0000000..c89da1d
 +            stats.passes_eligible += 1;
 +            // A lone draw can neither hide another draw nor be hidden by a later one.
 +            if n_draws <= 1 {
++                stats.single_draw_skipped += 1;
 +                if let Some(t) = trace.as_deref_mut() {
 +                    t.passes.push(ptrace);
 +                }
@@ -21326,6 +21330,7 @@ index 0000000..c89da1d
 +    #[derive(Default)]
 +    struct Host {
 +        reads: std::cell::Cell<usize>,
++        tokens: std::cell::RefCell<Vec<u64>>,
 +        bufs: FxHashMap<u64, Vec<u8>>,
 +        /// Backing key overrides (default: the token's own id) and GPU ranges.
 +        backing: FxHashMap<u64, u64>,
@@ -21347,6 +21352,7 @@ index 0000000..c89da1d
 +        }
 +        fn cpu_buffer_bytes(&self, t: NmResourceToken, off: u64, len: u64) -> Option<&[u8]> {
 +            self.reads.set(self.reads.get() + 1);
++            self.tokens.borrow_mut().push(t.id);
 +            let b = self.bufs.get(&t.id)?;
 +            b.get(off as usize..(off + len) as usize)
 +        }
@@ -22209,15 +22215,23 @@ index 0000000..c89da1d
 +
 +    #[test]
 +    fn refused_occluder_is_removed_as_victim_without_geometry_reads() {
-+        let h = host();
++        const VB_BAD: u64 = 20;
++        const IB_BAD: u64 = 21;
++        let mut h = host();
 +        let op = pipe(false, OPAQUE_FLAGS);
 +        let bad = pipe(false, OPAQUE_FLAGS | OCCL_FS_EXTRA_OUT);
++        h.bufs.insert(VB_BAD, h.bufs.get(&VB_PART).unwrap().clone());
++        h.bufs.insert(IB_BAD, h.bufs.get(&IB_PERIM).unwrap().clone());
 +        let before = h.reads.get();
-+        let mut plan = plan_vp(&[quad(&bad, VB_FULL, IB_PERIM), quad(&op, VB_FULL, IB_PERIM)], false);
++        let mut plan = plan_vp(&[quad(&bad, VB_BAD, IB_BAD), quad(&op, VB_FULL, IB_PERIM)], false);
 +        let (n, st) = run(&mut plan, &h);
 +        let bad_reads = h.reads.get() - before;
 +        assert_eq!(n, 1);
 +        assert_eq!(st.rej_site[40], 1);
++        let tokens = h.tokens.borrow();
++        assert!(!tokens.contains(&VB_BAD), "refused draw read its vertex buffer");
++        assert!(!tokens.contains(&IB_BAD), "refused draw read its index buffer");
++        drop(tokens);
 +        let before = h.reads.get();
 +        let mut plan = plan_vp(&[quad(&op, VB_FULL, IB_PERIM), quad(&op, VB_FULL, IB_PERIM)], false);
 +        let (n, _) = run(&mut plan, &h);
@@ -22227,13 +22241,44 @@ index 0000000..c89da1d
 +    }
 +
 +    #[test]
++    fn refused_opaque_victim_survives_partial_cover() {
++        let h = host();
++        let op = pipe(false, OPAQUE_FLAGS);
++        let bad = pipe(false, OPAQUE_FLAGS | OCCL_FS_EXTRA_OUT);
++        let mut occluder = quad(&op, VB_FULL, IB_PERIM);
++        occluder.scissor = ScissorRect {
++            x: 128,
++            y: 0,
++            width: 960,
++            height: 384,
++        };
++        let mut plan = plan_vp(&[quad(&bad, VB_PART, IB_PERIM), occluder], true);
++        let (n, st) = run(&mut plan, &h);
++        assert_eq!(n, 0);
++        assert_eq!(st.rej_site[40], 1);
++        assert_eq!(draw_count(&mut plan), 2);
++    }
++
++    #[test]
++    fn side_effecting_victim_survives_full_cover() {
++        let h = host();
++        let op = pipe(false, OPAQUE_FLAGS);
++        let side = pipe(false, OCCL_VS_POS_AFFINE | OCCL_FS_WRITES_MRT0);
++        let mut plan = plan_vp(&[quad(&side, VB_FULL, IB_PERIM), quad(&op, VB_FULL, IB_PERIM)], false);
++        let (n, _st) = run(&mut plan, &h);
++        assert_eq!(n, 0);
++        assert_eq!(draw_count(&mut plan), 2);
++    }
++
++    #[test]
 +    fn lone_draw_pass_skips_geometry() {
 +        let h = host();
 +        let op = pipe(false, OPAQUE_FLAGS);
 +        let before = h.reads.get();
 +        let mut plan = plan_of(&[quad(&op, VB_FULL, IB_PERIM)]);
-+        let (n, _st) = run(&mut plan, &h);
++        let (n, st) = run(&mut plan, &h);
 +        assert_eq!(n, 0);
++        assert_eq!(st.single_draw_skipped, 1);
 +        assert_eq!(h.reads.get(), before);
 +        assert_eq!(draw_count(&mut plan), 1);
 +    }
@@ -24894,10 +24939,10 @@ index aa37265..e72dd95 100644
 +}
 diff --git a/rust/native-metal-v2-ffi/src/clean_split.rs b/rust/native-metal-v2-ffi/src/clean_split.rs
 new file mode 100644
-index 0000000..7332490
+index 0000000..d5c7340
 --- /dev/null
 +++ b/rust/native-metal-v2-ffi/src/clean_split.rs
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,212 @@
 +//! Synchronous cache maintenance for large, coalesced, pinned BO ranges.
 +
 +// Input is the sorted, disjoint union from nm_clean_dcache_spans. Balance by
@@ -25061,6 +25106,31 @@ index 0000000..7332490
 +        let mut joined = Vec::new();
 +        nm_clean_dcache_spans(&mut big, true, |p, l| joined.push((p, l)));
 +        assert_eq!(lines_of(&joined), lines);
++        // Unaligned single span and fragmented spans split into four nonempty, line-disjoint parts.
++        let fragmented: Vec<(usize, usize)> = (0..12)
++            .map(|i| (0x10000 + i * 0x80000 + (i * 13) % 64, 120_000 + i * 17_000))
++            .collect();
++        for original in [vec![(0x1000_0001, 5 * (1 << 20) + 12_345)], fragmented] {
++            let lines = lines_of(&original);
++            let mut spans = original.clone();
++            let parts = nm_clean_partitions(&mut spans).unwrap();
++            assert_eq!(parts.count, 4);
++            assert_eq!(parts.bounds[0], 0);
++            assert_eq!(parts.bounds[4], spans.len());
++            let mut prev_last = None;
++            for i in 0..4 {
++                let part = &spans[parts.bounds[i]..parts.bounds[i + 1]];
++                assert!(!part.is_empty());
++                let part_lines = lines_of(part);
++                assert!(!part_lines.is_empty());
++                let first = *part_lines.first().unwrap();
++                if let Some(last) = prev_last {
++                    assert!(last < first, "worker lines overlap");
++                }
++                prev_last = part_lines.last().copied();
++            }
++            assert_eq!(lines_of(&spans), lines);
++        }
 +    }
 +
 +    #[test]
