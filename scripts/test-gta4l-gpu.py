@@ -519,13 +519,15 @@ def check_present(scratch):
 def check_work(scratch):
     # gta4l-nm-work=1 (gpu188): 30-word Note record validation and fence/timeline helpers.
     header = WORK_HEADER.read_text()
-    assert '#define GTA4L_WORK_MAGIC 0x47574B01u' in header
+    assert '#define GTA4L_WORK_MAGIC 0x47574B02u' in header
     assert '#define GTA4L_WORK_WORDS 30u' in header
     native = NATIVE.read_text()
     assert '#include "Gta4lGpuWork.h"' in native
     assert 'PE_parse_boot_argn("gta4l-nm-work", &gWork' in native
     assert 'gWork = 0;' in native
     assert 'workLookupNote' in native and 'workTimelineUs' in native
+    assert 'gta4l_work_scan_rows' in header and 'gWorkConflict' in native
+    assert 'touch work cand' in native and 'touch work int' in native and 'touch work gcand' in native
     assert 'native_adreno_pass_log' in native and 'native_adreno_pass_count' in native
     out = compile_run(scratch, 'test-gpu-work', [WORK_TEST],
                       r'^PASS gta4l gpu work \((\d+) checks\)$')
@@ -534,8 +536,12 @@ def check_work(scratch):
     ff = ROOT / '.cache/gpu-native/NativeMetal/rust/native-metal-v2-ffi/src/lib.rs'
     if ff.is_file():
         text = ff.read_text()
-        assert 'const WORK_MAGIC: u32 = 0x4757_4B01;' in text
+        assert 'const WORK_MAGIC: u32 = 0x4757_4B02;' in text
         assert 'const WORK_WORDS: usize = 30;' in text
+        assert 'work_reuse' in text and 'WorkReuseDelta' in text
+    pr = ROOT / '.cache/gpu-native/NativeMetal/rust/metal-plan/src/pass_reuse.rs'
+    if pr.is_file():
+        assert 'try_skip_unchanged_passes_shadow' in pr.read_text()
 
 
 def check_bringup(scratch):

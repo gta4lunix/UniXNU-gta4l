@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * gta4l-nm-work=1 (gpu188): 30-word compositor workload census record shared by NativeMetal
+ * gta4l-nm-work=1 (gpu190): 30-word compositor workload census record shared by NativeMetal
  * (rust/native-metal-v2-ffi pack_work_note) and the display path (Gta4lGpuNative.cpp).
  *
  * The record travels in NativeAdreno Method 18 kind 1 rows:
  *   row[0] = note word count (30), row[1] = pid, row[2..31] = words[0..29].
- * Validation is best-effort: magic, payload checksum, duplicate sequence/fence-low guards, and
- * count. A torn row is rejected, never allowed to affect presentation.
+ * Validation is best-effort: magic, payload checksum, duplicate sequence/fence-low guards,
+ * count, and stable row snapshot. A torn, ambiguous or stale row never affects presentation.
  */
 #ifndef GTA4L_GPU_WORK_H
 #define GTA4L_GPU_WORK_H
@@ -15,33 +15,53 @@
 #include <string.h>
 
 #define GTA4L_WORK_WORDS 30u
-#define GTA4L_WORK_MAGIC 0x47574B01u /* 'GWK' schema 1 */
+#define GTA4L_WORK_MAGIC 0x47574B02u /* 'GWK' schema 2 */
+#define GTA4L_WORK_ROWS 512u
 
-/* words[7] feature bitmap */
-#define GTA4L_WORK_F_FULL           (1u << 0)
-#define GTA4L_WORK_F_EXTRA_FULL     (1u << 1)
-#define GTA4L_WORK_F_MID            (1u << 2)
-#define GTA4L_WORK_F_MID_SAMPLED    (1u << 3)
-#define GTA4L_WORK_F_FBF            (1u << 4)
-#define GTA4L_WORK_F_FULL_BLEND_SC  (1u << 5)
-#define GTA4L_WORK_F_PAIR_SC        (1u << 6)
-#define GTA4L_WORK_F_BIG_COVER      (1u << 7)
-#define GTA4L_WORK_F_REMOVED_FULL   (1u << 8)
-#define GTA4L_WORK_F_REJ_FULL39     (1u << 9)
-#define GTA4L_WORK_F_TARGET_EXT     (1u << 10)
-#define GTA4L_WORK_F_TARGET_UBWC    (1u << 11)
-#define GTA4L_WORK_F_UNKNOWN_DRAW   (1u << 12)
-#define GTA4L_WORK_F_MID_UNRESOLVED (1u << 13)
-#define GTA4L_WORK_F_OVERFLOW       (1u << 14)
+/* words[7] feature bitmap (schema 2). */
+#define GTA4L_WORK_F_FULL             (1u << 0)  /* one or more full-panel passes */
+#define GTA4L_WORK_F_EXTRA_FULL       (1u << 1)  /* more than one full-panel pass */
+#define GTA4L_WORK_F_MID              (1u << 2)  /* mid-size pass(es) */
+#define GTA4L_WORK_F_MID_SAMPLED_GFX  (1u << 3)
+#define GTA4L_WORK_F_MID_SAMPLED_COMP (1u << 4)
+#define GTA4L_WORK_F_MID_UNREAD       (1u << 5)
+#define GTA4L_WORK_F_MID_OVERWRITTEN  (1u << 6)
+#define GTA4L_WORK_F_CAND_FULL_BLEND  (1u << 7)  /* full-panel blend pass consuming a mid target */
+#define GTA4L_WORK_F_FBF              (1u << 8)
+#define GTA4L_WORK_F_PAIR             (1u << 9)
+#define GTA4L_WORK_F_OVERFLOW         (1u << 10)
+#define GTA4L_WORK_F_REUSE_HITS       (1u << 11)
+#define GTA4L_WORK_F_REUSE_REJECT     (1u << 12)
+#define GTA4L_WORK_F_MID_EXTERNAL     (1u << 13)
+#define GTA4L_WORK_F_MID_PRIVATE      (1u << 14)
+#define GTA4L_WORK_F_SINGLE_FULL_SMALL (1u << 15)
+#define GTA4L_WORK_F_COMPUTE_SCANNED  (1u << 16)
+#define GTA4L_WORK_F_UNKNOWN_DRAW     (1u << 17)
+#define GTA4L_WORK_F_MID_UNRESOLVED   (1u << 18)
+
+/* words[22] mid-target / relationship flags (schema 2). */
+#define GTA4L_WORK_MID_F_LOAD_LOAD          (1u << 0)
+#define GTA4L_WORK_MID_F_LOAD_CLEAR         (1u << 1)
+#define GTA4L_WORK_MID_F_LOAD_DONTCARE      (1u << 2)
+#define GTA4L_WORK_MID_F_STORE_STORE        (1u << 3)
+#define GTA4L_WORK_MID_F_STORE_DONTCARE     (1u << 4)
+#define GTA4L_WORK_MID_F_PRIVATE            (1u << 5)
+#define GTA4L_WORK_MID_F_EXTERNAL           (1u << 6)
+#define GTA4L_WORK_MID_F_CONSUMED_FULL_BLEND (1u << 7)
+#define GTA4L_WORK_MID_F_CONSUMED_OTHER     (1u << 8)
+#define GTA4L_WORK_MID_F_UNREAD             (1u << 9)
+#define GTA4L_WORK_MID_F_OVERWRITTEN_UNREAD (1u << 10)
+#define GTA4L_WORK_MID_F_SAMPLED_COMPUTE    (1u << 11)
+#define GTA4L_WORK_MID_F_SAMPLED_GFX        (1u << 12)
 
 /* words[8] low byte: primary workload class (mutually exclusive). */
 enum gta4l_work_class {
     GTA4L_WORK_CLS_UNKNOWN = 0,
-    GTA4L_WORK_CLS_MAIN = 1,       /* one full-panel main pass, no extra/mid */
-    GTA4L_WORK_CLS_EXTRA = 2,      /* extra full-panel pass(es), no mid */
-    GTA4L_WORK_CLS_MID = 3,        /* mid-size pass(es), no extra full pass */
-    GTA4L_WORK_CLS_EXTRA_MID = 4,  /* both extra full-panel and mid */
-    GTA4L_WORK_CLS_OTHER = 5,      /* no full-panel or mid pass */
+    GTA4L_WORK_CLS_SINGLE_FULL = 1,  /* exactly one full-panel pass, no mid */
+    GTA4L_WORK_CLS_MULTI_FULL = 2,   /* multiple full-panel passes, no mid */
+    GTA4L_WORK_CLS_MID_ONLY = 3,     /* mid-size pass(es), no full-panel pass */
+    GTA4L_WORK_CLS_FULL_MID = 4,     /* full-panel pass(es) and mid passes */
+    GTA4L_WORK_CLS_OTHER = 5,        /* neither full-panel nor mid pass */
     GTA4L_WORK_CLASS_COUNT = 6
 };
 
@@ -57,32 +77,44 @@ struct gta4l_work_record {
     uint32_t features;
     uint32_t primary_class;
     uint32_t flags;
-    uint32_t overflow_mask;
+    uint32_t overflow;
     uint32_t total_passes;
     uint32_t total_draws;
     uint32_t full_main_passes;
     uint32_t full_small_passes;
     uint32_t full_main_draws;
     uint32_t full_small_draws;
-    uint32_t large_blend_draws;
     uint32_t large_opaque_draws;
-    uint32_t large_fbf_draws;
-    uint32_t large_unknown_draws;
-    uint32_t full_sc_blend_draws;
+    uint32_t large_blend_draws;
     uint32_t full_sc_opaque_draws;
-    uint32_t full_pair_passes;
-    uint32_t proven_big_covers;
+    uint32_t full_sc_blend_draws;
     uint32_t mid_passes;
     uint32_t mid_draws;
-    uint32_t mid_sampled;
+    uint32_t mid_targets;
     uint32_t mid_unresolved;
-    uint32_t target_layout[4];
-    uint32_t target_format[4];
-    uint32_t target_ubwc[4];
-    uint32_t occ_draws_full;
-    uint32_t occ_occluders_full;
-    uint32_t occ_removed_full;
-    uint32_t occ_rej_full39;
+    uint32_t mid_sampled_gfx;
+    uint32_t mid_sampled_compute;
+    uint32_t mid_private;
+    uint32_t mid_external;
+    uint32_t mid_flags;
+    uint32_t mid_area_kpx;
+    uint32_t mid_max_w;
+    uint32_t mid_max_h;
+    uint32_t cand_passes;
+    uint32_t cand_draws;
+    uint32_t cand_src_w;
+    uint32_t cand_src_h;
+    uint32_t cand_dst_w;
+    uint32_t cand_dst_h;
+    uint32_t cand_area_kpx;
+    uint32_t reuse_checked;
+    uint32_t reuse_hits;
+    uint32_t reuse_miss_sig;
+    uint32_t reuse_miss_gen;
+    uint32_t reuse_rej_external;
+    uint32_t reuse_rej_load;
+    uint32_t reuse_rej_body;
+    uint32_t reuse_rej_untracked;
     uint32_t large_area_kpx;
     uint32_t blend_area_kpx;
     uint64_t fence;
@@ -132,36 +164,46 @@ static inline int gta4l_work_decode(const uint32_t words[GTA4L_WORK_WORDS], uint
     out->features = words[7];
     out->primary_class = cls;
     out->flags = (words[8] >> 8) & 0xFFu;
-    out->overflow_mask = words[24];
+    out->overflow = ((words[7] & GTA4L_WORK_F_OVERFLOW) != 0u || (words[8] & (1u << 9)) != 0u) ? 1u : 0u;
     out->total_passes = gta4l_work_lo16(words[9]);
     out->total_draws = gta4l_work_hi16(words[9]);
     out->full_main_passes = gta4l_work_lo16(words[10]);
     out->full_small_passes = gta4l_work_hi16(words[10]);
     out->full_main_draws = gta4l_work_lo16(words[11]);
     out->full_small_draws = gta4l_work_hi16(words[11]);
-    out->large_blend_draws = gta4l_work_lo16(words[12]);
-    out->large_opaque_draws = gta4l_work_hi16(words[12]);
-    out->large_fbf_draws = gta4l_work_lo16(words[13]);
-    out->large_unknown_draws = gta4l_work_hi16(words[13]);
-    out->full_sc_blend_draws = gta4l_work_lo16(words[14]);
-    out->full_sc_opaque_draws = gta4l_work_hi16(words[14]);
-    out->full_pair_passes = gta4l_work_lo16(words[15]);
-    out->proven_big_covers = gta4l_work_hi16(words[15]);
-    out->mid_passes = gta4l_work_lo16(words[16]);
-    out->mid_draws = gta4l_work_hi16(words[16]);
-    out->mid_sampled = gta4l_work_lo16(words[17]);
-    out->mid_unresolved = gta4l_work_hi16(words[17]);
-    for (unsigned i = 0; i < 4u; ++i) {
-        out->target_layout[i] = (words[18] >> (8u * i)) & 0xFFu;
-        out->target_format[i] = (words[19] >> (8u * i)) & 0xFFu;
-        out->target_ubwc[i] = (words[20] >> (8u * i)) & 0xFFu;
-    }
-    out->occ_draws_full = gta4l_work_lo16(words[21]);
-    out->occ_occluders_full = gta4l_work_hi16(words[21]);
-    out->occ_removed_full = gta4l_work_lo16(words[22]);
-    out->occ_rej_full39 = gta4l_work_hi16(words[22]);
-    out->large_area_kpx = gta4l_work_lo16(words[23]);
-    out->blend_area_kpx = gta4l_work_hi16(words[23]);
+    out->large_opaque_draws = gta4l_work_lo16(words[12]);
+    out->large_blend_draws = gta4l_work_hi16(words[12]);
+    out->full_sc_opaque_draws = gta4l_work_lo16(words[13]);
+    out->full_sc_blend_draws = gta4l_work_hi16(words[13]);
+    out->mid_passes = gta4l_work_lo16(words[14]);
+    out->mid_draws = gta4l_work_hi16(words[14]);
+    out->mid_targets = gta4l_work_lo16(words[15]);
+    out->mid_unresolved = gta4l_work_hi16(words[15]);
+    out->mid_sampled_gfx = gta4l_work_lo16(words[16]);
+    out->mid_sampled_compute = gta4l_work_hi16(words[16]);
+    out->mid_private = gta4l_work_lo16(words[17]);
+    out->mid_external = gta4l_work_hi16(words[17]);
+    out->mid_area_kpx = gta4l_work_lo16(words[18]);
+    out->cand_area_kpx = gta4l_work_hi16(words[18]);
+    out->mid_max_w = gta4l_work_lo16(words[19]);
+    out->mid_max_h = gta4l_work_hi16(words[19]);
+    out->cand_src_w = gta4l_work_lo16(words[20]);
+    out->cand_src_h = gta4l_work_hi16(words[20]);
+    out->cand_dst_w = gta4l_work_lo16(words[21]);
+    out->cand_dst_h = gta4l_work_hi16(words[21]);
+    out->mid_flags = words[22];
+    out->cand_passes = gta4l_work_lo16(words[23]);
+    out->cand_draws = gta4l_work_hi16(words[23]);
+    out->reuse_checked = words[24] & 0xFFu;
+    out->reuse_hits = (words[24] >> 8) & 0xFFu;
+    out->reuse_miss_sig = (words[24] >> 16) & 0xFFu;
+    out->reuse_miss_gen = (words[24] >> 24) & 0xFFu;
+    out->reuse_rej_external = words[25] & 0xFFu;
+    out->reuse_rej_load = (words[25] >> 8) & 0xFFu;
+    out->reuse_rej_body = (words[25] >> 16) & 0xFFu;
+    out->reuse_rej_untracked = (words[25] >> 24) & 0xFFu;
+    out->large_area_kpx = gta4l_work_lo16(words[26]);
+    out->blend_area_kpx = gta4l_work_hi16(words[26]);
     out->fence = (uint64_t)out->fence_lo | ((uint64_t)out->fence_hi << 32);
     out->submit_time_us = (uint64_t)out->submit_time_lo | ((uint64_t)out->submit_time_hi << 32);
     return 0;
@@ -173,6 +215,63 @@ static inline int gta4l_work_row_decode(const uint32_t row[2u + GTA4L_WORK_WORDS
 {
     if (!row || row[0] != GTA4L_WORK_WORDS) return -1;
     return gta4l_work_decode(&row[2], fence_lo, out);
+}
+
+/*
+ * Newest-first bounded scan of the 512-row Note ring: validates magic/checksum/guards and a
+ * stable snapshot; counts torn candidates, duplicate same-sequence rows and conflicting
+ * same-fence rows with different sequences. A conflict rejects the lookup (ambiguity).
+ * The counters (torn/dup/conflict) accumulate; any may be NULL.
+ */
+static inline int gta4l_work_scan_rows(const volatile uint32_t *rows, uint32_t count, uint32_t look,
+                                       uint32_t fence_lo, struct gta4l_work_record *out,
+                                       uint32_t *torn, uint32_t *dup, uint32_t *conflict)
+{
+    if (!rows || !out || !count || !fence_lo) return -1;
+    if (look > 256u) look = 256u;
+    if (look > count) look = count;
+    enum { kRowWords = 2 + GTA4L_WORK_WORDS };
+    int found = 0;
+    int conflict_seen = 0;
+    uint32_t torn_n = 0u, dup_n = 0u, conf_n = 0u;
+    struct gta4l_work_record best;
+    memset(&best, 0, sizeof best);
+    for (uint32_t k = 0; k < look; ++k) {
+        const uint32_t pos = (count - 1u - k) & (GTA4L_WORK_ROWS - 1u);
+        const volatile uint32_t *row = rows + pos * kRowWords;
+        const uint32_t r0 = row[0];
+        uint32_t w[GTA4L_WORK_WORDS];
+        for (uint32_t i = 0; i < GTA4L_WORK_WORDS; ++i) w[i] = row[2u + i];
+        if (w[2] != fence_lo) continue;
+        const uint32_t r0b = row[0];
+        const int stable = r0 == GTA4L_WORK_WORDS && r0b == r0 &&
+            w[1] == row[3] && w[2] == row[4] && w[27] == row[2u + 27u] &&
+            w[28] == row[2u + 28u] && w[29] == row[2u + 29u];
+        struct gta4l_work_record rec;
+        memset(&rec, 0, sizeof rec);
+        const int ok = stable && w[3] == 0u &&
+            gta4l_work_decode(w, fence_lo, &rec) == 0;
+        if (!ok) {
+            if (!found) torn_n += 1u;
+            continue;
+        }
+        if (!found) {
+            best = rec;
+            found = 1;
+        } else if (rec.seq == best.seq) {
+            dup_n += 1u;
+        } else {
+            conflict_seen = 1;
+            conf_n += 1u;
+        }
+    }
+    if (torn && torn_n) *torn += torn_n;
+    if (conflict && conf_n) *conflict += conf_n;
+    if (found && conflict_seen) return -1;
+    if (!found) return -1;
+    if (dup && dup_n) *dup += dup_n;
+    *out = best;
+    return 0;
 }
 
 /* Wrap-safe comparisons for u32 ring fences. */

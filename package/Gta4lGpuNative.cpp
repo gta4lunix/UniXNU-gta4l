@@ -842,17 +842,27 @@ volatile uint32_t gMissStage[GTA4L_WAIT_COUNT], gArmLate2ms, gArmLate5ms;
 // gta4l-nm-work=1 (gpu188): phase-1 workload census attribution. Frames count phase-1 latches; class 0 is unknown/no note;
 // classes 1..5 are gta4l_work_class. Miss counts sum to the existing stage totals including class 0.
 uint32_t gWork;
-volatile uint32_t gWorkFrames, gWorkMatched, gWorkTorn, gWorkMissing, gWorkExhausted, gWorkStale, gWorkDup;
+volatile uint32_t gWorkFrames, gWorkMatched, gWorkTorn, gWorkMissing, gWorkExhausted, gWorkStale, gWorkDup,
+    gWorkConflict, gWorkOvf;
 volatile uint32_t gWorkCpValid, gWorkCpInvalid;
 volatile uint32_t gWorkClsFrames[GTA4L_WORK_CLASS_COUNT], gWorkClsMiss[GTA4L_WORK_CLASS_COUNT],
     gWorkClsLate2[GTA4L_WORK_CLASS_COUNT], gWorkClsLate5[GTA4L_WORK_CLASS_COUNT],
     gWorkClsArmed[GTA4L_WORK_CLASS_COUNT], gWorkClsCpN[GTA4L_WORK_CLASS_COUNT];
 volatile uint64_t gWorkClsCpUs[GTA4L_WORK_CLASS_COUNT], gWorkClsArea[GTA4L_WORK_CLASS_COUNT],
     gWorkClsBlend[GTA4L_WORK_CLASS_COUNT];
-volatile uint32_t gWorkGestFrames[5], gWorkGestMatch[5], gWorkGestMiss[5][GTA4L_WORK_CLASS_COUNT];
+volatile uint32_t gWorkClsCandFrames[GTA4L_WORK_CLASS_COUNT], gWorkClsCandMiss[GTA4L_WORK_CLASS_COUNT],
+    gWorkClsCandCpN[GTA4L_WORK_CLASS_COUNT], gWorkClsInt[GTA4L_WORK_CLASS_COUNT],
+    gWorkClsMulti[GTA4L_WORK_CLASS_COUNT], gWorkClsCandInt[GTA4L_WORK_CLASS_COUNT],
+    gWorkClsCandMulti[GTA4L_WORK_CLASS_COUNT];
+volatile uint64_t gWorkClsCandCpUs[GTA4L_WORK_CLASS_COUNT];
+volatile uint32_t gWorkGestFrames[5], gWorkGestMatch[5], gWorkGestMiss[5][GTA4L_WORK_CLASS_COUNT],
+    gWorkGestInt[5], gWorkGestMulti[5], gWorkGestCandInt[5], gWorkGestCandMulti[5],
+    gWorkGestCandFrames[5], gWorkGestCandMiss[5], gWorkGestCandCpN[5];
+volatile uint64_t gWorkGestCandCpUs[5];
 volatile uint32_t gWorkCopySeq[3], gWorkCopyGap[3], gWorkCopyGapMiss[3];
 volatile uint32_t gWorkCopySubFrames, gWorkCopySubMiss, gWorkCopySubAdjFrames, gWorkCopySubAdjMiss;
 volatile uint32_t gWorkCopySwPend, gWorkCopyHwInc;
+volatile uint32_t gWorkCopyOrder[5], gWorkCopyOrderMiss[5], gWorkCopyInv[6];
 volatile uint32_t gWorkLastMatchedSeq, gWorkSeqEpoch;
 volatile uint64_t gActiveLatchVsyncPrev, gActiveLatchUsPrev;
 volatile int32_t gActiveLastSlot = -1;
@@ -2750,6 +2760,8 @@ struct FlipAsync {
     bool copyPendingSw, copyHwIncomplete;
     uint32_t workValid, workClass, workSeqKind;
     uint8_t workCopyGapBucket;   // 0..2 valid CP gap bucket, 3 invalid
+    uint8_t workCandidate;       // Note is a full-panel blend consuming a mid target
+    uint8_t workCopyCat;         // 0 no copy / 1 forward / 2 reverse / 3 same / 4 invalid
     bool workCopyBlocked;        // producer submitted while the previous copy-back still ran (observed fence)
     PresentSurface *src, *dst;
     gta4l_present_copy back;
@@ -2777,43 +2789,19 @@ static bool workLookupNote(const FlipAsync &a, struct gta4l_work_record *out)
     const uint32_t count = native_adreno_pass_count;
     if (!count) {gWorkMissing = gWorkMissing + 1; return false;}
     const uint32_t look = count < 256u ? count : 256u;
-    constexpr uint32_t kRows = 512u, kRowWords = 2u + GTA4L_WORK_WORDS;
-    bool found = false;
     struct gta4l_work_record best{};
-    uint32_t torn_cand = 0u, dup = 0u;
-    for (uint32_t k = 0; k < look; ++k) {
-        const uint32_t pos = (count - 1u - k) & (kRows - 1u);
-        volatile uint32_t *const row = rows + pos * kRowWords;
-        const uint32_t r0 = row[0];
-        uint32_t w[GTA4L_WORK_WORDS];
-        for (uint32_t i = 0; i < GTA4L_WORK_WORDS; ++i) w[i] = row[2u + i];
-        if (w[2] != a.exactWant) continue;
-        const uint32_t r0b = row[0];
-        const bool stable = r0 == GTA4L_WORK_WORDS && r0b == r0 &&
-            w[1] == row[3] && w[2] == row[4] && w[27] == row[2u + 27u] &&
-            w[28] == row[2u + 28u] && w[29] == row[2u + 29u];
-        struct gta4l_work_record rec{};
-        const bool ok = stable && w[3] == 0u &&
-            gta4l_work_decode(w, a.exactWant, &rec) == 0;
-        if (!ok) {
-            if (!found) torn_cand = torn_cand + 1u;
-            continue;
+    uint32_t torn = 0u, dup = 0u, conf = 0u;
+    const int ok = gta4l_work_scan_rows(rows, count, look, a.exactWant, &best, &torn, &dup, &conf);
+    if (torn) gWorkTorn = gWorkTorn + torn;
+    if (dup) gWorkDup = gWorkDup + dup;
+    if (conf) {gWorkConflict = gWorkConflict + conf; return false;}
+    if (ok != 0) {
+        if (!torn) {
+            if (look < count) gWorkExhausted = gWorkExhausted + 1;
+            else gWorkMissing = gWorkMissing + 1;
         }
-        if (!found) {
-            best = rec;
-            found = true;
-        } else if (rec.seq == best.seq) {
-            dup = dup + 1u;
-        }
-    }
-    if (!found) {
-        if (torn_cand) gWorkTorn = gWorkTorn + torn_cand;
-        else if (look < count) gWorkExhausted = gWorkExhausted + 1;
-        else gWorkMissing = gWorkMissing + 1;
         return false;
     }
-    if (torn_cand) gWorkTorn = gWorkTorn + torn_cand;
-    if (dup) gWorkDup = gWorkDup + dup;
     const uint32_t last = gWorkLastMatchedSeq;
     if (last != 0u && (int32_t)(best.seq - last) <= 0) {
         gWorkStale = gWorkStale + 1;
@@ -2848,16 +2836,25 @@ static bool workTimelineUs(uint32_t fence, uint32_t epoch0, uint64_t *outStart, 
 static void workResetLoop()
 {
     gWorkFrames = 0; gWorkMatched = 0; gWorkTorn = 0; gWorkMissing = 0;
-    gWorkExhausted = 0; gWorkStale = 0; gWorkDup = 0;
+    gWorkExhausted = 0; gWorkStale = 0; gWorkDup = 0; gWorkConflict = 0; gWorkOvf = 0;
     gWorkCpValid = 0; gWorkCpInvalid = 0;
     for (unsigned c = 0; c < GTA4L_WORK_CLASS_COUNT; ++c) {
         gWorkClsFrames[c] = 0; gWorkClsMiss[c] = 0; gWorkClsLate2[c] = 0; gWorkClsLate5[c] = 0;
         gWorkClsArmed[c] = 0; gWorkClsCpN[c] = 0;
         gWorkClsCpUs[c] = 0; gWorkClsArea[c] = 0; gWorkClsBlend[c] = 0;
+        gWorkClsCandFrames[c] = 0; gWorkClsCandMiss[c] = 0; gWorkClsCandCpN[c] = 0;
+        gWorkClsCandCpUs[c] = 0; gWorkClsInt[c] = 0; gWorkClsMulti[c] = 0;
+        gWorkClsCandInt[c] = 0; gWorkClsCandMulti[c] = 0;
         for (unsigned g = 0; g < 5u; ++g) gWorkGestMiss[g][c] = 0;
     }
-    for (unsigned g = 0; g < 5u; ++g) {gWorkGestFrames[g] = 0; gWorkGestMatch[g] = 0;}
+    for (unsigned g = 0; g < 5u; ++g) {
+        gWorkGestFrames[g] = 0; gWorkGestMatch[g] = 0; gWorkGestInt[g] = 0; gWorkGestMulti[g] = 0;
+        gWorkGestCandInt[g] = 0; gWorkGestCandMulti[g] = 0; gWorkGestCandFrames[g] = 0;
+        gWorkGestCandMiss[g] = 0; gWorkGestCandCpN[g] = 0; gWorkGestCandCpUs[g] = 0;
+    }
     for (unsigned b = 0; b < 3u; ++b) {gWorkCopySeq[b] = 0; gWorkCopyGap[b] = 0; gWorkCopyGapMiss[b] = 0;}
+    for (unsigned b = 0; b < 5u; ++b) {gWorkCopyOrder[b] = 0; gWorkCopyOrderMiss[b] = 0;}
+    for (unsigned b = 0; b < 6u; ++b) gWorkCopyInv[b] = 0;
     gWorkCopySubFrames = 0; gWorkCopySubMiss = 0; gWorkCopySubAdjFrames = 0; gWorkCopySubAdjMiss = 0;
     gWorkCopySwPend = 0; gWorkCopyHwInc = 0;
 }
@@ -2871,6 +2868,11 @@ static void workAttributeMiss(const FlipAsync &a, uint32_t stage, uint32_t lateU
     for (uint32_t i = 0; i < n; ++i) {
         gWorkClsMiss[cls] = gWorkClsMiss[cls] + 1u;
         gWorkGestMiss[gi][cls] = gWorkGestMiss[gi][cls] + 1u;
+        if (a.workCandidate) {
+            gWorkClsCandMiss[cls] = gWorkClsCandMiss[cls] + 1u;
+            gWorkGestCandMiss[gi] = gWorkGestCandMiss[gi] + 1u;
+        }
+        if (a.workCopyCat < 5u) gWorkCopyOrderMiss[a.workCopyCat] = gWorkCopyOrderMiss[a.workCopyCat] + 1u;
         if (stage == GTA4L_WAIT_LATCH) gWorkClsArmed[cls] = gWorkClsArmed[cls] + 1u;
         if (stage == GTA4L_WAIT_ARM && lateUs <= 2000u) gWorkClsLate2[cls] = gWorkClsLate2[cls] + 1u;
         if (stage == GTA4L_WAIT_ARM && lateUs <= 5000u) gWorkClsLate5[cls] = gWorkClsLate5[cls] + 1u;
@@ -3021,22 +3023,26 @@ void flipAsyncFinish()
                 const bool haveNote = workLookupNote(a, &wr);
                 const uint32_t cls = haveNote && wr.primary_class < GTA4L_WORK_CLASS_COUNT
                     ? wr.primary_class : 0u;
+                const bool cand = haveNote && (wr.features & GTA4L_WORK_F_CAND_FULL_BLEND) != 0u;
                 a.workValid = haveNote ? 1u : 0u;
                 a.workClass = cls;
+                a.workCandidate = cand ? 1u : 0u;
                 a.workSeqKind = 0u;
                 a.workCopyGapBucket = 3u;
                 a.workCopyBlocked = false;
+                a.workCopyCat = 4u;
                 gWorkFrames = gWorkFrames + 1u;
                 gWorkClsFrames[cls] = gWorkClsFrames[cls] + 1u;
+                if (cand) {
+                    gWorkClsCandFrames[cls] = gWorkClsCandFrames[cls] + 1u;
+                    gWorkGestCandFrames[gi] = gWorkGestCandFrames[gi] + 1u;
+                }
                 if (haveNote) {
                     gWorkMatched = gWorkMatched + 1u;
                     gWorkGestMatch[gi] = gWorkGestMatch[gi] + 1u;
                     gWorkClsArea[cls] = gWorkClsArea[cls] + wr.large_area_kpx;
                     gWorkClsBlend[cls] = gWorkClsBlend[cls] + wr.blend_area_kpx;
-                }
-                if (a.copyFence) {
-                    if (a.copyPendingSw) gWorkCopySwPend = gWorkCopySwPend + 1u;
-                    if (a.copyHwIncomplete) gWorkCopyHwInc = gWorkCopyHwInc + 1u;
+                    if (wr.overflow) gWorkOvf = gWorkOvf + 1u;
                 }
                 uint64_t cs = 0, ce = 0, cus = 0;
                 const bool cpOk = a.exactFence && a.exactRing == 0u &&
@@ -3046,34 +3052,73 @@ void flipAsyncFinish()
                     gWorkCpValid = gWorkCpValid + 1u;
                     gWorkClsCpN[cls] = gWorkClsCpN[cls] + 1u;
                     gWorkClsCpUs[cls] = gWorkClsCpUs[cls] + cus;
-                    if (a.copyFence && a.copyFence <= 0xFFFFFFFFull && a.copyEpoch == a.recovery0 &&
-                        gta4l_fence_before(uint32_t(a.copyFence), a.exactWant)) {
-                        uint64_t bs = 0, be = 0, bus = 0;
-                        if (workTimelineUs(uint32_t(a.copyFence), a.copyEpoch, &bs, &be, &bus) && be <= cs) {
-                            const uint64_t gapUs = ((cs - be) * 10u) / 192u;
-                            const int bucket = gta4l_work_gap_bucket(gapUs);
-                            const uint32_t seqKind =
-                                (uint32_t(a.exactWant) - uint32_t(a.copyFence)) == 1u ? 1u : 2u;
-                            gWorkCopySeq[seqKind] = gWorkCopySeq[seqKind] + 1u;
-                            gWorkCopyGap[bucket] = gWorkCopyGap[bucket] + 1u;
-                            a.workSeqKind = seqKind;
-                            a.workCopyGapBucket = uint8_t(bucket);
-                            const uint64_t settledFence =
-                                __atomic_load_n(&gBackSettledFence, __ATOMIC_ACQUIRE);
-                            const uint64_t settledUs = __atomic_load_n(&gBackSettledUs, __ATOMIC_ACQUIRE);
-                            if (haveNote && wr.submit_time_us &&
-                                settledFence == uint64_t(uint32_t(a.copyFence)) &&
-                                settledUs > wr.submit_time_us &&
-                                a.recovery0 == native_adreno_recovery[0]) {
-                                a.workCopyBlocked = true;
-                                gWorkCopySubFrames = gWorkCopySubFrames + 1u;
-                                if (seqKind == 1u) gWorkCopySubAdjFrames = gWorkCopySubAdjFrames + 1u;
-                            }
-                        }
+                    if (cand) {
+                        gWorkClsCandCpN[cls] = gWorkClsCandCpN[cls] + 1u;
+                        gWorkClsCandCpUs[cls] = gWorkClsCandCpUs[cls] + cus;
+                        gWorkGestCandCpN[gi] = gWorkGestCandCpN[gi] + 1u;
+                        gWorkGestCandCpUs[gi] = gWorkGestCandCpUs[gi] + cus;
                     }
                 } else {
                     gWorkCpInvalid = gWorkCpInvalid + 1u;
                 }
+                if (a.copyFence) {
+                    if (a.copyPendingSw) gWorkCopySwPend = gWorkCopySwPend + 1u;
+                    if (a.copyHwIncomplete) gWorkCopyHwInc = gWorkCopyHwInc + 1u;
+                    if (a.copyEpoch != a.recovery0) {
+                        a.workCopyCat = 4u;
+                        gWorkCopyInv[0] = gWorkCopyInv[0] + 1u;
+                    } else if (!(a.exactFence && a.exactRing == 0u && a.exactWant != 0u &&
+                                 a.recovery0 == native_adreno_recovery[0])) {
+                        a.workCopyCat = 4u;
+                        gWorkCopyInv[1] = gWorkCopyInv[1] + 1u;
+                    } else if (a.copyFence > 0xFFFFFFFFull) {
+                        a.workCopyCat = 4u;
+                        gWorkCopyInv[2] = gWorkCopyInv[2] + 1u;
+                    } else {
+                        const uint32_t cf = uint32_t(a.copyFence);
+                        if (cf == a.exactWant) {
+                            a.workCopyCat = 3u;
+                        } else if (gta4l_fence_before(a.exactWant, cf)) {
+                            a.workCopyCat = 2u;   // producer fence precedes the previous copy-back fence
+                        } else if (!cpOk) {
+                            a.workCopyCat = 4u;
+                            gWorkCopyInv[3] = gWorkCopyInv[3] + 1u;
+                        } else {
+                            uint64_t bs = 0, be = 0, bus = 0;
+                            if (!workTimelineUs(cf, a.copyEpoch, &bs, &be, &bus)) {
+                                a.workCopyCat = 4u;
+                                gWorkCopyInv[4] = gWorkCopyInv[4] + 1u;
+                            } else if (be > cs) {
+                                a.workCopyCat = 4u;
+                                gWorkCopyInv[5] = gWorkCopyInv[5] + 1u;
+                            } else {
+                                a.workCopyCat = 1u;
+                                const uint64_t gapUs = ((cs - be) * 10u) / 192u;
+                                const int bucket = gta4l_work_gap_bucket(gapUs);
+                                const uint32_t seqKind = (a.exactWant - cf) == 1u ? 1u : 2u;
+                                gWorkCopySeq[seqKind] = gWorkCopySeq[seqKind] + 1u;
+                                gWorkCopyGap[bucket] = gWorkCopyGap[bucket] + 1u;
+                                a.workSeqKind = seqKind;
+                                a.workCopyGapBucket = uint8_t(bucket);
+                                const uint64_t settledFence =
+                                    __atomic_load_n(&gBackSettledFence, __ATOMIC_ACQUIRE);
+                                const uint64_t settledUs = __atomic_load_n(&gBackSettledUs, __ATOMIC_ACQUIRE);
+                                if (haveNote && wr.submit_time_us &&
+                                    settledFence == uint64_t(cf) &&
+                                    settledUs > wr.submit_time_us &&
+                                    a.recovery0 == native_adreno_recovery[0]) {
+                                    a.workCopyBlocked = true;
+                                    gWorkCopySubFrames = gWorkCopySubFrames + 1u;
+                                    if (seqKind == 1u) gWorkCopySubAdjFrames = gWorkCopySubAdjFrames + 1u;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    a.workCopyCat = 0u;
+                }
+                if (a.workCopyCat < 5u)
+                    gWorkCopyOrder[a.workCopyCat] = gWorkCopyOrder[a.workCopyCat] + 1u;
             }
             if (gActiveLatchUsPrev && a.latchUs > gActiveLatchUsPrev) {
                 const uint64_t dtUs = a.latchUs - gActiveLatchUsPrev;
@@ -3088,6 +3133,25 @@ void flipAsyncFinish()
                     if (dticks < 1) dticks = 1;
                     const unsigned hb = dticks >= 6 ? 5u : unsigned(dticks - 1);
                     gLatchRefreshHist[hb] = gLatchRefreshHist[hb] + 1;
+                    {
+                        const uint32_t clsI = a.workValid && a.workClass < GTA4L_WORK_CLASS_COUNT
+                            ? a.workClass : 0u;
+                        const uint32_t giI = gGestureIdx <= 4u ? gGestureIdx : 0u;
+                        gWorkClsInt[clsI] = gWorkClsInt[clsI] + 1u;
+                        gWorkGestInt[giI] = gWorkGestInt[giI] + 1u;
+                        if (a.workCandidate) {
+                            gWorkClsCandInt[clsI] = gWorkClsCandInt[clsI] + 1u;
+                            gWorkGestCandInt[giI] = gWorkGestCandInt[giI] + 1u;
+                        }
+                        if (dticks > 1) {
+                            gWorkClsMulti[clsI] = gWorkClsMulti[clsI] + 1u;
+                            gWorkGestMulti[giI] = gWorkGestMulti[giI] + 1u;
+                            if (a.workCandidate) {
+                                gWorkClsCandMulti[clsI] = gWorkClsCandMulti[clsI] + 1u;
+                                gWorkGestCandMulti[giI] = gWorkGestCandMulti[giI] + 1u;
+                            }
+                        }
+                    }
                     if (dticks > 1) {
                         const uint32_t missed = uint32_t(dticks - 1);
                         gActiveLatchMisses = gActiveLatchMisses + missed;
@@ -4228,16 +4292,21 @@ void touchScript(void *, wait_result_t)
                    (unsigned long long)motionWsN, avg(motionWsUs, motionWsN),
                    (unsigned long long)motionKernN, avg(motionKernUs, motionKernN));
             if (gWork) {
-                GN_LOG("touch work loop %u f=%u m=%u cpv=%u cpbad=%u torn=%u missing=%u exh=%u stale=%u dup=%u",
+                GN_LOG("touch work loop %u f=%u m=%u cpv=%u cpbad=%u torn=%u missing=%u exh=%u stale=%u dup=%u conf=%u ovf=%u",
                        k, gWorkFrames, gWorkMatched, gWorkCpValid, gWorkCpInvalid, gWorkTorn, gWorkMissing,
-                       gWorkExhausted, gWorkStale, gWorkDup);
-                GN_LOG("touch work copy loop %u sw=%u hw=%u seq=%u/%u gap=%u/%u/%u gmiss=%u/%u/%u blk=%u/%u blkadj=%u/%u",
+                       gWorkExhausted, gWorkStale, gWorkDup, gWorkConflict, gWorkOvf);
+                GN_LOG("touch work copy loop %u sw=%u hw=%u seq=%u/%u gap=%u/%u/%u gmiss=%u/%u/%u blk=%u/%u blkadj=%u/%u order=%u/%u/%u/%u/%u omiss=%u/%u/%u/%u/%u inv=%u/%u/%u/%u/%u/%u",
                        k, gWorkCopySwPend, gWorkCopyHwInc, gWorkCopySeq[1], gWorkCopySeq[2],
                        gWorkCopyGap[0], gWorkCopyGap[1], gWorkCopyGap[2], gWorkCopyGapMiss[0],
                        gWorkCopyGapMiss[1], gWorkCopyGapMiss[2], gWorkCopySubFrames, gWorkCopySubMiss,
-                       gWorkCopySubAdjFrames, gWorkCopySubAdjMiss);
+                       gWorkCopySubAdjFrames, gWorkCopySubAdjMiss,
+                       gWorkCopyOrder[0], gWorkCopyOrder[1], gWorkCopyOrder[2], gWorkCopyOrder[3], gWorkCopyOrder[4],
+                       gWorkCopyOrderMiss[0], gWorkCopyOrderMiss[1], gWorkCopyOrderMiss[2],
+                       gWorkCopyOrderMiss[3], gWorkCopyOrderMiss[4],
+                       gWorkCopyInv[0], gWorkCopyInv[1], gWorkCopyInv[2], gWorkCopyInv[3],
+                       gWorkCopyInv[4], gWorkCopyInv[5]);
                 for (unsigned blk = 0; blk < 2u; ++blk) {
-                    char wl[384];
+                    char wl[512];
                     size_t used = (size_t)snprintf(wl, sizeof wl, "touch work class%c loop %u", blk ? 'B' : 'A', k);
                     for (unsigned c = blk * 3u; c < blk * 3u + 3u && used < sizeof wl; ++c) {
                         const uint32_t frames = gWorkClsFrames[c];
@@ -4250,6 +4319,22 @@ void touchScript(void *, wait_result_t)
                             (unsigned long long)areaMean, (unsigned long long)blendMean);
                     }
                     if (used < sizeof wl) GN_LOG("%s", wl);
+                    used = (size_t)snprintf(wl, sizeof wl, "touch work cand%c loop %u", blk ? 'B' : 'A', k);
+                    for (unsigned c = blk * 3u; c < blk * 3u + 3u && used < sizeof wl; ++c) {
+                        const uint32_t cpN = gWorkClsCandCpN[c];
+                        const uint64_t cpMean = cpN ? gWorkClsCandCpUs[c] / cpN : 0u;
+                        used += (size_t)snprintf(wl + used, sizeof wl - used,
+                            " c%u=%u/%u/%u/%llu", c, gWorkClsCandFrames[c], gWorkClsCandMiss[c], cpN,
+                            (unsigned long long)cpMean);
+                    }
+                    if (used < sizeof wl) GN_LOG("%s", wl);
+                    used = (size_t)snprintf(wl, sizeof wl, "touch work int%c loop %u", blk ? 'B' : 'A', k);
+                    for (unsigned c = blk * 3u; c < blk * 3u + 3u && used < sizeof wl; ++c) {
+                        used += (size_t)snprintf(wl + used, sizeof wl - used,
+                            " c%u=%u/%u/%u/%u", c, gWorkClsInt[c], gWorkClsMulti[c],
+                            gWorkClsCandInt[c], gWorkClsCandMulti[c]);
+                    }
+                    if (used < sizeof wl) GN_LOG("%s", wl);
                 }
                 {
                     char wl[384];
@@ -4259,6 +4344,22 @@ void touchScript(void *, wait_result_t)
                             " g%u=%u/%u/%u/%u/%u/%u/%u/%u", g, gWorkGestFrames[g], gWorkGestMatch[g],
                             gWorkGestMiss[g][0], gWorkGestMiss[g][1], gWorkGestMiss[g][2], gWorkGestMiss[g][3],
                             gWorkGestMiss[g][4], gWorkGestMiss[g][5]);
+                    }
+                    if (used < sizeof wl) GN_LOG("%s", wl);
+                    used = (size_t)snprintf(wl, sizeof wl, "touch work gcand loop %u", k);
+                    for (unsigned g = 0; g < 5u && used < sizeof wl; ++g) {
+                        const uint32_t cpN = gWorkGestCandCpN[g];
+                        const uint64_t cpMean = cpN ? gWorkGestCandCpUs[g] / cpN : 0u;
+                        used += (size_t)snprintf(wl + used, sizeof wl - used,
+                            " g%u=%u/%u/%u/%llu", g, gWorkGestCandFrames[g], gWorkGestCandMiss[g], cpN,
+                            (unsigned long long)cpMean);
+                    }
+                    if (used < sizeof wl) GN_LOG("%s", wl);
+                    used = (size_t)snprintf(wl, sizeof wl, "touch work gint loop %u", k);
+                    for (unsigned g = 0; g < 5u && used < sizeof wl; ++g) {
+                        used += (size_t)snprintf(wl + used, sizeof wl - used,
+                            " g%u=%u/%u/%u/%u", g, gWorkGestInt[g], gWorkGestMulti[g],
+                            gWorkGestCandInt[g], gWorkGestCandMulti[g]);
                     }
                     if (used < sizeof wl) GN_LOG("%s", wl);
                 }
