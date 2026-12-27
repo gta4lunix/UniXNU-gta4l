@@ -236,35 +236,36 @@ static inline int gta4l_work_row_decode(const uint32_t row[2u + GTA4L_WORK_WORDS
 }
 
 /*
- * gta4l-nm-work=2 (gpu194/gpu199): schema 5 (GWP5) fence-correlated compositor pass-profile sample record.
- * The same Method 18 kind 1 ring row layout (count=30, pid, words[0..29]) is used. Magic 'GWP5';
- * words[29] is FNV-1a over words[0..28]. Samples are reaped asynchronously by NativeMetal after
- * their GPU fence completes and keyed by the original producer fence; the kernel joins them to its
- * bounded latch table and logs durable per-loop/per-pattern/per-gesture summaries.
+ * gta4l-nm-work=2 (gpu201): schema 6 (GWP6) fence-correlated compositor pass-profile sample record.
+ * The same Method 18 kind 1 ring row layout (count=30, pid, words[0..29]) is used. Magic 'GWP6';
+ * words[29] is FNV-1a over words[0..28]. Schema 6 adds partial-occlusion measurements for the mode-1
+ * detail pass (hole/union-mask scissor opportunities, per-draw GPU-time-weighted bounds, top draw
+ * ordinal and quality counters) and drops the schema 5 bbox/texture/sampler/blend payload.
  */
-#define GTA4L_WORK2_MAGIC 0x47575035u /* 'GWP5' */
+#define GTA4L_WORK2_MAGIC 0x47575036u /* 'GWP6' */
 #define GTA4L_WORK2_WORDS 30u
 #define GTA4L_WORK2_META_PATTERN_MASK 7u
 #define GTA4L_WORK2_META_MODE_SHIFT 3u
 #define GTA4L_WORK2_META_MODE_MASK 7u
 #define GTA4L_WORK2_META_DETAIL_VALID (1u << 6)
-#define GTA4L_WORK2_META_GEOM0 (1u << 7)
-#define GTA4L_WORK2_META_GEOM1 (1u << 8)
-#define GTA4L_WORK2_META_TARGET_ATTR (1u << 9)
-#define GTA4L_WORK2_META_TEX0_ATTR (1u << 10)
-#define GTA4L_WORK2_META_SAMPLER0 (1u << 11)
-#define GTA4L_WORK2_META_TIMING_OK (1u << 12)
-#define GTA4L_WORK2_META_SECOND_DRAW (1u << 13)
-#define GTA4L_WORK2_META_D0_TS_VALID (1u << 14)
-#define GTA4L_WORK2_META_CENSUS_OVF (1u << 15)
-#define GTA4L_WORK2_META_CLASS_SHIFT 16u
-#define GTA4L_WORK2_META_ENTRY_TRUNC (1u << 20)
-#define GTA4L_WORK2_META_DRAW_TRUNC (1u << 21)
-#define GTA4L_WORK2_META_D1_TS_VALID (1u << 22)
-#define GTA4L_WORK2_META_SAMP_ABSENT (1u << 23)
-#define GTA4L_WORK2_META_SAMP_UNRES (1u << 24)
-#define GTA4L_WORK2_META_SAMP_ZERO (1u << 25)
-#define GTA4L_WORK2_META_DRAW_TEX_OK (1u << 26)
+#define GTA4L_WORK2_META_SECOND_DRAW (1u << 7)
+#define GTA4L_WORK2_META_D0_TS_VALID (1u << 8)
+#define GTA4L_WORK2_META_D1_TS_VALID (1u << 9)
+#define GTA4L_WORK2_META_TIMING_OK (1u << 10)
+#define GTA4L_WORK2_META_ENTRY_TRUNC (1u << 11)
+#define GTA4L_WORK2_META_DRAW_TRUNC (1u << 12)
+#define GTA4L_WORK2_META_CENSUS_OVF (1u << 13)
+#define GTA4L_WORK2_META_TARGET_ATTR (1u << 14)
+#define GTA4L_WORK2_META_OCC_VALID (1u << 15)
+#define GTA4L_WORK2_META_OCC_CAND (1u << 16)
+#define GTA4L_WORK2_META_OCC_OPT (1u << 17)
+#define GTA4L_WORK2_META_OCC_GEOM (1u << 18)
+#define GTA4L_WORK2_META_OCC_UNPROV (1u << 19)
+#define GTA4L_WORK2_META_OCC_UNION (1u << 20)
+#define GTA4L_WORK2_META_OCC_OVF (1u << 21)
+#define GTA4L_WORK2_META_OCC_TS_GAP (1u << 22)
+#define GTA4L_WORK2_META_CLASS_SHIFT 24u
+#define GTA4L_WORK2_META_CLASS_MASK 0xFu
 #define GTA4L_WORK2_META_SEL_SHIFT 28u
 #define GTA4L_WORK2_META_SEL_MASK 0xFu
 #define GTA4L_WORK2_ATTR_RESOLVED (1u << 0)
@@ -273,6 +274,29 @@ static inline int gta4l_work_row_decode(const uint32_t row[2u + GTA4L_WORK_WORDS
 #define GTA4L_WORK2_ATTR_SCANOUT_CAP (1u << 13)
 #define GTA4L_WORK2_ATTR_HOST_IMPORT (1u << 14)
 #define GTA4L_WORK2_ATTR_VIEW (1u << 15)
+
+/* words[28] low 16: partial-occlusion quality/status flags (mirrors NativeMetal OCC_F_*). */
+#define GTA4L_WORK2_OCC_VALID (1u << 0)
+#define GTA4L_WORK2_OCC_NO_TRACE (1u << 1)
+#define GTA4L_WORK2_OCC_PASS_NONZERO (1u << 2)
+#define GTA4L_WORK2_OCC_MISMATCH (1u << 3)
+#define GTA4L_WORK2_OCC_TRUNC (1u << 4)
+#define GTA4L_WORK2_OCC_UNPROVEN (1u << 5)
+#define GTA4L_WORK2_OCC_TS_GAP (1u << 6)
+#define GTA4L_WORK2_OCC_UNION (1u << 7)
+#define GTA4L_WORK2_OCC_OVF (1u << 8)
+#define GTA4L_WORK2_OCC_NO_CAND (1u << 9)
+#define GTA4L_WORK2_OCC_FALLBACK (1u << 10)
+#define GTA4L_WORK2_OCC_NO_PASS_TIME (1u << 11)
+#define GTA4L_WORK2_OCC_WHY_SHIFT 12u
+
+/* words[26]: top candidate draw ordinal/flags/us; words[27]: top save/region kpx. */
+#define GTA4L_WORK2_TOP_GEOM (1u << 0)
+#define GTA4L_WORK2_TOP_REMOVABLE (1u << 1)
+#define GTA4L_WORK2_TOP_OPT (1u << 2)
+#define GTA4L_WORK2_TOP_BLEND (1u << 3)
+#define GTA4L_WORK2_TOP_PREMUL (1u << 4)
+#define GTA4L_WORK2_TOP_UNION (1u << 5)
 
 struct gta4l_work2_record {
     uint32_t valid;
@@ -304,19 +328,26 @@ struct gta4l_work2_record {
     uint32_t d0_us;
     uint32_t d1_us;
     uint32_t pair_tail_us;
-    uint32_t blend0;
-    uint32_t blend1;
-    uint32_t bbox0[4];
-    uint32_t bbox1[4];
-    uint32_t tex0_w;
-    uint32_t tex0_h;
-    uint32_t tex0_attr;
-    uint32_t d0_ord;
-    uint32_t d1_ord;
-    uint32_t sampler0;
-    uint32_t shader_hash;
-    uint32_t tex_count;
-    uint32_t tex_more;
+    uint32_t n_surv;
+    uint32_t n_geom;
+    uint32_t n_cand;
+    uint32_t n_opt;
+    uint32_t n_cov;
+    uint32_t n_union;
+    uint32_t n_cap;
+    uint32_t save_kpx;
+    uint32_t save_opt_kpx;
+    uint32_t cover_kpx;
+    uint32_t w_strict_us;
+    uint32_t w_opt_us;
+    uint32_t top_ord;
+    uint32_t top_flags;
+    uint32_t top_us;
+    uint32_t top_save_kpx;
+    uint32_t top_region_kpx;
+    uint32_t occ_flags;
+    uint32_t ts_bad;
+    uint32_t align_bad;
     uint64_t fence;
 };
 
@@ -349,7 +380,7 @@ static inline int gta4l_work2_decode(const uint32_t words[GTA4L_WORK2_WORDS], ui
     out->meta = words[4];
     out->pattern = words[4] & GTA4L_WORK2_META_PATTERN_MASK;
     out->sample_mode = (words[4] >> GTA4L_WORK2_META_MODE_SHIFT) & GTA4L_WORK2_META_MODE_MASK;
-    out->class_id = (words[4] >> GTA4L_WORK2_META_CLASS_SHIFT) & 0xFu;
+    out->class_id = (words[4] >> GTA4L_WORK2_META_CLASS_SHIFT) & GTA4L_WORK2_META_CLASS_MASK;
     out->flags = words[4];
     out->total_passes = gta4l_work2_lo16(words[5]);
     out->timed_passes = gta4l_work2_hi16(words[5]);
@@ -371,25 +402,26 @@ static inline int gta4l_work2_decode(const uint32_t words[GTA4L_WORK2_WORDS], ui
     out->d0_us = words[16];
     out->d1_us = words[17];
     out->pair_tail_us = words[18];
-    out->blend0 = words[19];
-    out->blend1 = words[20];
-    out->bbox0[0] = gta4l_work2_lo16(words[21]);
-    out->bbox0[1] = gta4l_work2_hi16(words[21]);
-    out->bbox0[2] = gta4l_work2_lo16(words[22]);
-    out->bbox0[3] = gta4l_work2_hi16(words[22]);
-    out->bbox1[0] = gta4l_work2_lo16(words[23]);
-    out->bbox1[1] = gta4l_work2_hi16(words[23]);
-    out->bbox1[2] = gta4l_work2_lo16(words[24]);
-    out->bbox1[3] = gta4l_work2_hi16(words[24]);
-    out->tex0_w = gta4l_work2_lo16(words[25]);
-    out->tex0_h = gta4l_work2_hi16(words[25]);
-    out->tex0_attr = words[26] & 0xFFFFu;
-    out->d0_ord = (words[26] >> 16) & 0xFFu;
-    out->d1_ord = (words[26] >> 24) & 0xFFu;
-    out->sampler0 = words[27];
-    out->shader_hash = words[28] & 0xFFFFu;
-    out->tex_count = (words[28] >> 16) & 0xFFu;
-    out->tex_more = (words[28] >> 24) & 0xFFu;
+    out->n_surv = gta4l_work2_lo16(words[19]);
+    out->n_geom = gta4l_work2_hi16(words[19]);
+    out->n_cand = gta4l_work2_lo16(words[20]);
+    out->n_opt = gta4l_work2_hi16(words[20]);
+    out->n_cov = gta4l_work2_lo16(words[21]);
+    out->n_union = gta4l_work2_hi16(words[21]);
+    out->save_kpx = gta4l_work2_lo16(words[22]);
+    out->save_opt_kpx = gta4l_work2_hi16(words[22]);
+    out->cover_kpx = gta4l_work2_lo16(words[23]);
+    out->n_cap = gta4l_work2_hi16(words[23]);
+    out->w_strict_us = words[24];
+    out->w_opt_us = words[25];
+    out->top_ord = words[26] & 0xFFu;
+    out->top_flags = (words[26] >> 8) & 0xFFu;
+    out->top_us = words[26] >> 16;
+    out->top_save_kpx = gta4l_work2_lo16(words[27]);
+    out->top_region_kpx = gta4l_work2_hi16(words[27]);
+    out->occ_flags = words[28] & 0xFFFFu;
+    out->ts_bad = (words[28] >> 16) & 0xFFu;
+    out->align_bad = words[28] >> 24;
     return 0;
 }
 
@@ -398,12 +430,6 @@ static inline int gta4l_work2_row_decode(const uint32_t row[2u + GTA4L_WORK2_WOR
 {
     if (!row || row[0] != GTA4L_WORK2_WORDS) return -1;
     return gta4l_work2_decode(&row[2], 0u, out);
-}
-
-static inline uint32_t gta4l_work2_bbox_kpx(const uint32_t b[4])
-{
-    if (b[2] <= b[0] || b[3] <= b[1]) return 0u;
-    return (uint32_t)(((uint64_t)(b[2] - b[0]) * (uint64_t)(b[3] - b[1]) + 999u) / 1000u);
 }
 
 /*

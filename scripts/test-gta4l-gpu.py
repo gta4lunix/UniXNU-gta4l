@@ -531,12 +531,12 @@ def check_work(scratch):
     assert 'touch work mid loop' in native and 'touch work reuse loop' in native and 'touch work gcp loop' in native
     assert 'native_adreno_pass_log' in native and 'native_adreno_pass_count' in native
     # gta4l-nm-work=2 (gpu194): schema 4 GWP4 profile sample record and fence-correlated join.
-    assert '#define GTA4L_WORK2_MAGIC 0x47575035u' in header
+    assert '#define GTA4L_WORK2_MAGIC 0x47575036u' in header
     assert '#define GTA4L_WORK2_WORDS 30u' in header
-    assert 'gta4l_work2_decode' in header and 'gta4l_work2_bbox_kpx' in header
+    assert 'gta4l_work2_decode' in header and 'GTA4L_WORK2_OCC_VALID' in header
     assert 'gta4l-nm-work=2' in native and 'work2ScanNotesLocked' in native
     assert 'touch work2 loop' in native and 'touch work2 pat loop' in native
-    assert 'touch work2 meta loop' in native and 'touch work2 gest loop' in native
+    assert 'touch work2 occf loop' in native and 'touch work2 occgp loop' in native and 'touch work2 occ loop' in native and 'touch work2 gest loop' in native
     assert 'touch work2 cp loop' in native and 'touch work2 late' in native
     out = compile_run(scratch, 'test-gpu-work', [WORK_TEST],
                       r'^PASS gta4l gpu work \((\d+) checks\)$')
@@ -547,10 +547,10 @@ def check_work(scratch):
         text = ff.read_text()
         assert 'const WORK_MAGIC: u32 = 0x4757_4B03;' in text
         assert 'const WORK_WORDS: usize = 30;' in text
-        assert 'const WORK2_MAGIC: u32 = 0x4757_5035;' in text
+        assert 'const WORK2_MAGIC: u32 = 0x4757_5036;' in text
         assert 'const WORK2_WORDS: usize = 30;' in text
         assert 'work_reuse' in text and 'WorkReuseDelta' in text
-        assert 'work2_pack_note' in text and 'fn work2_geom' in text
+        assert 'work2_pack_note' in text and 'fn work2_occl_eval' in text
         assert 'gta4l-nm-work=2' in text
     pr = ROOT / '.cache/gpu-native/NativeMetal/rust/metal-plan/src/pass_reuse.rs'
     if pr.is_file():

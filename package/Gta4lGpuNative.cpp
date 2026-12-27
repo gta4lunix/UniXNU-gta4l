@@ -889,34 +889,44 @@ struct Work2SampleWait {
     uint32_t valid, gen, seq;
     struct gta4l_work2_record rec;
 };
+#define GTA4L_WORK2_OCC_LOG_MAX 64u
+struct Work2OccSample {
+    uint32_t valid, loop, gesture, pattern, mode, missed, cp_us, interval_us;
+    uint32_t occ_flags, ts_bad, align_bad;
+    uint32_t top_ord, top_flags, top_us, top_save_kpx, top_region_kpx;
+    uint32_t n_surv, n_geom, n_cand, n_opt, n_cov, n_union, n_cap;
+    uint32_t save_kpx, save_opt_kpx, cover_kpx;
+    uint32_t w_strict_us, w_opt_us;
+    uint64_t fence;
+};
 struct Work2LoopStats {
-    uint32_t samples, samples_seen, expected, seq_mismatch, late_samples, detail, geom0, geom1, target_known, tex_known, sampler_known;
-    uint32_t timing_bad, census_ovf, pattern_mismatch, blend0_en, blend1_en;
-    uint32_t blend0_premul, blend1_premul;
+    uint32_t samples, samples_seen, expected, seq_mismatch, late_samples, detail;
+    uint32_t occ_valid, occ_bad, occ_fallback;
+    uint32_t timing_bad, census_ovf, pattern_mismatch;
     uint32_t entry_trunc, draw_trunc, second_draw, d0_valid, d1_valid;
-    uint32_t sampler_absent, sampler_unres, sampler_zero, draw_tex_ok;
-    uint32_t pat_samples[5], pat_detail[5], pat_geom0[5], pat_geom1[5], pat_target_known[5], pat_tex_known[5];
-    uint32_t pat_tgt_cls[5][4], pat_tex_cls[5][4];
-    uint32_t pat_tgt_wmax[5], pat_tgt_hmax[5], pat_tgt_fmt[5], pat_tgt_fmt_alt[5];
-    uint32_t pat_tgt_lay[5], pat_tgt_lay_alt[5], pat_tgt_ls[5][4];
-    uint32_t pat_tex_wmax[5], pat_tex_hmax[5], pat_tex_fmt[5], pat_tex_fmt_alt[5];
-    uint32_t pat_tex_lay[5], pat_tex_lay_alt[5];
-    uint32_t pat_sampler_lin[5], pat_sampler_near[5], pat_sampler_zero[5], pat_sampler_abs[5], pat_sampler_unres[5];
-    uint32_t pat_shader[5], pat_shader_alt[5];
-    uint32_t pat_blend0_en[5], pat_blend1_en[5], pat_blend0_premul[5], pat_blend1_premul[5];
-    uint32_t pat_entry_trunc[5], pat_draw_trunc[5], pat_second[5], pat_d0_valid[5], pat_d1_valid[5], pat_draw_tex[5];
-    uint32_t pat_pass_ord_max[5], pat_d0_ord_max[5], pat_d1_ord_max[5];
+    uint32_t pat_samples[5], pat_detail[5], pat_occ_valid[5], pat_occ_bad[5], pat_occ_fallback[5];
+    uint32_t pat_entry_trunc[5], pat_draw_trunc[5], pat_second[5], pat_d0_valid[5], pat_d1_valid[5];
+    uint32_t pat_occ_flag[5][16];
+    uint32_t pat_occ_why[5][16];
+    uint64_t pat_occ_surv[5], pat_occ_geom[5], pat_occ_cand[5], pat_occ_opt[5], pat_occ_cov[5];
+    uint64_t pat_occ_union[5], pat_occ_cap[5], pat_occ_save[5], pat_occ_save_opt[5], pat_occ_cover[5];
+    uint64_t pat_occ_wstrict[5], pat_occ_wopt[5], pat_occ_tsbad[5], pat_occ_alignbad[5];
     uint32_t sel_counts[16];
     uint32_t mode_samples[4];
     uint64_t mode_body[4];
     uint32_t gest_samples[5], gest_samp_n[5];
     uint64_t gest_body[5], gest_samp_us[5];
     uint32_t gp_samples[5][5], gpm_samples[5][5][4], gp_miss[5][5][5];
+    uint32_t gp_occ_valid[5][5], gp_occ_bad[5][5];
+    uint64_t gp_occ_surv[5][5], gp_occ_geom[5][5], gp_occ_cand[5][5], gp_occ_opt[5][5];
+    uint64_t gp_occ_save[5][5], gp_occ_save_opt[5][5], gp_occ_wstrict[5][5], gp_occ_wopt[5][5];
     uint64_t gp_body[5][5], gp_cp_n[5][5], gp_cp_us[5][5], gpm_body[5][5][4];
     uint64_t body_us, timed_us, full_us, mid_us, tail_us, slow_us, d0_us, d1_us, pair_tail_us;
     uint64_t pat_body[5], pat_timed[5], pat_full[5], pat_mid[5], pat_tail[5], pat_slow[5];
-    uint64_t pat_d0[5], pat_d1[5], pat_pair_tail[5], pat_bbox0[5], pat_bbox1[5], pat_tgt_kpx[5], pat_detail_kpx[5];
+    uint64_t pat_d0[5], pat_d1[5], pat_pair_tail[5];
     uint64_t cp_all_n[5], cp_all_us[5], cp_samp_n[5], cp_samp_us[5];
+    uint32_t occ_log_n, occ_log_drop;
+    struct Work2OccSample occ_log[GTA4L_WORK2_OCC_LOG_MAX];
 };
 struct Work2LateEntry {
     uint32_t valid, origin, samples, detail, gest, pat, mode;
@@ -2950,23 +2960,6 @@ static uint32_t work2Pattern(const struct gta4l_work_record *wr)
     if ((wr->full_main_passes + wr->full_small_passes) == 1u && wr->large_blend_draws != 0u) return 2u;
     return 0u;
 }
-static uint32_t work2TargetClass(uint32_t attr)
-{
-    if ((attr & GTA4L_WORK2_ATTR_RESOLVED) == 0u) return 3u;
-    if ((attr & (GTA4L_WORK2_ATTR_EXT_KIND | GTA4L_WORK2_ATTR_EXT_SHARED | GTA4L_WORK2_ATTR_HOST_IMPORT)) != 0u) return 2u;
-    if ((attr & GTA4L_WORK2_ATTR_SCANOUT_CAP) != 0u) return 1u;
-    return 0u;
-}
-static bool work2BlendPremul(uint32_t bw)
-{
-    return (bw & 1u) != 0u && ((bw >> 1) & 0xFu) == 1u && ((bw >> 5) & 0xFu) == 5u;
-}
-static void work2FirstAlt(uint32_t *first, uint32_t *alt, uint32_t v)
-{
-    if (!*first) *first = v;
-    else if (*first != v) *alt = *alt + 1u;
-}
-
 static void work2Lock(void) { if (gWork2Lock) IOSimpleLockLock(gWork2Lock); }
 static void work2Unlock(void) { if (gWork2Lock) IOSimpleLockUnlock(gWork2Lock); }
 static void work2JoinLocked(const struct gta4l_work2_record *rec, const Work2Latch *la)
@@ -3027,8 +3020,6 @@ static void work2JoinLocked(const struct gta4l_work2_record *rec, const Work2Lat
     s.pat_d0[pat] += rec->d0_us;
     s.pat_d1[pat] += rec->d1_us;
     s.pat_pair_tail[pat] += rec->pair_tail_us;
-    s.pat_bbox0[pat] += gta4l_work2_bbox_kpx(rec->bbox0);
-    s.pat_bbox1[pat] += gta4l_work2_bbox_kpx(rec->bbox1);
     s.cp_samp_n[pat] = s.cp_samp_n[pat] + 1u;
     s.cp_samp_us[pat] = s.cp_samp_us[pat] + la->cp_us;
     s.gest_samp_n[gest] = s.gest_samp_n[gest] + 1u;
@@ -3041,9 +3032,6 @@ static void work2JoinLocked(const struct gta4l_work2_record *rec, const Work2Lat
         s.gpm_samples[gest][pat][mode] = s.gpm_samples[gest][pat][mode] + 1u;
         s.gpm_body[gest][pat][mode] += rec->body_us;
     }
-    if (rec->slow_pass_ord > s.pat_pass_ord_max[pat]) s.pat_pass_ord_max[pat] = rec->slow_pass_ord;
-    if (rec->d0_ord > s.pat_d0_ord_max[pat]) s.pat_d0_ord_max[pat] = rec->d0_ord;
-    if (rec->d1_ord > s.pat_d1_ord_max[pat]) s.pat_d1_ord_max[pat] = rec->d1_ord;
     {
         const uint32_t sel = (rec->flags >> GTA4L_WORK2_META_SEL_SHIFT) & GTA4L_WORK2_META_SEL_MASK;
         if (sel < 16u) s.sel_counts[sel] = s.sel_counts[sel] + 1u;
@@ -3068,101 +3056,91 @@ static void work2JoinLocked(const struct gta4l_work2_record *rec, const Work2Lat
         s.d1_valid = s.d1_valid + 1u;
         s.pat_d1_valid[pat] = s.pat_d1_valid[pat] + 1u;
     }
-    if (rec->flags & GTA4L_WORK2_META_SAMP_ABSENT) {
-        s.sampler_absent = s.sampler_absent + 1u;
-        s.pat_sampler_abs[pat] = s.pat_sampler_abs[pat] + 1u;
-    }
-    if (rec->flags & GTA4L_WORK2_META_SAMP_UNRES) {
-        s.sampler_unres = s.sampler_unres + 1u;
-        s.pat_sampler_unres[pat] = s.pat_sampler_unres[pat] + 1u;
-    }
-    if (rec->flags & GTA4L_WORK2_META_SAMP_ZERO) {
-        s.sampler_zero = s.sampler_zero + 1u;
-        s.pat_sampler_zero[pat] = s.pat_sampler_zero[pat] + 1u;
-    }
-    if (rec->flags & GTA4L_WORK2_META_DRAW_TEX_OK) {
-        s.draw_tex_ok = s.draw_tex_ok + 1u;
-        s.pat_draw_tex[pat] = s.pat_draw_tex[pat] + 1u;
-    }
     if (rec->flags & GTA4L_WORK2_META_DETAIL_VALID) {
         s.detail = s.detail + 1u;
         s.pat_detail[pat] = s.pat_detail[pat] + 1u;
-    }
-    if (rec->flags & GTA4L_WORK2_META_GEOM0) {
-        s.geom0 = s.geom0 + 1u;
-        s.pat_geom0[pat] = s.pat_geom0[pat] + 1u;
-    }
-    if (rec->flags & GTA4L_WORK2_META_GEOM1) {
-        s.geom1 = s.geom1 + 1u;
-        s.pat_geom1[pat] = s.pat_geom1[pat] + 1u;
-    }
-    if (rec->slow_flags & (1u << 8)) s.pat_tgt_ls[pat][0] = s.pat_tgt_ls[pat][0] + 1u;
-    if (rec->slow_flags & (1u << 9)) s.pat_tgt_ls[pat][1] = s.pat_tgt_ls[pat][1] + 1u;
-    if (rec->slow_flags & (1u << 3)) s.pat_tgt_ls[pat][2] = s.pat_tgt_ls[pat][2] + 1u;
-    if (rec->slow_flags & (1u << 4)) s.pat_tgt_ls[pat][3] = s.pat_tgt_ls[pat][3] + 1u;
-    if ((rec->flags & GTA4L_WORK2_META_TARGET_ATTR) != 0u) {
-        const uint32_t tcls = work2TargetClass(rec->target_attr);
-        const bool first = s.pat_target_known[pat] == 0u;
-        s.target_known = s.target_known + 1u;
-        s.pat_target_known[pat] = s.pat_target_known[pat] + 1u;
-        s.pat_tgt_cls[pat][tcls] = s.pat_tgt_cls[pat][tcls] + 1u;
-        if (rec->target_w > s.pat_tgt_wmax[pat]) s.pat_tgt_wmax[pat] = rec->target_w;
-        if (rec->target_h > s.pat_tgt_hmax[pat]) s.pat_tgt_hmax[pat] = rec->target_h;
-        if (rec->target_w && rec->target_h) {
-            const uint64_t tk = (uint64_t(rec->target_w) * rec->target_h + 999ull) / 1000ull;
-            s.pat_tgt_kpx[pat] += tk;
-            if (rec->flags & GTA4L_WORK2_META_DETAIL_VALID) s.pat_detail_kpx[pat] += tk;
+        const bool occ_valid = (rec->flags & GTA4L_WORK2_META_OCC_VALID) != 0u;
+        const uint32_t of = rec->occ_flags;
+        for (unsigned b = 0; b < 12u; ++b) {
+            if (of & (1u << b)) s.pat_occ_flag[pat][b] = s.pat_occ_flag[pat][b] + 1u;
         }
-        if (first) s.pat_tgt_fmt[pat] = rec->slow_fmt;
-        else if (s.pat_tgt_fmt[pat] != rec->slow_fmt) s.pat_tgt_fmt_alt[pat] = s.pat_tgt_fmt_alt[pat] + 1u;
-        const uint32_t tlay = (rec->target_attr >> 9) & 3u;
-        if (first) s.pat_tgt_lay[pat] = tlay;
-        else if (s.pat_tgt_lay[pat] != tlay) s.pat_tgt_lay_alt[pat] = s.pat_tgt_lay_alt[pat] + 1u;
-    } else {
-        s.pat_tgt_cls[pat][3] = s.pat_tgt_cls[pat][3] + 1u;
-    }
-    if ((rec->flags & GTA4L_WORK2_META_TEX0_ATTR) != 0u) {
-        const uint32_t xcls = work2TargetClass(rec->tex0_attr);
-        const bool first = s.pat_tex_known[pat] == 0u;
-        s.tex_known = s.tex_known + 1u;
-        s.pat_tex_known[pat] = s.pat_tex_known[pat] + 1u;
-        s.pat_tex_cls[pat][xcls] = s.pat_tex_cls[pat][xcls] + 1u;
-        if (rec->tex0_w > s.pat_tex_wmax[pat]) s.pat_tex_wmax[pat] = rec->tex0_w;
-        if (rec->tex0_h > s.pat_tex_hmax[pat]) s.pat_tex_hmax[pat] = rec->tex0_h;
-        const uint32_t xfmt = (rec->tex0_attr >> 1) & 0xFFu;
-        const uint32_t xlay = (rec->tex0_attr >> 9) & 3u;
-        if (first) { s.pat_tex_fmt[pat] = xfmt; s.pat_tex_lay[pat] = xlay; }
-        else {
-            if (s.pat_tex_fmt[pat] != xfmt) s.pat_tex_fmt_alt[pat] = s.pat_tex_fmt_alt[pat] + 1u;
-            if (s.pat_tex_lay[pat] != xlay) s.pat_tex_lay_alt[pat] = s.pat_tex_lay_alt[pat] + 1u;
+        if (of & GTA4L_WORK2_OCC_PASS_NONZERO) {
+            const uint32_t why = (of >> GTA4L_WORK2_OCC_WHY_SHIFT) & 0xFu;
+            s.pat_occ_why[pat][why] = s.pat_occ_why[pat][why] + 1u;
+        }
+        if (occ_valid) {
+            s.occ_valid = s.occ_valid + 1u;
+            s.pat_occ_valid[pat] = s.pat_occ_valid[pat] + 1u;
+            s.gp_occ_valid[gest][pat] = s.gp_occ_valid[gest][pat] + 1u;
+            s.pat_occ_surv[pat] += rec->n_surv;
+            s.pat_occ_geom[pat] += rec->n_geom;
+            s.pat_occ_cand[pat] += rec->n_cand;
+            s.pat_occ_opt[pat] += rec->n_opt;
+            s.pat_occ_cov[pat] += rec->n_cov;
+            s.pat_occ_union[pat] += rec->n_union;
+            s.pat_occ_cap[pat] += rec->n_cap;
+            s.pat_occ_save[pat] += rec->save_kpx;
+            s.pat_occ_save_opt[pat] += rec->save_opt_kpx;
+            s.pat_occ_cover[pat] += rec->cover_kpx;
+            s.pat_occ_wstrict[pat] += rec->w_strict_us;
+            s.pat_occ_wopt[pat] += rec->w_opt_us;
+            s.pat_occ_tsbad[pat] += rec->ts_bad;
+            s.pat_occ_alignbad[pat] += rec->align_bad;
+            s.gp_occ_surv[gest][pat] += rec->n_surv;
+            s.gp_occ_geom[gest][pat] += rec->n_geom;
+            s.gp_occ_cand[gest][pat] += rec->n_cand;
+            s.gp_occ_opt[gest][pat] += rec->n_opt;
+            s.gp_occ_save[gest][pat] += rec->save_kpx;
+            s.gp_occ_save_opt[gest][pat] += rec->save_opt_kpx;
+            s.gp_occ_wstrict[gest][pat] += rec->w_strict_us;
+            s.gp_occ_wopt[gest][pat] += rec->w_opt_us;
+        } else {
+            s.occ_bad = s.occ_bad + 1u;
+            s.pat_occ_bad[pat] = s.pat_occ_bad[pat] + 1u;
+            s.gp_occ_bad[gest][pat] = s.gp_occ_bad[gest][pat] + 1u;
+            if (of & GTA4L_WORK2_OCC_FALLBACK) {
+                s.occ_fallback = s.occ_fallback + 1u;
+                s.pat_occ_fallback[pat] = s.pat_occ_fallback[pat] + 1u;
+            }
+        }
+        if (s.occ_log_n < GTA4L_WORK2_OCC_LOG_MAX) {
+            Work2OccSample &e = s.occ_log[s.occ_log_n++];
+            e.valid = occ_valid ? 1u : 0u;
+            e.loop = la->loop;
+            e.gesture = gest;
+            e.pattern = pat;
+            e.mode = mode;
+            e.missed = la->missed;
+            e.cp_us = la->cp_us;
+            e.interval_us = la->interval_us;
+            e.occ_flags = of;
+            e.ts_bad = rec->ts_bad;
+            e.align_bad = rec->align_bad;
+            e.top_ord = rec->top_ord;
+            e.top_flags = rec->top_flags;
+            e.top_us = rec->top_us;
+            e.top_save_kpx = rec->top_save_kpx;
+            e.top_region_kpx = rec->top_region_kpx;
+            e.n_surv = rec->n_surv;
+            e.n_geom = rec->n_geom;
+            e.n_cand = rec->n_cand;
+            e.n_opt = rec->n_opt;
+            e.n_cov = rec->n_cov;
+            e.n_union = rec->n_union;
+            e.n_cap = rec->n_cap;
+            e.save_kpx = rec->save_kpx;
+            e.save_opt_kpx = rec->save_opt_kpx;
+            e.cover_kpx = rec->cover_kpx;
+            e.w_strict_us = rec->w_strict_us;
+            e.w_opt_us = rec->w_opt_us;
+            e.fence = rec->fence;
+        } else {
+            s.occ_log_drop = s.occ_log_drop + 1u;
         }
     }
-    if ((rec->flags & GTA4L_WORK2_META_SAMPLER0) != 0u) {
-        s.sampler_known = s.sampler_known + 1u;
-        const uint32_t mag = (rec->sampler0 >> 1) & 3u, min = (rec->sampler0 >> 3) & 3u;
-        if (mag || min) s.pat_sampler_lin[pat] = s.pat_sampler_lin[pat] + 1u;
-        else s.pat_sampler_near[pat] = s.pat_sampler_near[pat] + 1u;
-    }
-    if (rec->shader_hash) work2FirstAlt(&s.pat_shader[pat], &s.pat_shader_alt[pat], rec->shader_hash);
     if ((rec->flags & GTA4L_WORK2_META_TIMING_OK) == 0u) s.timing_bad = s.timing_bad + 1u;
     if ((rec->flags & GTA4L_WORK2_META_CENSUS_OVF) != 0u) s.census_ovf = s.census_ovf + 1u;
     if (rec->pattern != la->pattern) s.pattern_mismatch = s.pattern_mismatch + 1u;
-    if ((rec->blend0 & 1u) != 0u) {
-        s.blend0_en = s.blend0_en + 1u;
-        s.pat_blend0_en[pat] = s.pat_blend0_en[pat] + 1u;
-    }
-    if ((rec->blend1 & 1u) != 0u) {
-        s.blend1_en = s.blend1_en + 1u;
-        s.pat_blend1_en[pat] = s.pat_blend1_en[pat] + 1u;
-    }
-    if (work2BlendPremul(rec->blend0)) {
-        s.blend0_premul = s.blend0_premul + 1u;
-        s.pat_blend0_premul[pat] = s.pat_blend0_premul[pat] + 1u;
-    }
-    if (work2BlendPremul(rec->blend1)) {
-        s.blend1_premul = s.blend1_premul + 1u;
-        s.pat_blend1_premul[pat] = s.pat_blend1_premul[pat] + 1u;
-    }
 }
 static void work2OnSampleLocked(const struct gta4l_work2_record *rec)
 {
@@ -3415,12 +3393,10 @@ static void work2LogLoop(uint32_t loop)
     memset(gWork2Late, 0, sizeof gWork2Late);
     work2Unlock();
     Work2LoopStats &s = gWork2LogCopy;
-    GN_LOG("touch work2 loop %u exp=%u seen=%u s=%u late=%u seqm=%u detail=%u geom=%u/%u tgt=%u tex=%u samp=%u tbad=%u ovf=%u pmis=%u blend=%u/%u/%u/%u truncE=%u truncD=%u d1p=%u d0v=%u d1v=%u sabs=%u sunr=%u szero=%u dtex=%u inv=%u dropL=%u dropS=%u evictL=%u evictE=%u evictS=%u torn=%u dup=%u stale=%u expL=%u expS=%u pendL=%u pendS=%u lateLog=%u mode=%u/%u/%u/%u",
+    GN_LOG("touch work2 loop %u exp=%u seen=%u s=%u late=%u seqm=%u detail=%u occv=%u occb=%u ofb=%u olog=%u/%u truncE=%u truncD=%u d1p=%u d0v=%u d1v=%u inv=%u dropL=%u dropS=%u evictL=%u evictE=%u evictS=%u torn=%u dup=%u stale=%u expL=%u expS=%u pendL=%u pendS=%u lateLog=%u mode=%u/%u/%u/%u",
            loop, s.expected, s.samples_seen, s.samples, s.late_samples, s.seq_mismatch, s.detail,
-           s.geom0, s.geom1, s.target_known, s.tex_known, s.sampler_known, s.timing_bad, s.census_ovf,
-           s.pattern_mismatch, s.blend0_en, s.blend1_en, s.blend0_premul, s.blend1_premul,
-           s.entry_trunc, s.draw_trunc, s.second_draw, s.d0_valid, s.d1_valid,
-           s.sampler_absent, s.sampler_unres, s.sampler_zero, s.draw_tex_ok, inv,
+           s.occ_valid, s.occ_bad, s.occ_fallback, s.occ_log_n, s.occ_log_drop,
+           s.entry_trunc, s.draw_trunc, s.second_draw, s.d0_valid, s.d1_valid, inv,
            dropL, dropS, evictL, evictE, evictS, torn, dup, stale, expL, expS, pendL, pendS, lateLogs,
            s.mode_samples[0], s.mode_samples[1], s.mode_samples[2], s.mode_samples[3]);
     GN_LOG("touch work2 mode loop %u m0=%u/%llu m1=%u/%llu m2=%u/%llu m3=%u/%llu",
@@ -3445,36 +3421,34 @@ static void work2LogLoop(uint32_t loop)
         if (used < sizeof wl) GN_LOG("%s", wl);
     }
     for (unsigned p = 0; p < 5u; ++p) {
-        if (!s.pat_samples[p] && !s.cp_all_n[p] && !s.pat_tgt_cls[p][0] && !s.pat_tgt_cls[p][1] &&
-            !s.pat_tgt_cls[p][2] && !s.pat_tgt_cls[p][3]) continue;
-        GN_LOG("touch work2 pat loop %u p%u s=%u det=%u g=%u/%u tg=%u/%u/%u/%u tx=%u b=%llu t=%llu f=%llu m=%llu tl=%llu sl=%llu d0=%llu d1=%llu pt=%llu bb=%llu/%llu tk=%llu dk=%llu",
-               loop, p, s.pat_samples[p], s.pat_detail[p], s.pat_geom0[p], s.pat_geom1[p],
-               s.pat_tgt_cls[p][0], s.pat_tgt_cls[p][1], s.pat_tgt_cls[p][2], s.pat_tgt_cls[p][3],
-               s.pat_tex_known[p], (unsigned long long)s.pat_body[p], (unsigned long long)s.pat_timed[p],
+        if (!s.pat_samples[p] && !s.cp_all_n[p]) continue;
+        GN_LOG("touch work2 pat loop %u p%u s=%u det=%u ov=%u ob=%u n=%llu ng=%llu nc=%llu no=%llu cv=%llu un=%llu cap=%llu sk=%llu so=%llu ck=%llu ws=%llu wo=%llu tsb=%llu alb=%llu b=%llu t=%llu f=%llu m=%llu tl=%llu sl=%llu d0=%llu d1=%llu pt=%llu",
+               loop, p, s.pat_samples[p], s.pat_detail[p], s.pat_occ_valid[p], s.pat_occ_bad[p],
+               (unsigned long long)s.pat_occ_surv[p], (unsigned long long)s.pat_occ_geom[p],
+               (unsigned long long)s.pat_occ_cand[p], (unsigned long long)s.pat_occ_opt[p],
+               (unsigned long long)s.pat_occ_cov[p], (unsigned long long)s.pat_occ_union[p],
+               (unsigned long long)s.pat_occ_cap[p], (unsigned long long)s.pat_occ_save[p],
+               (unsigned long long)s.pat_occ_save_opt[p], (unsigned long long)s.pat_occ_cover[p],
+               (unsigned long long)s.pat_occ_wstrict[p], (unsigned long long)s.pat_occ_wopt[p],
+               (unsigned long long)s.pat_occ_tsbad[p], (unsigned long long)s.pat_occ_alignbad[p],
+               (unsigned long long)s.pat_body[p], (unsigned long long)s.pat_timed[p],
                (unsigned long long)s.pat_full[p], (unsigned long long)s.pat_mid[p],
                (unsigned long long)s.pat_tail[p], (unsigned long long)s.pat_slow[p],
                (unsigned long long)s.pat_d0[p], (unsigned long long)s.pat_d1[p],
-               (unsigned long long)s.pat_pair_tail[p], (unsigned long long)s.pat_bbox0[p],
-               (unsigned long long)s.pat_bbox1[p], (unsigned long long)s.pat_tgt_kpx[p],
-               (unsigned long long)s.pat_detail_kpx[p]);
+               (unsigned long long)s.pat_pair_tail[p]);
         if (!s.pat_samples[p]) continue;
-        GN_LOG("touch work2 meta loop %u p%u tw=%u/%u tfg=%u/%u tly=%u/%u tls=%u/%u/%u/%u tc=%u/%u/%u/%u txw=%u/%u txf=%u/%u txly=%u/%u sm=%u/%u/%u sh=%04x/%u b=%u/%u/%u/%u",
-               loop, p, s.pat_tgt_wmax[p], s.pat_tgt_hmax[p], s.pat_tgt_fmt[p], s.pat_tgt_fmt_alt[p],
-               s.pat_tgt_lay[p], s.pat_tgt_lay_alt[p], s.pat_tgt_ls[p][0], s.pat_tgt_ls[p][1],
-               s.pat_tgt_ls[p][2], s.pat_tgt_ls[p][3], s.pat_tex_cls[p][0], s.pat_tex_cls[p][1],
-               s.pat_tex_cls[p][2], s.pat_tex_cls[p][3], s.pat_tex_wmax[p], s.pat_tex_hmax[p],
-               s.pat_tex_fmt[p], s.pat_tex_fmt_alt[p], s.pat_tex_lay[p], s.pat_tex_lay_alt[p],
-               s.pat_sampler_lin[p] + s.pat_sampler_near[p], s.pat_sampler_lin[p], s.pat_sampler_near[p],
-               s.pat_shader[p], s.pat_shader_alt[p], s.pat_blend0_en[p], s.pat_blend0_premul[p],
-               s.pat_blend1_en[p], s.pat_blend1_premul[p]);
-    }
-    for (unsigned p = 0; p < 5u; ++p) {
-        if (!s.pat_samples[p]) continue;
-        GN_LOG("touch work2 qual loop %u p%u tr=%u/%u d1p=%u d0v=%u d1v=%u sa=%u/%u/%u dtex=%u po=%u/%u/%u",
+        GN_LOG("touch work2 qual loop %u p%u tr=%u/%u d1p=%u d0v=%u d1v=%u fb=%u",
                loop, p, s.pat_entry_trunc[p], s.pat_draw_trunc[p], s.pat_second[p],
-               s.pat_d0_valid[p], s.pat_d1_valid[p], s.pat_sampler_abs[p], s.pat_sampler_unres[p],
-               s.pat_sampler_zero[p], s.pat_draw_tex[p], s.pat_pass_ord_max[p],
-               s.pat_d0_ord_max[p], s.pat_d1_ord_max[p]);
+               s.pat_d0_valid[p], s.pat_d1_valid[p], s.pat_occ_fallback[p]);
+        GN_LOG("touch work2 occf loop %u p%u f0=%u f1=%u f2=%u f3=%u f4=%u f5=%u f6=%u f7=%u f8=%u f9=%u f10=%u f11=%u",
+               loop, p, s.pat_occ_flag[p][0], s.pat_occ_flag[p][1], s.pat_occ_flag[p][2],
+               s.pat_occ_flag[p][3], s.pat_occ_flag[p][4], s.pat_occ_flag[p][5],
+               s.pat_occ_flag[p][6], s.pat_occ_flag[p][7], s.pat_occ_flag[p][8],
+               s.pat_occ_flag[p][9], s.pat_occ_flag[p][10], s.pat_occ_flag[p][11]);
+        GN_LOG("touch work2 ocwhy loop %u p%u w1=%u w2=%u w3=%u w4=%u w5=%u w6=%u w7=%u w8=%u",
+               loop, p, s.pat_occ_why[p][1], s.pat_occ_why[p][2], s.pat_occ_why[p][3],
+               s.pat_occ_why[p][4], s.pat_occ_why[p][5], s.pat_occ_why[p][6],
+               s.pat_occ_why[p][7], s.pat_occ_why[p][8]);
     }
     {
         char sl[384];
@@ -3498,6 +3472,26 @@ static void work2LogLoop(uint32_t loop)
                    s.gp_miss[g][p][0], s.gp_miss[g][p][1], s.gp_miss[g][p][2],
                    s.gp_miss[g][p][3], s.gp_miss[g][p][4]);
         }
+    }
+    for (unsigned g = 1; g < 5u; ++g) {
+        for (unsigned p = 0; p < 5u; ++p) {
+            if (!s.gp_samples[g][p]) continue;
+            GN_LOG("touch work2 occgp loop %u g%u p%u v=%u b=%u n=%llu ng=%llu nc=%llu no=%llu sk=%llu so=%llu ws=%llu wo=%llu",
+                   loop, g, p, s.gp_occ_valid[g][p], s.gp_occ_bad[g][p],
+                   (unsigned long long)s.gp_occ_surv[g][p], (unsigned long long)s.gp_occ_geom[g][p],
+                   (unsigned long long)s.gp_occ_cand[g][p], (unsigned long long)s.gp_occ_opt[g][p],
+                   (unsigned long long)s.gp_occ_save[g][p], (unsigned long long)s.gp_occ_save_opt[g][p],
+                   (unsigned long long)s.gp_occ_wstrict[g][p], (unsigned long long)s.gp_occ_wopt[g][p]);
+        }
+    }
+    for (uint32_t i = 0; i < s.occ_log_n && i < GTA4L_WORK2_OCC_LOG_MAX; ++i) {
+        const Work2OccSample &e = s.occ_log[i];
+        GN_LOG("touch work2 occ loop %u g%u p%u m%u fence=%llu v=%u fl=%04x n=%u ng=%u nc=%u no=%u cv=%u un=%u cap=%u sk=%u so=%u ck=%u ws=%u wo=%u ord=%u tf=%02x tus=%u tsk=%u trk=%u tsb=%u alb=%u miss=%u cp=%u int=%u",
+               e.loop, e.gesture, e.pattern, e.mode, (unsigned long long)e.fence, e.valid,
+               e.occ_flags & 0xFFFFu, e.n_surv, e.n_geom, e.n_cand, e.n_opt, e.n_cov, e.n_union,
+               e.n_cap, e.save_kpx, e.save_opt_kpx, e.cover_kpx, e.w_strict_us, e.w_opt_us,
+               e.top_ord, e.top_flags & 0xFFu, e.top_us, e.top_save_kpx, e.top_region_kpx,
+               e.ts_bad, e.align_bad, e.missed, e.cp_us, e.interval_us);
     }
     for (unsigned i = 0; i < 8u; ++i) {
         if (!gWork2LogLate[i].valid) continue;
