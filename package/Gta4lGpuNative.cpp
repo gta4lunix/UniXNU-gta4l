@@ -843,8 +843,17 @@ volatile uint32_t gMissStage[GTA4L_WAIT_COUNT], gArmLate2ms, gArmLate5ms;
 // classes 1..5 are gta4l_work_class. Miss counts sum to the existing stage totals including class 0.
 uint32_t gWork;
 volatile uint32_t gWorkFrames, gWorkMatched, gWorkTorn, gWorkMissing, gWorkExhausted, gWorkStale, gWorkDup,
-    gWorkConflict, gWorkOvf;
+    gWorkConflict, gWorkOvf, gWorkOvfEmit, gWorkOvfSat16, gWorkOvfSat8, gWorkOvfMidCap, gWorkAmbFrames;
 volatile uint32_t gWorkCpValid, gWorkCpInvalid;
+volatile uint32_t gWorkMidPasses, gWorkMidDraws, gWorkMidTargets, gWorkMidUnresolved, gWorkMidSampledGfx,
+    gWorkMidSampledComp, gWorkMidPriv, gWorkMidExt, gWorkMidMaxW, gWorkMidMaxH, gWorkMidFlags,
+    gWorkCandPasses, gWorkCandDraws, gWorkCandStrict, gWorkCandAmbig, gWorkCandSrcW, gWorkCandSrcH,
+    gWorkCandDstW, gWorkCandDstH;
+volatile uint64_t gWorkMidAreaSum, gWorkCandAreaSum, gWorkReuseChk, gWorkReuseHits, gWorkReuseMissSig,
+    gWorkReuseMissGen, gWorkReuseRejExt, gWorkReuseRejLoad, gWorkReuseRejBody, gWorkReuseRejUntracked,
+    gWorkReuseHitsDraws, gWorkReuseHitsKpx, gWorkReuseHitMid, gWorkReuseHitFull;
+volatile uint32_t gWorkGestCpN[5];
+volatile uint64_t gWorkGestCpUs[5];
 volatile uint32_t gWorkClsFrames[GTA4L_WORK_CLASS_COUNT], gWorkClsMiss[GTA4L_WORK_CLASS_COUNT],
     gWorkClsLate2[GTA4L_WORK_CLASS_COUNT], gWorkClsLate5[GTA4L_WORK_CLASS_COUNT],
     gWorkClsArmed[GTA4L_WORK_CLASS_COUNT], gWorkClsCpN[GTA4L_WORK_CLASS_COUNT];
@@ -2837,7 +2846,17 @@ static void workResetLoop()
 {
     gWorkFrames = 0; gWorkMatched = 0; gWorkTorn = 0; gWorkMissing = 0;
     gWorkExhausted = 0; gWorkStale = 0; gWorkDup = 0; gWorkConflict = 0; gWorkOvf = 0;
+    gWorkOvfEmit = 0; gWorkOvfSat16 = 0; gWorkOvfSat8 = 0; gWorkOvfMidCap = 0; gWorkAmbFrames = 0;
     gWorkCpValid = 0; gWorkCpInvalid = 0;
+    gWorkMidPasses = 0; gWorkMidDraws = 0; gWorkMidTargets = 0; gWorkMidUnresolved = 0;
+    gWorkMidSampledGfx = 0; gWorkMidSampledComp = 0; gWorkMidPriv = 0; gWorkMidExt = 0;
+    gWorkMidMaxW = 0; gWorkMidMaxH = 0; gWorkMidFlags = 0;
+    gWorkCandPasses = 0; gWorkCandDraws = 0; gWorkCandStrict = 0; gWorkCandAmbig = 0;
+    gWorkCandSrcW = 0; gWorkCandSrcH = 0; gWorkCandDstW = 0; gWorkCandDstH = 0;
+    gWorkMidAreaSum = 0; gWorkCandAreaSum = 0;
+    gWorkReuseChk = 0; gWorkReuseHits = 0; gWorkReuseMissSig = 0; gWorkReuseMissGen = 0;
+    gWorkReuseRejExt = 0; gWorkReuseRejLoad = 0; gWorkReuseRejBody = 0; gWorkReuseRejUntracked = 0;
+    gWorkReuseHitsDraws = 0; gWorkReuseHitsKpx = 0; gWorkReuseHitMid = 0; gWorkReuseHitFull = 0;
     for (unsigned c = 0; c < GTA4L_WORK_CLASS_COUNT; ++c) {
         gWorkClsFrames[c] = 0; gWorkClsMiss[c] = 0; gWorkClsLate2[c] = 0; gWorkClsLate5[c] = 0;
         gWorkClsArmed[c] = 0; gWorkClsCpN[c] = 0;
@@ -2851,6 +2870,7 @@ static void workResetLoop()
         gWorkGestFrames[g] = 0; gWorkGestMatch[g] = 0; gWorkGestInt[g] = 0; gWorkGestMulti[g] = 0;
         gWorkGestCandInt[g] = 0; gWorkGestCandMulti[g] = 0; gWorkGestCandFrames[g] = 0;
         gWorkGestCandMiss[g] = 0; gWorkGestCandCpN[g] = 0; gWorkGestCandCpUs[g] = 0;
+        gWorkGestCpN[g] = 0; gWorkGestCpUs[g] = 0;
     }
     for (unsigned b = 0; b < 3u; ++b) {gWorkCopySeq[b] = 0; gWorkCopyGap[b] = 0; gWorkCopyGapMiss[b] = 0;}
     for (unsigned b = 0; b < 5u; ++b) {gWorkCopyOrder[b] = 0; gWorkCopyOrderMiss[b] = 0;}
@@ -3043,6 +3063,50 @@ void flipAsyncFinish()
                     gWorkClsArea[cls] = gWorkClsArea[cls] + wr.large_area_kpx;
                     gWorkClsBlend[cls] = gWorkClsBlend[cls] + wr.blend_area_kpx;
                     if (wr.overflow) gWorkOvf = gWorkOvf + 1u;
+                    if (wr.features & GTA4L_WORK_F_OVF_EMIT) gWorkOvfEmit = gWorkOvfEmit + 1u;
+                    if (wr.features & GTA4L_WORK_F_OVF_SAT16) gWorkOvfSat16 = gWorkOvfSat16 + 1u;
+                    if (wr.features & GTA4L_WORK_F_OVF_SAT8) gWorkOvfSat8 = gWorkOvfSat8 + 1u;
+                    if (wr.features & GTA4L_WORK_F_OVF_MIDCAP) gWorkOvfMidCap = gWorkOvfMidCap + 1u;
+                    if (wr.features & GTA4L_WORK_F_CAND_AMBIG) gWorkAmbFrames = gWorkAmbFrames + 1u;
+                    gWorkMidPasses = gWorkMidPasses + wr.mid_passes;
+                    gWorkMidDraws = gWorkMidDraws + wr.mid_draws;
+                    gWorkMidTargets = gWorkMidTargets + wr.mid_targets;
+                    gWorkMidUnresolved = gWorkMidUnresolved + wr.mid_unresolved;
+                    gWorkMidSampledGfx = gWorkMidSampledGfx + wr.mid_sampled_gfx;
+                    gWorkMidSampledComp = gWorkMidSampledComp + wr.mid_sampled_compute;
+                    gWorkMidPriv = gWorkMidPriv + wr.mid_private;
+                    gWorkMidExt = gWorkMidExt + wr.mid_external;
+                    gWorkMidAreaSum = gWorkMidAreaSum + wr.mid_area_kpx;
+                    gWorkMidFlags = gWorkMidFlags | wr.mid_flags;
+                    if (wr.mid_max_w > gWorkMidMaxW) gWorkMidMaxW = wr.mid_max_w;
+                    if (wr.mid_max_h > gWorkMidMaxH) gWorkMidMaxH = wr.mid_max_h;
+                    gWorkCandPasses = gWorkCandPasses + wr.cand_passes;
+                    gWorkCandDraws = gWorkCandDraws + wr.cand_draws;
+                    gWorkCandStrict = gWorkCandStrict + wr.cand_strict_draws;
+                    gWorkCandAmbig = gWorkCandAmbig + wr.cand_ambig_draws;
+                    gWorkCandAreaSum = gWorkCandAreaSum + wr.cand_area_kpx;
+                    if (uint64_t(wr.cand_src_w) * wr.cand_src_h >
+                        uint64_t(gWorkCandSrcW) * gWorkCandSrcH) {
+                        gWorkCandSrcW = wr.cand_src_w;
+                        gWorkCandSrcH = wr.cand_src_h;
+                    }
+                    if (uint64_t(wr.cand_dst_w) * wr.cand_dst_h >
+                        uint64_t(gWorkCandDstW) * gWorkCandDstH) {
+                        gWorkCandDstW = wr.cand_dst_w;
+                        gWorkCandDstH = wr.cand_dst_h;
+                    }
+                    gWorkReuseChk = gWorkReuseChk + wr.reuse_checked;
+                    gWorkReuseHits = gWorkReuseHits + wr.reuse_hits;
+                    gWorkReuseMissSig = gWorkReuseMissSig + wr.reuse_miss_sig;
+                    gWorkReuseMissGen = gWorkReuseMissGen + wr.reuse_miss_gen;
+                    gWorkReuseRejExt = gWorkReuseRejExt + wr.reuse_rej_external;
+                    gWorkReuseRejLoad = gWorkReuseRejLoad + wr.reuse_rej_load;
+                    gWorkReuseRejBody = gWorkReuseRejBody + wr.reuse_rej_body;
+                    gWorkReuseRejUntracked = gWorkReuseRejUntracked + wr.reuse_rej_untracked;
+                    gWorkReuseHitsDraws = gWorkReuseHitsDraws + wr.reuse_hits_draws;
+                    gWorkReuseHitsKpx = gWorkReuseHitsKpx + wr.reuse_hits_kpx;
+                    gWorkReuseHitMid = gWorkReuseHitMid + wr.reuse_hit_mid_passes;
+                    gWorkReuseHitFull = gWorkReuseHitFull + wr.reuse_hit_full_passes;
                 }
                 uint64_t cs = 0, ce = 0, cus = 0;
                 const bool cpOk = a.exactFence && a.exactRing == 0u &&
@@ -3052,6 +3116,8 @@ void flipAsyncFinish()
                     gWorkCpValid = gWorkCpValid + 1u;
                     gWorkClsCpN[cls] = gWorkClsCpN[cls] + 1u;
                     gWorkClsCpUs[cls] = gWorkClsCpUs[cls] + cus;
+                    gWorkGestCpN[gi] = gWorkGestCpN[gi] + 1u;
+                    gWorkGestCpUs[gi] = gWorkGestCpUs[gi] + cus;
                     if (cand) {
                         gWorkClsCandCpN[cls] = gWorkClsCandCpN[cls] + 1u;
                         gWorkClsCandCpUs[cls] = gWorkClsCandCpUs[cls] + cus;
@@ -4292,9 +4358,34 @@ void touchScript(void *, wait_result_t)
                    (unsigned long long)motionWsN, avg(motionWsUs, motionWsN),
                    (unsigned long long)motionKernN, avg(motionKernUs, motionKernN));
             if (gWork) {
-                GN_LOG("touch work loop %u f=%u m=%u cpv=%u cpbad=%u torn=%u missing=%u exh=%u stale=%u dup=%u conf=%u ovf=%u",
+                GN_LOG("touch work loop %u f=%u m=%u cpv=%u cpbad=%u torn=%u missing=%u exh=%u stale=%u dup=%u conf=%u ovf=%u ovfe=%u ovf16=%u ovf8=%u ovfcap=%u amb=%u",
                        k, gWorkFrames, gWorkMatched, gWorkCpValid, gWorkCpInvalid, gWorkTorn, gWorkMissing,
-                       gWorkExhausted, gWorkStale, gWorkDup, gWorkConflict, gWorkOvf);
+                       gWorkExhausted, gWorkStale, gWorkDup, gWorkConflict, gWorkOvf, gWorkOvfEmit,
+                       gWorkOvfSat16, gWorkOvfSat8, gWorkOvfMidCap, gWorkAmbFrames);
+                GN_LOG("touch work mid loop %u mp=%u md=%u mt=%u mu=%u sg=%u sc=%u pr=%u ex=%u area=%llu max=%ux%u flags=%x cand=%u/%u/%u/%u src=%ux%u dst=%ux%u carea=%llu",
+                       k, gWorkMidPasses, gWorkMidDraws, gWorkMidTargets, gWorkMidUnresolved,
+                       gWorkMidSampledGfx, gWorkMidSampledComp, gWorkMidPriv, gWorkMidExt,
+                       (unsigned long long)gWorkMidAreaSum, gWorkMidMaxW, gWorkMidMaxH, gWorkMidFlags,
+                       gWorkCandPasses, gWorkCandDraws, gWorkCandStrict, gWorkCandAmbig,
+                       gWorkCandSrcW, gWorkCandSrcH, gWorkCandDstW, gWorkCandDstH,
+                       (unsigned long long)gWorkCandAreaSum);
+                GN_LOG("touch work reuse loop %u chk=%llu hit=%llu msig=%llu mgen=%llu rej=%llu/%llu/%llu/%llu hd=%llu hk=%llu hmid=%llu hfull=%llu",
+                       k, (unsigned long long)gWorkReuseChk, (unsigned long long)gWorkReuseHits,
+                       (unsigned long long)gWorkReuseMissSig, (unsigned long long)gWorkReuseMissGen,
+                       (unsigned long long)gWorkReuseRejExt, (unsigned long long)gWorkReuseRejLoad,
+                       (unsigned long long)gWorkReuseRejBody, (unsigned long long)gWorkReuseRejUntracked,
+                       (unsigned long long)gWorkReuseHitsDraws, (unsigned long long)gWorkReuseHitsKpx,
+                       (unsigned long long)gWorkReuseHitMid, (unsigned long long)gWorkReuseHitFull);
+                {
+                    char wl[512];
+                    size_t used = (size_t)snprintf(wl, sizeof wl, "touch work gcp loop %u", k);
+                    for (unsigned g = 0; g < 5u && used < sizeof wl; ++g) {
+                        used += (size_t)snprintf(wl + used, sizeof wl - used,
+                            " g%u=%u/%llu/%u/%llu", g, gWorkGestCpN[g], (unsigned long long)gWorkGestCpUs[g],
+                            gWorkGestCandCpN[g], (unsigned long long)gWorkGestCandCpUs[g]);
+                    }
+                    if (used < sizeof wl) GN_LOG("%s", wl);
+                }
                 GN_LOG("touch work copy loop %u sw=%u hw=%u seq=%u/%u gap=%u/%u/%u gmiss=%u/%u/%u blk=%u/%u blkadj=%u/%u order=%u/%u/%u/%u/%u omiss=%u/%u/%u/%u/%u inv=%u/%u/%u/%u/%u/%u",
                        k, gWorkCopySwPend, gWorkCopyHwInc, gWorkCopySeq[1], gWorkCopySeq[2],
                        gWorkCopyGap[0], gWorkCopyGap[1], gWorkCopyGap[2], gWorkCopyGapMiss[0],

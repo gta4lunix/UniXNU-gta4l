@@ -15,7 +15,7 @@
 #include <string.h>
 
 #define GTA4L_WORK_WORDS 30u
-#define GTA4L_WORK_MAGIC 0x47574B02u /* 'GWK' schema 2 */
+#define GTA4L_WORK_MAGIC 0x47574B03u /* 'GWK' schema 3 */
 #define GTA4L_WORK_ROWS 512u
 
 /* words[7] feature bitmap (schema 2). */
@@ -38,6 +38,12 @@
 #define GTA4L_WORK_F_COMPUTE_SCANNED  (1u << 16)
 #define GTA4L_WORK_F_UNKNOWN_DRAW     (1u << 17)
 #define GTA4L_WORK_F_MID_UNRESOLVED   (1u << 18)
+#define GTA4L_WORK_F_OVF_EMIT         (1u << 19)
+#define GTA4L_WORK_F_OVF_SAT16        (1u << 20)
+#define GTA4L_WORK_F_OVF_SAT8         (1u << 21)
+#define GTA4L_WORK_F_OVF_MIDCAP       (1u << 22)
+#define GTA4L_WORK_F_CAND_AMBIG       (1u << 24)
+#define GTA4L_WORK_F_MID_CHAIN        (1u << 25)
 
 /* words[22] mid-target / relationship flags (schema 2). */
 #define GTA4L_WORK_MID_F_LOAD_LOAD          (1u << 0)
@@ -53,6 +59,10 @@
 #define GTA4L_WORK_MID_F_OVERWRITTEN_UNREAD (1u << 10)
 #define GTA4L_WORK_MID_F_SAMPLED_COMPUTE    (1u << 11)
 #define GTA4L_WORK_MID_F_SAMPLED_GFX        (1u << 12)
+#define GTA4L_WORK_MID_F_CHAIN              (1u << 13)
+#define GTA4L_WORK_MID_F_CAND_STRICT        (1u << 14)
+#define GTA4L_WORK_MID_F_CAND_AMBIG         (1u << 15)
+#define GTA4L_WORK_MID_F_TABLE_FULL         (1u << 16)
 
 /* words[8] low byte: primary workload class (mutually exclusive). */
 enum gta4l_work_class {
@@ -86,8 +96,6 @@ struct gta4l_work_record {
     uint32_t full_small_draws;
     uint32_t large_opaque_draws;
     uint32_t large_blend_draws;
-    uint32_t full_sc_opaque_draws;
-    uint32_t full_sc_blend_draws;
     uint32_t mid_passes;
     uint32_t mid_draws;
     uint32_t mid_targets;
@@ -102,6 +110,8 @@ struct gta4l_work_record {
     uint32_t mid_max_h;
     uint32_t cand_passes;
     uint32_t cand_draws;
+    uint32_t cand_strict_draws;
+    uint32_t cand_ambig_draws;
     uint32_t cand_src_w;
     uint32_t cand_src_h;
     uint32_t cand_dst_w;
@@ -115,6 +125,10 @@ struct gta4l_work_record {
     uint32_t reuse_rej_load;
     uint32_t reuse_rej_body;
     uint32_t reuse_rej_untracked;
+    uint32_t reuse_hits_draws;
+    uint32_t reuse_hits_kpx;
+    uint32_t reuse_hit_mid_passes;
+    uint32_t reuse_hit_full_passes;
     uint32_t large_area_kpx;
     uint32_t blend_area_kpx;
     uint64_t fence;
@@ -173,8 +187,6 @@ static inline int gta4l_work_decode(const uint32_t words[GTA4L_WORK_WORDS], uint
     out->full_small_draws = gta4l_work_hi16(words[11]);
     out->large_opaque_draws = gta4l_work_lo16(words[12]);
     out->large_blend_draws = gta4l_work_hi16(words[12]);
-    out->full_sc_opaque_draws = gta4l_work_lo16(words[13]);
-    out->full_sc_blend_draws = gta4l_work_hi16(words[13]);
     out->mid_passes = gta4l_work_lo16(words[14]);
     out->mid_draws = gta4l_work_hi16(words[14]);
     out->mid_targets = gta4l_work_lo16(words[15]);
@@ -192,8 +204,10 @@ static inline int gta4l_work_decode(const uint32_t words[GTA4L_WORK_WORDS], uint
     out->cand_dst_w = gta4l_work_lo16(words[21]);
     out->cand_dst_h = gta4l_work_hi16(words[21]);
     out->mid_flags = words[22];
-    out->cand_passes = gta4l_work_lo16(words[23]);
-    out->cand_draws = gta4l_work_hi16(words[23]);
+    out->cand_passes = words[23] & 0xFFu;
+    out->cand_draws = (words[23] >> 8) & 0xFFu;
+    out->cand_strict_draws = (words[23] >> 16) & 0xFFu;
+    out->cand_ambig_draws = (words[23] >> 24) & 0xFFu;
     out->reuse_checked = words[24] & 0xFFu;
     out->reuse_hits = (words[24] >> 8) & 0xFFu;
     out->reuse_miss_sig = (words[24] >> 16) & 0xFFu;
@@ -202,8 +216,12 @@ static inline int gta4l_work_decode(const uint32_t words[GTA4L_WORK_WORDS], uint
     out->reuse_rej_load = (words[25] >> 8) & 0xFFu;
     out->reuse_rej_body = (words[25] >> 16) & 0xFFu;
     out->reuse_rej_untracked = (words[25] >> 24) & 0xFFu;
+    out->reuse_hits_draws = words[13] & 0xFFu;
+    out->reuse_hits_kpx = ((words[13] >> 8) & 0xFFu) * 4u;
+    out->reuse_hit_mid_passes = (words[13] >> 16) & 0xFFu;
+    out->reuse_hit_full_passes = (words[13] >> 24) & 0xFFu;
     out->large_area_kpx = gta4l_work_lo16(words[26]);
-    out->blend_area_kpx = gta4l_work_hi16(words[26]);
+    out->blend_area_kpx = ((words[8] >> 16) << 16) | gta4l_work_hi16(words[26]);
     out->fence = (uint64_t)out->fence_lo | ((uint64_t)out->fence_hi << 32);
     out->submit_time_us = (uint64_t)out->submit_time_lo | ((uint64_t)out->submit_time_hi << 32);
     return 0;

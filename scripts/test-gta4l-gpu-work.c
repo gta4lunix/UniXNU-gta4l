@@ -28,13 +28,15 @@ static void pack(uint32_t w[GTA4L_WORK_WORDS], uint32_t seq, uint32_t fence_lo)
            GTA4L_WORK_F_MID_SAMPLED_GFX | GTA4L_WORK_F_MID_SAMPLED_COMP |
            GTA4L_WORK_F_CAND_FULL_BLEND | GTA4L_WORK_F_FBF | GTA4L_WORK_F_PAIR |
            GTA4L_WORK_F_REUSE_HITS | GTA4L_WORK_F_REUSE_REJECT |
-           GTA4L_WORK_F_MID_PRIVATE | GTA4L_WORK_F_COMPUTE_SCANNED;
-    w[8] = GTA4L_WORK_CLS_FULL_MID | (1u << 8);
+           GTA4L_WORK_F_MID_PRIVATE | GTA4L_WORK_F_COMPUTE_SCANNED |
+           GTA4L_WORK_F_CAND_AMBIG | GTA4L_WORK_F_MID_CHAIN;
+    // class 4 | valid bit 8 | upper half of 67,200 kpx = 0x0001_0000
+    w[8] = GTA4L_WORK_CLS_FULL_MID | (1u << 8) | 0x00010000u;
     w[9] = lo16(12u, 58u);
     w[10] = lo16(2u, 0u);
     w[11] = lo16(28u, 0u);
     w[12] = lo16(4u, 3u);
-    w[13] = lo16(1u, 1u);
+    w[13] = b4(3u, 7u, 1u, 1u);
     w[14] = lo16(2u, 5u);
     w[15] = lo16(2u, 0u);
     w[16] = lo16(1u, 1u);
@@ -45,11 +47,12 @@ static void pack(uint32_t w[GTA4L_WORK_WORDS], uint32_t seq, uint32_t fence_lo)
     w[21] = lo16(1200u, 2000u);
     w[22] = GTA4L_WORK_MID_F_LOAD_CLEAR | GTA4L_WORK_MID_F_STORE_STORE |
             GTA4L_WORK_MID_F_PRIVATE | GTA4L_WORK_MID_F_CONSUMED_FULL_BLEND |
-            GTA4L_WORK_MID_F_SAMPLED_GFX;
-    w[23] = lo16(1u, 1u);
+            GTA4L_WORK_MID_F_SAMPLED_GFX | GTA4L_WORK_MID_F_CHAIN |
+            GTA4L_WORK_MID_F_CAND_STRICT;
+    w[23] = b4(1u, 2u, 1u, 1u);
     w[24] = b4(4u, 1u, 2u, 1u);
     w[25] = b4(3u, 2u, 1u, 4u);
-    w[26] = lo16(4800u, 2244u);
+    w[26] = lo16(4800u, 67200u & 0xFFFFu);
     w[27] = gta4l_work_checksum(w);
     w[28] = w[1];
     w[29] = w[2];
@@ -69,16 +72,18 @@ int main(void)
     CHECK(r.total_passes == 12u && r.total_draws == 58u);
     CHECK(r.full_main_passes == 2u && r.full_small_passes == 0u);
     CHECK(r.large_opaque_draws == 4u && r.large_blend_draws == 3u);
-    CHECK(r.full_sc_opaque_draws == 1u && r.full_sc_blend_draws == 1u);
     CHECK(r.mid_passes == 2u && r.mid_draws == 5u);
     CHECK(r.mid_targets == 2u && r.mid_unresolved == 0u);
     CHECK(r.mid_sampled_gfx == 1u && r.mid_sampled_compute == 1u);
     CHECK(r.mid_private == 2u && r.mid_external == 0u);
     CHECK(r.mid_area_kpx == 777u && r.mid_max_w == 483u && r.mid_max_h == 803u);
+    CHECK((r.features & GTA4L_WORK_F_CAND_AMBIG) != 0u && (r.features & GTA4L_WORK_F_MID_CHAIN) != 0u);
     CHECK(r.mid_flags == (GTA4L_WORK_MID_F_LOAD_CLEAR | GTA4L_WORK_MID_F_STORE_STORE |
                           GTA4L_WORK_MID_F_PRIVATE | GTA4L_WORK_MID_F_CONSUMED_FULL_BLEND |
-                          GTA4L_WORK_MID_F_SAMPLED_GFX));
-    CHECK(r.cand_passes == 1u && r.cand_draws == 1u);
+                          GTA4L_WORK_MID_F_SAMPLED_GFX | GTA4L_WORK_MID_F_CHAIN |
+                          GTA4L_WORK_MID_F_CAND_STRICT));
+    CHECK(r.cand_passes == 1u && r.cand_draws == 2u);
+    CHECK(r.cand_strict_draws == 1u && r.cand_ambig_draws == 1u);
     CHECK(r.cand_src_w == 483u && r.cand_src_h == 803u);
     CHECK(r.cand_dst_w == 1200u && r.cand_dst_h == 2000u);
     CHECK(r.cand_area_kpx == 2400u);
@@ -86,13 +91,17 @@ int main(void)
     CHECK(r.reuse_miss_sig == 2u && r.reuse_miss_gen == 1u);
     CHECK(r.reuse_rej_external == 3u && r.reuse_rej_load == 2u);
     CHECK(r.reuse_rej_body == 1u && r.reuse_rej_untracked == 4u);
-    CHECK(r.large_area_kpx == 4800u && r.blend_area_kpx == 2244u);
+    CHECK(r.reuse_hits_draws == 3u && r.reuse_hits_kpx == 28u);
+    CHECK(r.reuse_hit_mid_passes == 1u && r.reuse_hit_full_passes == 1u);
+    CHECK(r.large_area_kpx == 4800u && r.blend_area_kpx == 67200u);
     CHECK(r.overflow == 0u);
 
-    // Overflow flag from features/word 8 bit 9.
-    w[7] |= GTA4L_WORK_F_OVERFLOW;
+    // Overflow flag from features/word 8 bit 9 and independent cause bits.
+    w[7] |= GTA4L_WORK_F_OVERFLOW | GTA4L_WORK_F_OVF_SAT16;
     w[27] = gta4l_work_checksum(w);
     CHECK(gta4l_work_decode(w, 0x1234u, &r) == 0 && r.overflow == 1u);
+    CHECK((r.features & GTA4L_WORK_F_OVF_SAT16) != 0u);
+    CHECK((r.features & GTA4L_WORK_F_OVF_SAT8) == 0u);
     pack(w, 7u, 0x1234u);
 
     // Wrong expected fence is refused only when one is supplied.
