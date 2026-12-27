@@ -4,7 +4,7 @@
 
 import unittest
 
-from gta4l_gpu_pacing import summarize
+from gta4l_gpu_pacing import hardware_violations, summarize
 
 
 LOOP = """touch active loop 8 gaps=20 over34=3 p95=40000 mhz=465 gfx3d=465001 msel=465 mv=0
@@ -110,6 +110,32 @@ class TestPacing(unittest.TestCase):
         result = sample(LOOP + frames)
         self.assertEqual(result["home observed"], 0)
         self.assertNotIn("home large ms", result)
+
+    def test_hardware_gate_rejects_recovery_fault_timeout_and_fallback(self):
+        clean = [
+            "GTA4L-GPU g6 metal present t=40 frames=1 timeouts=0 recovered=0 busy=0\n",
+            "GTA4L-GPU g6 metal flip async t=40 flips=1 gpu_timeouts=0 latch_timeouts=0 fails=0\n",
+            "GTA4L-GPU g6 metal clock t=40 raises=1 fails=0\n",
+            "GTA4L-GPU g6 metal gpu t=40 vmf0/0 rej0\n",
+            "GTA4L-R1 reset recovery=1\n",
+        ]
+        self.assertEqual(hardware_violations(clean), [])
+        bad = [
+            "[adreno recovery] hang #1 us=1 fence=9 reason=0 cp-st=0 hook=1\n",
+            "GTA4L-GPU g6 restart #1 completed=9 halt=0x0 zap=0\n",
+            "GTA4L-GPU g6 present: GPU recovery after copy-back fence=8 had retired; not this job's, presentation stays on\n",
+            "GTA4L-GPU g6 metal present t=40 frames=1 timeouts=1 recovered=0\n",
+            "GTA4L-GPU g6 metal present t=40 frames=1 timeouts=0 recovered=1\n",
+            "GTA4L-GPU g6 metal flip async t=40 gpu_timeouts=1 latch_timeouts=0 fails=0\n",
+            "GTA4L-GPU g6 metal clock t=40 raises=1 fails=1\n",
+            "GTA4L-GPU g6 metal gpu t=40 vmf1/0 rej0\n",
+            "GTA4L-GPU g6 cp rbbm-status=1 hw-fault=00000001\n",
+            "GTA4L-GPU g6 present flip off: fallback from flip\n",
+        ]
+        for line in bad:
+            with self.subTest(line=line.strip()):
+                self.assertEqual(len(hardware_violations([line])), 1)
+        self.assertEqual(len(hardware_violations(bad)), len(bad))
 
     def test_invalid_data_cannot_shrink_window(self):
         for old, new in (("msel=465", ""), ("mv=0", "mv=1"), ("gfx3d=465001", "gfx3d=19200"),

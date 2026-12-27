@@ -13,6 +13,30 @@ GESTURES = ("widgets", "back", "search", "home")
 STAGES = ("req", "queue", "fence", "armed", "unknown")
 WINDOW = range(8, 22)
 CLOCKS = ("465", "600", "745", "820", "900", "950")
+# A timing fixpoint is usable only without any GPU hang/restart, foreign
+# recovery, timeout, fault or presentation fallback, independently of the
+# metal present control counters.
+HARDWARE_FAILURES = tuple(re.compile(pattern) for pattern in (
+    r"\[adreno recovery\] hang #",
+    r"GTA4L-GPU \S+ restart #\d+",
+    r"GPU recovery after ",
+    r"\bmetal present\b.*\brecovered=[1-9]",
+    r"\bmetal present\b.*\btimeouts=[1-9]",
+    r"\bmetal flip (?:async )?\b.*\b(?:gpu_timeouts|latch_timeouts|fails)=[1-9]",
+    r"\bmetal clock\b.*\bfails=[1-9]",
+    r"\bvmf(?:[1-9]\d*|\d+/[1-9])",
+    r"\b(?:gpu|hw)-fault=(?!0+\b)[0-9a-fA-F]+",
+    r"\bfallback\b|\bflip off\b|present flip off|copy path\b",
+))
+
+
+def hardware_violations(lines):
+    """Return line descriptions of hardware recovery/fault/timeout/fallback records."""
+    bad = []
+    for number, line in enumerate(lines, 1):
+        if any(pattern.search(line) for pattern in HARDWARE_FAILURES):
+            bad.append(f"{number}: {line.strip()[:160]}")
+    return bad
 
 
 def read_loops(lines, window):
@@ -229,6 +253,10 @@ def main():
                 raise ValueError("duplicate log or unsupported clock")
             seen.add(path)
             with path.open(encoding="latin-1") as lines:
+                lines = list(lines)
+                bad = hardware_violations(lines)
+                if bad:
+                    raise ValueError("hardware recovery/fault gate: " + "; ".join(bad[:3]))
                 boots.append(summarize(lines, int(clock), selection_only=args.selection_only))
         except (OSError, ValueError) as error:
             parser.error(f"boot {len(boots) + 1}: {error}")
