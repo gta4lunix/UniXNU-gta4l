@@ -24873,60 +24873,94 @@ index aa37265..e72dd95 100644
 +}
 diff --git a/rust/native-metal-v2-ffi/src/clean_split.rs b/rust/native-metal-v2-ffi/src/clean_split.rs
 new file mode 100644
-index 0000000..e6df01e
+index 0000000..7332490
 --- /dev/null
 +++ b/rust/native-metal-v2-ffi/src/clean_split.rs
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,187 @@
 +//! Synchronous cache maintenance for large, coalesced, pinned BO ranges.
 +
 +// Input is the sorted, disjoint union from nm_clean_dcache_spans. Balance by
 +// bytes, since one large heap can outweigh all the other spans together.
-+fn nm_clean_partition(spans: &mut Vec<(usize, usize)>) -> Option<usize> {
++const MAX_PARTS: usize = 4;
++
++struct CleanParts {
++    count: usize,
++    bounds: [usize; MAX_PARTS + 1],
++}
++
++fn nm_clean_partitions(spans: &mut Vec<(usize, usize)>) -> Option<CleanParts> {
 +    let total = spans.iter().try_fold(0usize, |sum, &(_, len)| sum.checked_add(len))?;
 +    if total < 1 << 20 {
 +        return None;
 +    }
-+    let mut left = total / 2;
-+    for i in 0..spans.len() {
-+        let (ptr, len) = spans[i];
-+        if left > len {
-+            left -= len;
-+            continue;
++    let count = if total >= 2 << 20 { MAX_PARTS } else { 2 };
++    let mut out: Vec<(usize, usize)> = Vec::with_capacity(spans.len() + count - 1);
++    let mut bounds = [0usize; MAX_PARTS + 1];
++    let mut acc = 0usize;
++    let mut part = 0usize;
++    for &(start, length) in spans.iter() {
++        let end = start.checked_add(length)?;
++        let mut ptr = start;
++        let mut len = length;
++        while part + 1 < count {
++            let target = (total / count) * (part + 1) + (total % count) * (part + 1) / count;
++            let seg_end = acc + len;
++            if target <= acc {
++                part += 1;
++                bounds[part] = out.len();
++                continue;
++            }
++            if target >= seg_end {
++                break;
++            }
++            // Only an interior, cache-line aligned cut may split a span.
++            let cut = ptr.checked_add(target - acc)? & !63;
++            if cut <= ptr {
++                part += 1;
++                bounds[part] = out.len();
++                continue;
++            }
++            if cut >= end {
++                break;
++            }
++            out.push((ptr, cut - ptr));
++            acc += cut - ptr;
++            ptr = cut;
++            len = end - cut;
++            part += 1;
++            bounds[part] = out.len();
 +        }
-+        // Only an interior, cache-line aligned cut may split a span.
-+        let end = ptr.checked_add(len)?;
-+        let cut = ptr.checked_add(left)? & !63;
-+        let index = if cut <= ptr {
-+            i
-+        } else if cut == end {
-+            i + 1
-+        } else {
-+            spans[i].1 = cut - ptr;
-+            spans.insert(i + 1, (cut, end - cut));
-+            i + 1
-+        };
-+        return (index > 0 && index < spans.len()).then_some(index);
++        out.push((ptr, len));
++        acc += len;
 +    }
-+    None
++    for slot in &mut bounds[part + 1..=count] {
++        *slot = out.len();
++    }
++    *spans = out;
++    Some(CleanParts { count, bounds })
 +}
 +
 +struct NmCleanWork<'a> {
-+    halves: [&'a [(usize, usize)]; 2],
++    parts: [&'a [(usize, usize)]; MAX_PARTS],
++    count: usize,
 +    clean: fn(usize, usize),
 +}
 +
 +impl NmCleanWork<'_> {
 +    fn run(&self, index: usize) {
-+        for &(ptr, len) in self.halves[index] {
++        for &(ptr, len) in self.parts[index] {
 +            (self.clean)(ptr, len);
 +        }
 +    }
 +}
 +
 +pub(super) fn nm_clean_union(spans: &mut Vec<(usize, usize)>, clean: fn(usize, usize)) -> bool {
-+    if let Some(mid) = nm_clean_partition(spans) {
-+        let (a, b) = spans.split_at(mid);
-+        let work = NmCleanWork { halves: [a, b], clean };
++    if let Some(p) = nm_clean_partitions(spans) {
++        let mut parts: [&[(usize, usize)]; MAX_PARTS] = [&[]; MAX_PARTS];
++        for i in 0..p.count {
++            parts[i] = &spans[p.bounds[i]..p.bounds[i + 1]];
++        }
++        let work = NmCleanWork { parts, count: p.count, clean };
 +        #[cfg(target_vendor = "apple")]
 +        unsafe {
 +            use core::ffi::c_void;
@@ -24935,18 +24969,21 @@ index 0000000..e6df01e
 +                                    f: extern "C" fn(*mut c_void, usize));
 +            }
 +            extern "C" fn run(ctx: *mut c_void, i: usize) {
-+                // SAFETY: dispatch_apply_f joins both callbacks before returning.
++                // SAFETY: dispatch_apply_f joins all callbacks before returning.
 +                // The stack context and pinned mappings outlive the immutable reads.
 +                unsafe { &*ctx.cast::<NmCleanWork<'_>>() }.run(i);
 +            }
 +            // DISPATCH_APPLY_AUTO inherits the caller's QoS. Each range ends
-+            // with its original DSB SY, and neither worker calls back into Metal.
-+            dispatch_apply_f(2, core::ptr::null_mut(), core::ptr::from_ref(&work).cast_mut().cast(), run);
++            // with its original DSB SY, and no worker calls back into Metal.
++            dispatch_apply_f(work.count, core::ptr::null_mut(), core::ptr::from_ref(&work).cast_mut().cast(), run);
 +        }
 +        #[cfg(not(target_vendor = "apple"))]
 +        std::thread::scope(|s| {
-+            s.spawn(|| work.run(0));
-+            work.run(1);
++            for i in 1..work.count {
++                let work = &work;
++                s.spawn(move || work.run(i));
++            }
++            work.run(0);
 +        });
 +        return true;
 +    }
@@ -24963,29 +25000,50 @@ index 0000000..e6df01e
 +    use std::sync::Mutex;
 +
 +    #[test]
-+    fn clean_partition_preserves_bytes_and_separates_lines() {
++    fn clean_partitions_preserve_bytes_and_separate_lines() {
 +        let mut small = vec![(0x1041, (1 << 20) - 1)];
-+        assert_eq!(nm_clean_partition(&mut small), None);
-+        assert_eq!(nm_clean_partition(&mut vec![(usize::MAX - 2, 1 << 20)]), None);
-+        assert_eq!(nm_clean_partition(&mut vec![(1, usize::MAX), (2, 1)]), None);
++        assert!(nm_clean_partitions(&mut small).is_none());
++        assert!(nm_clean_partitions(&mut vec![(usize::MAX - 2, 1 << 20)]).is_none());
++        assert!(nm_clean_partitions(&mut vec![(1, usize::MAX), (2, 1)]).is_none());
 +        for offset in 0..64 {
 +            for first in [1, 4096, 524_287, 524_288, 524_289, 900_000] {
 +                let mut spans = vec![(0x10000 + offset, first), (0x200000 + offset, (1 << 20) - first)];
 +                let expect = spans.clone();
-+                let mid = nm_clean_partition(&mut spans).unwrap();
-+                let (a, b) = spans.split_at(mid);
-+                let (p, n) = a[a.len() - 1];
-+                assert!((p + n - 1) / 64 < b[0].0 / 64);
-+                assert!(a.iter().map(|s| s.1).sum::<usize>().abs_diff(524_288) < 64);
++                let parts = nm_clean_partitions(&mut spans).unwrap();
++                assert_eq!(parts.count, 2);
++                assert_eq!(parts.bounds[0], 0);
++                assert_eq!(parts.bounds[2], spans.len());
++                for i in 0..parts.count {
++                    let part = &spans[parts.bounds[i]..parts.bounds[i + 1]];
++                    assert!(!part.is_empty());
++                    for pair in part.windows(2) {
++                        let (p, n) = pair[0];
++                        assert!((p + n - 1) / 64 < pair[1].0 / 64);
++                    }
++                }
 +                let mut joined = Vec::new();
 +                nm_clean_dcache_spans(&mut spans, true, |p, l| joined.push((p, l)));
 +                assert_eq!(joined, expect);
 +            }
 +        }
++        // Large ranges use four balanced cache-line-aligned parts.
++        let mut big: Vec<(usize, usize)> = (0..8).map(|i| (0x10000 + i * 0x40000, 0x40000)).collect();
++        assert_eq!(big.iter().map(|s| s.1).sum::<usize>(), 2 << 20);
++        let expect = big.clone();
++        let parts = nm_clean_partitions(&mut big).unwrap();
++        assert_eq!(parts.count, 4);
++        for i in 0..4 {
++            let bytes: usize = big[parts.bounds[i]..parts.bounds[i + 1]].iter().map(|s| s.1).sum();
++            assert!(bytes.abs_diff(512 * 1024) < 64);
++        }
++        let lines = lines_of(&big);
++        let mut joined = Vec::new();
++        nm_clean_dcache_spans(&mut big, true, |p, l| joined.push((p, l)));
++        assert_eq!(lines_of(&joined), lines);
 +    }
 +
 +    #[test]
-+    fn clean_union_joins_both_halves_before_returning() {
++    fn clean_union_joins_all_parts_before_returning() {
 +        static SEEN: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 +        fn record(p: usize, len: usize) {
 +            SEEN.lock().unwrap().push((p, len));
