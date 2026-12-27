@@ -3478,3 +3478,32 @@ python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu197/log.log" --test "74
 Astra inspected the raw logs and code and replayed the pacing arithmetic. It verified all 18/18 preflight gates, readback/protected checks, identical addon `d7871112` and kernel `b18cdff1`, patch `7e1b20ae`, and the supplied pacing numbers, but found the gpu197 recovery described above, so gpu197 fails the no-recovery gate. Its corrections: gpu194 ended with cumulative `dropS=342` and `expS=123`, and its 150/647 ratio used seen Notes without an expected-latch denominator; gpu196's live-panel replay is 1,003 B and gpu197's 987 B, with worst-case preflight budgets 1,012 B and 996 B; generation 428 begins at sequence 1069 and lacks early stage-11/HID startup lines (HIMAX polling and completed gestures are present); gpu197 has five `wk c0` reports. The gpu196 accounting reconciles every loop (`3581 seen = 1007 matched + 2542 evicted + 32 pending`, `2016 latches = 1007 matched + 847 evicted + 34 expired + 128 pending`), with 964 skipped refreshes reconciled by class and gesture and exact pattern CP means for p0/p1/p2 (p3 zero). Astra also confirmed the detail-pair, draw-timing, geometry-coverage, metadata, sampler/p2/p3 and effect-rotation limitations recorded above, and corrected the claim that profiling leaves emitted PM4 unchanged because mode 2 emits timestamp and `CP_WAIT_FOR_IDLE` packets.
 
 **Recommended next step:** repeat the uninstrumented gpu197 control as gpu198 on the same image and workload, with a host replay gate that independently rejects Adreno hang/restart records, foreign recoveries, timeouts, faults and fallback; investigate fence ownership and recovery timing if the hang repeats. Then build a default-off profiler revision with exact pass/draw ordinals, separate second-draw and timestamp-valid counters, proven transformed bounds, per-draw resource and sampler resolution, corrected shader registration/rotation, joint gesture × pattern × mode timing and missed-stage summaries, explicit truncation counters, and join invalidation across recovery epochs. Keep native 1200×2000, 745 MHz default (950 opt-in), mandatory damage-limited copyback, DDR scaling off, UBWC opt-in, occlusion on and the gpu183 GENI SPI fix. Require 18/18 gates, recovery-free 745 MHz runs, ≥95% valid attribution for quantitative claims, reconciled accounting, adequate per-cell samples and repeated matched controls before any rendering change.
+
+#### gpu198, clean repeat of the uninstrumented control [H]
+
+A repeat boot of the same gpu197 image (BOOT `67b1befb`, kernel `92845a23` / patched `b18cdff1`, bundle CDHash `55d9ba08`, addon `d7871112`, trust `7503f99a`, no `gta4l-nm-work=2`; p69 remained `12561993`) ran the same 30-loop workload without reflashing. It left TWRP at 3 s, enumerated USB at 189 s and returned at 1,015 s. Generation 430 slot 0 retained 4,094 blocks, 4,659,166 bytes with zero missing, torn or truncated blocks (raw prefix `af9dc5241455`, decoded prefix `28da75472ba5`); the retained window begins at sequence 372 with `start_marker=false`.
+
+HIMAX reached stage 11 (`ready reset=0 irq=0 poll=1`, `exit st=11 err=0 id=002e1083 hid=1/0/0`), `NativeHidInput` started at 86.67 s and `IOHIDEventDriver` at 159.59 s. Loops 0–29 ran at 745 MHz (loops 8–29 measured 744.998–745.004 MHz), with no thermal cap (peak `max-dc=554`, 55.4 °C), recovery, GPU fault, VM fault or rejection: the new pacing replay recovery gate (hang/restart, foreign recovery, timeout, fault, fallback) returned zero violations. All 7,750 flips used exact fences with `back_reuse=0`, `gpu_timeouts=0`, `latch_timeouts=0`, `fails=0`, `drains=0` and `fr=0`; the bounded audit covered 1,280 frames (`black returns=0`, `tiles=296`, `flip_frames=124`, `same_surface=5`, `copybacks=1278`) and `fa=0/0/0` held in loops 6–29. The log has zero `touch work`/`work2` lines and five `wk c0 f0 s0 u0/0` reports (three direct and two kernel-client); final cumulative `pt` was `c7595 6360/6289/71/16353`.
+
+| Loops 8–21 | gpu198 clean control | gpu196 mode 2 | Δ (gpu196 − control) |
+| --- | ---: | ---: | ---: |
+| Swipe FPS | 42.247 | 40.825 | −1.422 FPS |
+| One-refresh share | 63.308% | 59.091% | −4.217 pp |
+| Flip gap over 34 ms | 6.236% | 7.195% | +0.959 pp |
+| Flip gap p95 | 34.828 ms | 36.255 ms | +1.427 ms |
+| Compositor GPU job | 11.050 ms | 11.278 ms | +0.229 ms |
+| Motion WS job | 14.482 ms | 14.753 ms | +0.271 ms |
+| Motion kernel job | 3.979 ms | 3.984 ms | +0.004 ms |
+| CP per WS job | 18.268 ms | 18.564 ms | +0.296 ms |
+| Input p95 | 238.948 ms | 234.252 ms | −4.696 ms |
+| Commit wall / pre-handoff (final `pt`) | 6.360 / 6.289 ms | 6.823 / 6.751 ms | +0.463 / +0.462 ms |
+| Missed refreshes on GPU fence | 369 | 387 | +18 |
+| Missed request / queue / armed | 20 / 0 / 4 | 54 / 0 / 2 | +34 / 0 / −2 |
+
+Replay:
+
+```sh
+python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu198/log.log" --test "745:$LOGS/gpu196/log.log"
+```
+
+**Reading.** The same gpu197 image with gpu197's command line completed cleanly on repeat, so the fence-9164 hang did not reproduce in this workload; gpu197 still fails its own run's no-recovery gate, while gpu198 provides a recovery-free matched control. The recovery-free pair measures a descriptive gpu196 cost of −1.422 FPS (just under the 1.5 FPS threshold), +0.23 ms GPU job, +0.27 ms motion WS, +0.30 ms CP/WS, +0.46 ms cumulative commit wall and −4.22 pp one-refresh, so probe perturbation is small but near the threshold and should not be treated as zero; the two controls differ by 0.68 FPS (41.566 vs 42.247), so another clean control before a quantitative probe-cost claim is warranted. No ≥2 ms/frame avoidable GPU work or repeatable ≥1.5 FPS rendering improvement is established. Keep rendering defaults unchanged, leave `gta4l-nm-work=2` default off, and proceed with the profiler revision rather than a rendering change.
