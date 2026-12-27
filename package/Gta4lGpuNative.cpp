@@ -905,7 +905,7 @@ struct Work2LoopStats {
     uint64_t gest_body[5], gest_samp_us[5];
     uint64_t body_us, timed_us, full_us, mid_us, tail_us, slow_us, d0_us, d1_us, pair_tail_us;
     uint64_t pat_body[5], pat_timed[5], pat_full[5], pat_mid[5], pat_tail[5], pat_slow[5];
-    uint64_t pat_d0[5], pat_d1[5], pat_pair_tail[5], pat_bbox0[5], pat_bbox1[5], pat_tgt_kpx[5];
+    uint64_t pat_d0[5], pat_d1[5], pat_pair_tail[5], pat_bbox0[5], pat_bbox1[5], pat_tgt_kpx[5], pat_detail_kpx[5];
     uint64_t cp_all_n[5], cp_all_us[5], cp_samp_n[5], cp_samp_us[5];
 };
 struct Work2LateEntry {
@@ -3045,8 +3045,11 @@ static void work2JoinLocked(const struct gta4l_work2_record *rec, const Work2Lat
         s.pat_tgt_cls[pat][tcls] = s.pat_tgt_cls[pat][tcls] + 1u;
         if (rec->target_w > s.pat_tgt_wmax[pat]) s.pat_tgt_wmax[pat] = rec->target_w;
         if (rec->target_h > s.pat_tgt_hmax[pat]) s.pat_tgt_hmax[pat] = rec->target_h;
-        if (rec->target_w && rec->target_h)
-            s.pat_tgt_kpx[pat] += (uint64_t(rec->target_w) * rec->target_h + 999ull) / 1000ull;
+        if (rec->target_w && rec->target_h) {
+            const uint64_t tk = (uint64_t(rec->target_w) * rec->target_h + 999ull) / 1000ull;
+            s.pat_tgt_kpx[pat] += tk;
+            if (rec->flags & GTA4L_WORK2_META_DETAIL_VALID) s.pat_detail_kpx[pat] += tk;
+        }
         if (first) s.pat_tgt_fmt[pat] = rec->slow_fmt;
         else if (s.pat_tgt_fmt[pat] != rec->slow_fmt) s.pat_tgt_fmt_alt[pat] = s.pat_tgt_fmt_alt[pat] + 1u;
         const uint32_t tlay = (rec->target_attr >> 9) & 3u;
@@ -3338,7 +3341,7 @@ static void work2LogLoop(uint32_t loop)
     for (unsigned p = 0; p < 5u; ++p) {
         if (!s.pat_samples[p] && !s.cp_all_n[p] && !s.pat_tgt_cls[p][0] && !s.pat_tgt_cls[p][1] &&
             !s.pat_tgt_cls[p][2] && !s.pat_tgt_cls[p][3]) continue;
-        GN_LOG("touch work2 pat loop %u p%u s=%u det=%u g=%u/%u tg=%u/%u/%u/%u tx=%u b=%llu t=%llu f=%llu m=%llu tl=%llu sl=%llu d0=%llu d1=%llu pt=%llu bb=%llu/%llu tk=%llu",
+        GN_LOG("touch work2 pat loop %u p%u s=%u det=%u g=%u/%u tg=%u/%u/%u/%u tx=%u b=%llu t=%llu f=%llu m=%llu tl=%llu sl=%llu d0=%llu d1=%llu pt=%llu bb=%llu/%llu tk=%llu dk=%llu",
                loop, p, s.pat_samples[p], s.pat_detail[p], s.pat_geom0[p], s.pat_geom1[p],
                s.pat_tgt_cls[p][0], s.pat_tgt_cls[p][1], s.pat_tgt_cls[p][2], s.pat_tgt_cls[p][3],
                s.pat_tex_known[p], (unsigned long long)s.pat_body[p], (unsigned long long)s.pat_timed[p],
@@ -3346,7 +3349,8 @@ static void work2LogLoop(uint32_t loop)
                (unsigned long long)s.pat_tail[p], (unsigned long long)s.pat_slow[p],
                (unsigned long long)s.pat_d0[p], (unsigned long long)s.pat_d1[p],
                (unsigned long long)s.pat_pair_tail[p], (unsigned long long)s.pat_bbox0[p],
-               (unsigned long long)s.pat_bbox1[p], (unsigned long long)s.pat_tgt_kpx[p]);
+               (unsigned long long)s.pat_bbox1[p], (unsigned long long)s.pat_tgt_kpx[p],
+               (unsigned long long)s.pat_detail_kpx[p]);
         if (!s.pat_samples[p]) continue;
         GN_LOG("touch work2 meta loop %u p%u tw=%u/%u tfg=%u/%u tly=%u/%u tls=%u/%u/%u/%u tc=%u/%u/%u/%u txw=%u/%u txf=%u/%u txly=%u/%u sm=%u/%u/%u sh=%04x/%u b=%u/%u/%u/%u",
                loop, p, s.pat_tgt_wmax[p], s.pat_tgt_hmax[p], s.pat_tgt_fmt[p], s.pat_tgt_fmt_alt[p],
