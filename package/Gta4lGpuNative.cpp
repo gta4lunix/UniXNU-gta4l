@@ -878,17 +878,19 @@ volatile uint32_t gWorkLastMatchedSeq, gWorkSeqEpoch;
 #define GTA4L_WORK2_LATCH_MAX 128u
 #define GTA4L_WORK2_SAMPLE_MAX 32u
 #define GTA4L_WORK2_TTL 4u
+#define GTA4L_WORK2_SAMPLE_STEP 2u
 struct Work2Latch {
     uint64_t fence;
     uint32_t valid, loop, gesture, pattern, class_id, interval_us, missed, cp_us;
     uint32_t copy_cat, copy_gap, copy_blocked, arm_wait_us, latch_us, gen, seq;
+    uint32_t sub_seq, expected;
 };
 struct Work2SampleWait {
-    uint32_t valid, gen;
+    uint32_t valid, gen, seq;
     struct gta4l_work2_record rec;
 };
 struct Work2LoopStats {
-    uint32_t samples, samples_seen, late_samples, detail, geom0, geom1, target_known, tex_known, sampler_known;
+    uint32_t samples, samples_seen, expected, seq_mismatch, late_samples, detail, geom0, geom1, target_known, tex_known, sampler_known;
     uint32_t timing_bad, census_ovf, pattern_mismatch, blend0_en, blend1_en;
     uint32_t blend0_premul, blend1_premul;
     uint32_t pat_samples[5], pat_detail[5], pat_geom0[5], pat_geom1[5], pat_target_known[5], pat_tex_known[5];
@@ -919,7 +921,8 @@ static Work2LateEntry gWork2Late[8], gWork2LogLate[8];
 static IOSimpleLock *gWork2Lock;
 static uint32_t gWork2ScanTotal, gWork2LastSeq, gWork2Gen, gWork2LoopNow;
 static uint32_t gWork2Init, gWork2DropLatch, gWork2DropSample, gWork2Torn, gWork2Dup, gWork2Stale, gWork2ExpiredLatch, gWork2ExpiredSample, gWork2LateLogs;
-static uint32_t gWork2RetryRow, gWork2RetryN, gWork2LatchSeq, gWork2EvictLatch, gWork2Epoch, gWork2Pid;
+static uint32_t gWork2RetryRow, gWork2RetryN, gWork2LatchSeq, gWork2EvictLatch, gWork2EvictExpected, gWork2Epoch, gWork2Pid;
+static uint32_t gWork2EvictSample, gWork2WaitSeq;
 volatile uint64_t gActiveLatchVsyncPrev, gActiveLatchUsPrev;
 volatile int32_t gActiveLastSlot = -1;
 volatile uint64_t gTouchLastEventUs, gGestureFirstDownUs;
@@ -2816,6 +2819,7 @@ struct FlipAsync {
     uint32_t copyEpoch;
     bool copyPendingSw, copyHwIncomplete;
     uint32_t workValid, workClass, workSeqKind;
+    uint32_t workSeq;            // gpu194: schema 3 Note sequence of the latched producer
     uint32_t workPattern;        // gpu194: pattern class 0 remaining / 1 pair / 2 single blend / 3 mid chain
     uint64_t workCpUs;           // gpu194: CP timeline duration (us)
     uint8_t workCpOk;            // gpu194: strict CP timeline slot valid
@@ -3116,23 +3120,31 @@ static void work2OnSampleLocked(const struct gta4l_work2_record *rec)
         if (gWork2Latches[i].valid && gWork2Latches[i].fence == rec->fence) {
             Work2Latch la = gWork2Latches[i];
             gWork2Latches[i].valid = 0u;
+            if (la.sub_seq != rec->sample_seq) gWork2Cur.seq_mismatch = gWork2Cur.seq_mismatch + 1u;
             work2JoinLocked(rec, &la);
             return;
         }
     }
+    uint32_t slot = GTA4L_WORK2_SAMPLE_MAX;
     for (uint32_t i = 0; i < GTA4L_WORK2_SAMPLE_MAX; ++i) {
         if (gWork2Wait[i].valid && gWork2Wait[i].rec.fence == rec->fence) {
             gWork2Dup = gWork2Dup + 1u;
             return;
         }
-        if (!gWork2Wait[i].valid) {
-            gWork2Wait[i].valid = 1u;
-            gWork2Wait[i].gen = gWork2Gen;
-            gWork2Wait[i].rec = *rec;
-            return;
-        }
+        if (!gWork2Wait[i].valid && slot == GTA4L_WORK2_SAMPLE_MAX) slot = i;
     }
-    gWork2DropSample = gWork2DropSample + 1u;
+    if (slot == GTA4L_WORK2_SAMPLE_MAX) {
+        // Unmatched notes from outside phase 1 must not block a new sampled latch: evict the oldest.
+        slot = 0u;
+        for (uint32_t i = 1; i < GTA4L_WORK2_SAMPLE_MAX; ++i) {
+            if ((int32_t)(gWork2Wait[i].seq - gWork2Wait[slot].seq) < 0) slot = i;
+        }
+        gWork2EvictSample = gWork2EvictSample + 1u;
+    }
+    gWork2Wait[slot].valid = 1u;
+    gWork2Wait[slot].gen = gWork2Gen;
+    gWork2Wait[slot].seq = ++gWork2WaitSeq;
+    gWork2Wait[slot].rec = *rec;
 }
 static void work2ScanNotesLocked(void)
 {
@@ -3232,13 +3244,18 @@ static void work2AddLatch(const FlipAsync &a, uint32_t intervalUs, uint32_t miss
     l.latch_us = (uint32_t)(a.latchUs > 0xFFFFFFFFull ? 0xFFFFFFFFull : a.latchUs);
     l.gen = gWork2Gen;
     l.seq = ++gWork2LatchSeq;
+    l.sub_seq = a.workSeq;
+    l.expected = (a.workValid && a.workSeq != 0u &&
+                  ((a.workSeq - 1u) % GTA4L_WORK2_SAMPLE_STEP) == 0u) ? 1u : 0u;
     l.valid = 1u;
+    if (l.expected) gWork2Cur.expected = gWork2Cur.expected + 1u;
     work2ScanNotesLocked();
     if (l.fence != 0ull) {
         for (uint32_t i = 0; i < GTA4L_WORK2_SAMPLE_MAX; ++i) {
             if (gWork2Wait[i].valid && gWork2Wait[i].rec.fence == l.fence) {
                 struct gta4l_work2_record rec = gWork2Wait[i].rec;
                 gWork2Wait[i].valid = 0u;
+                if (l.sub_seq != rec.sample_seq) gWork2Cur.seq_mismatch = gWork2Cur.seq_mismatch + 1u;
                 work2JoinLocked(&rec, &l);
                 work2Unlock();
                 return;
@@ -3249,11 +3266,22 @@ static void work2AddLatch(const FlipAsync &a, uint32_t intervalUs, uint32_t miss
             if (!gWork2Latches[i].valid) {slot = i; break;}
         }
         if (slot == GTA4L_WORK2_LATCH_MAX) {
-            // Only ~1 in 8 submissions is sampled, so unsampled latches would otherwise fill
-            // the table and drop sampled ones; evict the oldest latch instead.
-            slot = 0u;
+            // Prefer evicting the oldest unsampled latch so a sampled latch can wait for its Note.
+            uint32_t oldest_any = 0u, oldest_unexpected = GTA4L_WORK2_LATCH_MAX;
             for (uint32_t i = 1; i < GTA4L_WORK2_LATCH_MAX; ++i) {
-                if ((int32_t)(gWork2Latches[i].seq - gWork2Latches[slot].seq) < 0) slot = i;
+                if ((int32_t)(gWork2Latches[i].seq - gWork2Latches[oldest_any].seq) < 0) oldest_any = i;
+            }
+            for (uint32_t i = 0; i < GTA4L_WORK2_LATCH_MAX; ++i) {
+                if (!gWork2Latches[i].expected &&
+                    (oldest_unexpected == GTA4L_WORK2_LATCH_MAX ||
+                     (int32_t)(gWork2Latches[i].seq - gWork2Latches[oldest_unexpected].seq) < 0))
+                    oldest_unexpected = i;
+            }
+            if (oldest_unexpected != GTA4L_WORK2_LATCH_MAX) {
+                slot = oldest_unexpected;
+            } else {
+                slot = oldest_any;
+                if (gWork2Latches[slot].expected) gWork2EvictExpected = gWork2EvictExpected + 1u;
             }
             gWork2EvictLatch = gWork2EvictLatch + 1u;
         }
@@ -3306,16 +3334,17 @@ static void work2LogLoop(uint32_t loop)
     for (uint32_t i = 0; i < GTA4L_WORK2_SAMPLE_MAX; ++i) if (gWork2Wait[i].valid) ++pendS;
     const uint32_t dropL = gWork2DropLatch, dropS = gWork2DropSample, torn = gWork2Torn,
         dup = gWork2Dup, stale = gWork2Stale, expL = gWork2ExpiredLatch, expS = gWork2ExpiredSample,
-        lateLogs = gWork2LateLogs, evictL = gWork2EvictLatch;
+        lateLogs = gWork2LateLogs, evictL = gWork2EvictLatch, evictE = gWork2EvictExpected,
+        evictS = gWork2EvictSample;
     memcpy(gWork2LogLate, gWork2Late, sizeof gWork2Late);
     memset(gWork2Late, 0, sizeof gWork2Late);
     work2Unlock();
     Work2LoopStats &s = gWork2LogCopy;
-    GN_LOG("touch work2 loop %u seen=%u s=%u late=%u detail=%u geom=%u/%u tgt=%u tex=%u samp=%u tbad=%u ovf=%u pmis=%u blend=%u/%u/%u/%u dropL=%u dropS=%u evictL=%u torn=%u dup=%u stale=%u expL=%u expS=%u pendL=%u pendS=%u lateLog=%u mode=%u/%u/%u/%u",
-           loop, s.samples_seen, s.samples, s.late_samples, s.detail, s.geom0, s.geom1,
-           s.target_known, s.tex_known, s.sampler_known, s.timing_bad, s.census_ovf, s.pattern_mismatch,
-           s.blend0_en, s.blend1_en, s.blend0_premul, s.blend1_premul,
-           dropL, dropS, evictL, torn, dup, stale, expL, expS, pendL, pendS, lateLogs,
+    GN_LOG("touch work2 loop %u exp=%u seen=%u s=%u late=%u seqm=%u detail=%u geom=%u/%u tgt=%u tex=%u samp=%u tbad=%u ovf=%u pmis=%u blend=%u/%u/%u/%u dropL=%u dropS=%u evictL=%u evictE=%u evictS=%u torn=%u dup=%u stale=%u expL=%u expS=%u pendL=%u pendS=%u lateLog=%u mode=%u/%u/%u/%u",
+           loop, s.expected, s.samples_seen, s.samples, s.late_samples, s.seq_mismatch, s.detail,
+           s.geom0, s.geom1, s.target_known, s.tex_known, s.sampler_known, s.timing_bad, s.census_ovf,
+           s.pattern_mismatch, s.blend0_en, s.blend1_en, s.blend0_premul, s.blend1_premul,
+           dropL, dropS, evictL, evictE, evictS, torn, dup, stale, expL, expS, pendL, pendS, lateLogs,
            s.mode_samples[0], s.mode_samples[1], s.mode_samples[2], s.mode_samples[3]);
     GN_LOG("touch work2 mode loop %u m0=%u/%llu m1=%u/%llu m2=%u/%llu m3=%u/%llu",
            loop, s.mode_samples[0], (unsigned long long)s.mode_body[0], s.mode_samples[1],
@@ -3540,6 +3569,7 @@ void flipAsyncFinish()
                 a.workValid = haveNote ? 1u : 0u;
                 a.workClass = cls;
                 a.workCandidate = cand ? 1u : 0u;
+                a.workSeq = haveNote ? wr.seq : 0u;
                 a.workPattern = haveNote ? work2Pattern(&wr) : 0u;
                 a.workSeqKind = 0u;
                 a.workCopyGapBucket = 3u;
