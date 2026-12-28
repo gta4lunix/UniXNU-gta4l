@@ -1,0 +1,190 @@
+diff --git a/security/mac_internal.h b/security/mac_internal.h
+--- a/security/mac_internal.h
++++ b/security/mac_internal.h
+@@ -213,6 +213,7 @@
+ 
+ int mac_cred_label_externalize(struct label *, char *e, char *out, size_t olen, int flags);
+ int mac_vnode_label_externalize(struct label *, char *e, char *out, size_t olen, int flags);
++bool mac_vnode_is_jailbreak_path(struct vnode *vp);
+ 
+ int mac_cred_label_internalize(struct label *label, char *string);
+ int mac_vnode_label_internalize(struct label *label, char *string);
+diff --git a/security/mac_base.c b/security/mac_base.c
+--- a/security/mac_base.c
++++ b/security/mac_base.c
+@@ -98,6 +98,7 @@
+ #include <kern/task.h>
+ 
+ #if CONFIG_MACF
++#include <kern/zalloc.h>
+ #include <security/mac.h>
+ #include <security/mac_policy.h>
+ #include <security/mac_framework.h>
+@@ -1682,6 +1683,34 @@
+ }
+ 
+ /*
++ * Board jailbreak: the rootless bootstrap lives under /private/var/jb, which
++ * is outside the stock executable allow list.  Treat that subtree like the
++ * com.apple.sandbox.executable extension rootless jailbreaks issue for it.
++ */
++bool
++mac_vnode_is_jailbreak_path(struct vnode *vp)
++{
++	char *path;
++	int len = MAXPATHLEN;
++	bool match = false;
++
++	if (vp == NULL) {
++		return false;
++	}
++	path = zalloc(ZV_NAMEI);
++	if (path == NULL) {
++		return false;
++	}
++	if (vn_getpath(vp, path, &len) == 0 &&
++	    strncmp(path, "/private/var/jb", 15) == 0 &&
++	    (path[15] == '\0' || path[15] == '/')) {
++		match = true;
++	}
++	zfree(ZV_NAMEI, path);
++	return match;
++}
++
++/*
+  * mac_do_machexc()
+  *
+  * Do a Mach exception.  This should only be done in the mpo_thread_userret
+diff --git a/security/mac_file.c b/security/mac_file.c
+--- a/security/mac_file.c
++++ b/security/mac_file.c
+@@ -45,6 +45,7 @@
+ #include <sys/file.h>
+ #include <sys/file_internal.h>
+ 
++#include <mach/vm_prot.h>
+ #include <security/mac_internal.h>
+ 
+ int
+@@ -174,11 +175,25 @@
+ mac_file_check_mmap(struct ucred *cred, struct fileglob *fg, int prot,
+     int flags, uint64_t offset, int *maxprot)
+ {
+-	int error;
++	int error = 0;
+ 	int maxp;
++	bool jailbreak = false;
+ 
++	if (fg != NULL && FILEGLOB_DTYPE(fg) == DTYPE_VNODE && (prot & VM_PROT_EXECUTE)) {
++		jailbreak = mac_vnode_is_jailbreak_path((struct vnode *)fg_get_data(fg));
++	}
+ 	maxp = *maxprot;
+-	MAC_CHECK(file_check_mmap, cred, fg, NULL, prot, flags, offset, &maxp);
++	MAC_POLICY_ITERATE({
++		if (jailbreak && mpc->mpc_name != NULL && strcmp(mpc->mpc_name, "Sandbox") == 0) {
++			continue;
++		}
++		if (mpc->mpc_ops->mpo_file_check_mmap != NULL) {
++			MAC_CHECK_CALL(file_check_mmap, mpc);
++			int __step_err = mpc->mpc_ops->mpo_file_check_mmap(cred, fg, NULL, prot, flags, offset, &maxp);
++			MAC_CHECK_RSLT(file_check_mmap, mpc);
++			error = mac_error_select(__step_err, error);
++		}
++	});
+ 	if ((maxp | *maxprot) != *maxprot) {
+ 		panic("file_check_mmap increased max protections");
+ 	}
+diff --git a/security/mac_vfs.c b/security/mac_vfs.c
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -1208,6 +1208,7 @@
+ {
+ 	kauth_cred_t cred;
+ 	int error = 0;
++	bool jailbreak;
+ 
+ #if SECURITY_MAC_CHECK_ENFORCE
+ 	/* 21167099 - only check if we allow write */
+@@ -1217,6 +1218,7 @@
+ #endif
+ 
+ 	cred = vfs_context_ucred(ctx);
++	jailbreak = mac_vnode_is_jailbreak_path(vp);
+ 
+ 	/*
+ 	 * NB: Cannot use MAC_CHECK macro because we need a sequence point after
+@@ -1238,6 +1240,9 @@
+ 			if (hook == NULL) {
+ 				continue;
+ 			}
++			if (jailbreak && mpc->mpc_name != NULL && strcmp(mpc->mpc_name, "Sandbox") == 0) {
++				continue;
++			}
+ 
+ 			size_t spawnattrlen = 0;
+ 			void *spawnattr = exec_spawnattr_getmacpolicyinfo(&imgp->ip_px_smpx, mpc->mpc_name, &spawnattrlen);
+@@ -1259,6 +1264,9 @@
+ 				if (hook == NULL) {
+ 					continue;
+ 				}
++				if (jailbreak && mpc->mpc_name != NULL && strcmp(mpc->mpc_name, "Sandbox") == 0) {
++					continue;
++				}
+ 
+ 				size_t spawnattrlen = 0;
+ 				void *spawnattr = exec_spawnattr_getmacpolicyinfo(&imgp->ip_px_smpx, mpc->mpc_name, &spawnattrlen);
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6577,6 +6577,41 @@
+ }
+ 
+ /*
++ * Board jailbreak: the Data mount is nosuid, so setuid helpers shipped by the
++ * rootless bootstrap and staged system apps (Sileo's giveMeRoot) would lose
++ * their setuid bit.  Honor it for those trees only.
++ */
++static bool
++exec_suid_on_data_allowed(struct vnode *vp)
++{
++	static const char *const prefixes[] = {
++		"/private/var/jb",
++		"/private/var/staged_system_apps",
++		"/Applications",
++	};
++	char *path;
++	int len = MAXPATHLEN;
++	bool match = false;
++
++	path = zalloc(ZV_NAMEI);
++	if (path == NULL) {
++		return false;
++	}
++	if (vn_getpath(vp, path, &len) == 0) {
++		for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
++			size_t n = strlen(prefixes[i]);
++			if (strncmp(path, prefixes[i], n) == 0 &&
++			    (path[n] == '\0' || path[n] == '/')) {
++				match = true;
++				break;
++			}
++		}
++	}
++	zfree(ZV_NAMEI, path);
++	return match;
++}
++
++/*
+  * exec_check_permissions
+  *
+  * Description:	Verify that the file that is being attempted to be executed
+@@ -6644,7 +6679,8 @@
+ #endif
+ 
+ 	/* Disable setuid-ness for traced programs or if MNT_NOSUID */
+-	if ((vp->v_mount->mnt_flag & MNT_NOSUID) || (p->p_lflag & P_LTRACED)) {
++	if ((p->p_lflag & P_LTRACED) ||
++	    ((vp->v_mount->mnt_flag & MNT_NOSUID) && !exec_suid_on_data_allowed(vp))) {
+ 		vap->va_mode &= ~(VSUID | VSGID);
+ 	}
+ 
