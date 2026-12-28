@@ -7,9 +7,9 @@
  * and copyback stays in canvas coordinates, while VIG0's QSEED3 block upscales each scanned surface to the
  * native panel. The register
  * values follow Linux dpu_6_3_sm6115.h (VIG0 = 0x4000, scaler block +0xa00, QSEED3 version 3.0) and
- * dpu_plane.c / dpu_hw_util.c: bilinear Y/RGB and alpha filters (RGB keeps UV filter bits clear),
- * QSEED4 preload H=4/V=2 because version >= 0x3000, per-axis phase steps, and the pixel-extension override
- * registers.
+ * dpu_plane.c / dpu_hw_util.c: bilinear Y/RGB filter cfg 3 (DPU_SCALE_BIL, enum dpu_hw_filter_yuv) and
+ * alpha filter 1, QSEED4 preload H=4/V=2 because version >= 0x3000, per-axis phase steps, and the
+ * pixel-extension req-pixel registers.
  */
 #ifndef GTA4L_GPU_ZOOM_H
 #define GTA4L_GPU_ZOOM_H
@@ -85,7 +85,8 @@ static inline uint32_t gta4l_zoom_phase_step(uint32_t src, uint32_t dst)
 
 static inline uint32_t gta4l_zoom_op_mode(bool alpha_enable)
 {
-	uint32_t mode = (1u << 0) | (1u << 14) | (1u << 16) | (1u << 31);
+	/* QSEED3 y_rgb_filter_cfg bits [17:16]: enum dpu_hw_filter_yuv BIL = 3 (1 is 2D_CIR). */
+	uint32_t mode = (1u << 0) | (1u << 14) | (3u << 16) | (1u << 31);
 	if (alpha_enable) mode |= (1u << 10) | (1u << 29);
 	return mode;
 }
