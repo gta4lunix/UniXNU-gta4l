@@ -2072,6 +2072,9 @@ bool
 			if (zoom == 70 && physicalWidth == 1200 && physicalHeight == 2000) {
 				canvasWidth = 840;
 				canvasHeight = 1400;
+			} else if (zoom == 67 && physicalWidth == 1200 && physicalHeight == 2000) {
+				canvasWidth = 804;
+				canvasHeight = 1340;
 			} else if (zoom != 100) {
 				IOLog("gta4l legacy display: gta4l-zoom=%u unsupported; native canvas %ux%u\n",
 				    zoom, (unsigned)physicalWidth, (unsigned)physicalHeight);

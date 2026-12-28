@@ -553,7 +553,9 @@ def check_zoom(scratch):
     assert '#include "Gta4lGpuZoom.h"' in native
     assert 'PE_parse_boot_argn("gta4l-zoom", &zoom' in display
     assert 'zoom == 70 && physicalWidth == 1200 && physicalHeight == 2000' in display
+    assert 'zoom == 67 && physicalWidth == 1200 && physicalHeight == 2000' in display
     assert 'canvasWidth = 840;' in display and 'canvasHeight = 1400;' in display
+    assert 'canvasWidth = 804;' in display and 'canvasHeight = 1340;' in display
     assert 'IOLog("gta4l legacy display: gta4l-zoom=%u unsupported; native canvas %ux%u\\n"' in display
     assert display.count('if (optFbFlip) gta4l_gpu_flip_to_gop();') >= 3
     assert 'bool nativePanel = width == physicalWidth && height == physicalHeight;' in display

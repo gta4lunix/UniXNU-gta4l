@@ -3,8 +3,9 @@
  * Optional GTA4L display zoom geometry and SM6115 VIG0 QSEED3 scaler setup.
  *
  * The panel/GOP framebuffer stays 1200x2000. In opt-in zoom mode the Legacy display publishes a smaller
- * canvas (840x1400 at gta4l-zoom=70): UIKit/CoreAnimation render 840x1400 IOSurfaces and copyback stays in
- * that canvas, while VIG0's QSEED3 block upscales each scanned surface to the native panel. The register
+ * canvas (840x1400 at gta4l-zoom=70, 804x1340 at gta4l-zoom=67): UIKit/CoreAnimation render that canvas
+ * and copyback stays in canvas coordinates, while VIG0's QSEED3 block upscales each scanned surface to the
+ * native panel. The register
  * values follow Linux dpu_6_3_sm6115.h (VIG0 = 0x4000, scaler block +0xa00, QSEED3 version 3.0) and
  * dpu_plane.c / dpu_hw_util.c: bilinear Y/RGB and alpha filters (RGB keeps UV filter bits clear),
  * QSEED4 preload H=4/V=2 because version >= 0x3000, per-axis phase steps, and the pixel-extension override
@@ -17,6 +18,7 @@
 #include <stdint.h>
 
 #define GTA4L_ZOOM_NATIVE 0u
+#define GTA4L_ZOOM_67 67u
 #define GTA4L_ZOOM_70 70u
 #define GTA4L_ZOOM_VIG_SCALER_OFF 0x0a00u
 #define GTA4L_ZOOM_REG_COUNT 26u
@@ -26,7 +28,7 @@ struct Gta4lVigZoomReg {
 	uint32_t val;
 };
 
-/* Canvas dimensions published to userspace for a zoom percentage (0/100 = native). Only 70% of 1200x2000 is accepted. */
+/* Canvas dimensions published to userspace for a zoom percentage (0/100 = native). 70% (840x1400) and 67% (804x1340) of a 1200x2000 panel are accepted. */
 static inline bool gta4l_zoom_canvas(uint32_t percent, uint32_t phys_w, uint32_t phys_h, uint32_t *out_w,
                                      uint32_t *out_h)
 {
@@ -36,10 +38,18 @@ static inline bool gta4l_zoom_canvas(uint32_t percent, uint32_t phys_w, uint32_t
 		*out_h = phys_h;
 		return true;
 	}
-	if (percent != GTA4L_ZOOM_70 || phys_w != 1200u || phys_h != 2000u) return false;
-	*out_w = 840u;
-	*out_h = 1400u;
-	return true;
+	if (phys_w != 1200u || phys_h != 2000u) return false;
+	if (percent == GTA4L_ZOOM_70) {
+		*out_w = 840u;
+		*out_h = 1400u;
+		return true;
+	}
+	if (percent == GTA4L_ZOOM_67) {
+		*out_w = 804u;
+		*out_h = 1340u;
+		return true;
+	}
+	return false;
 }
 
 /* Default 128-byte-aligned BGRA8 stride used for the default surface and documented canvas padding. */
@@ -48,14 +58,15 @@ static inline uint32_t gta4l_zoom_stride(uint32_t width)
 	return ((width * 4u) + 127u) & ~127u;
 }
 
-/* VIG0 QSEED3 scaling is admitted only for native output or the qualified 840x1400 -> 1200x2000 upscale. */
+/* VIG0 QSEED3 scaling is admitted for native output or the 70% (840x1400) / 67% (804x1340) -> 1200x2000 upscales. */
 static inline bool gta4l_zoom_scale_supported(uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h)
 {
 	if (!src_w || !src_h || !dst_w || !dst_h || src_w > 16384u || src_h > 16384u || dst_w > 16384u ||
 	    dst_h > 16384u)
 		return false;
 	if (src_w == dst_w && src_h == dst_h) return true;
-	return src_w == 840u && src_h == 1400u && dst_w == 1200u && dst_h == 2000u;
+	if (dst_w != 1200u || dst_h != 2000u) return false;
+	return (src_w == 840u && src_h == 1400u) || (src_w == 804u && src_h == 1340u);
 }
 
 static inline uint32_t gta4l_zoom_phase_step(uint32_t src, uint32_t dst)

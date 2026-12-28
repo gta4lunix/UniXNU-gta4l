@@ -13,23 +13,32 @@ int main(void)
 	CHECK(gta4l_zoom_canvas(0, 1200, 2000, &w, &h) && w == 1200 && h == 2000);
 	CHECK(gta4l_zoom_canvas(100, 1200, 2000, &w, &h) && w == 1200 && h == 2000);
 	CHECK(gta4l_zoom_canvas(70, 1200, 2000, &w, &h) && w == 840 && h == 1400);
+	CHECK(gta4l_zoom_canvas(67, 1200, 2000, &w, &h) && w == 804 && h == 1340);
 	CHECK(!gta4l_zoom_canvas(70, 1080, 1920, &w, &h));
+	CHECK(!gta4l_zoom_canvas(67, 1080, 1920, &w, &h));
+	CHECK(!gta4l_zoom_canvas(68, 1200, 2000, &w, &h));
 	CHECK(!gta4l_zoom_canvas(75, 1200, 2000, &w, &h));
 	CHECK(!gta4l_zoom_canvas(50, 1200, 2000, &w, &h));
 	CHECK(!gta4l_zoom_canvas(70, 0, 2000, &w, &h));
 	CHECK(!gta4l_zoom_canvas(70, 1200, 2000, NULL, &h));
 	CHECK(!gta4l_zoom_canvas(70, 1200, 2000, &w, NULL));
 	CHECK(gta4l_zoom_stride(840) == 3456u);
+	CHECK(gta4l_zoom_stride(804) == 3328u);
 	CHECK(gta4l_zoom_stride(1200) == 4864u); /* Generic 128-byte alignment; native panels use their 64-byte pitch. */
 	CHECK(gta4l_zoom_stride(840) % 128u == 0u);
+	CHECK(gta4l_zoom_stride(804) % 128u == 0u);
 	CHECK(gta4l_zoom_scale_supported(1200, 2000, 1200, 2000));
 	CHECK(gta4l_zoom_scale_supported(840, 1400, 1200, 2000));
+	CHECK(gta4l_zoom_scale_supported(804, 1340, 1200, 2000));
 	CHECK(!gta4l_zoom_scale_supported(1200, 2000, 840, 1400));
+	CHECK(!gta4l_zoom_scale_supported(801, 1335, 1200, 2000));
 	CHECK(!gta4l_zoom_scale_supported(900, 1500, 1200, 2000));
 	CHECK(!gta4l_zoom_scale_supported(0, 1400, 1200, 2000));
 	CHECK(!gta4l_zoom_scale_supported(840, 1400, 1200, 16385));
 	CHECK(gta4l_zoom_phase_step(840, 1200) == 1468006u);
 	CHECK(gta4l_zoom_phase_step(1400, 2000) == 1468006u);
+	CHECK(gta4l_zoom_phase_step(804, 1200) == 0x1570a3u);
+	CHECK(gta4l_zoom_phase_step(1340, 2000) == 0x1570a3u);
 	CHECK(gta4l_zoom_phase_step(1200, 1200) == (1u << 21));
 	CHECK(gta4l_zoom_phase_step(0, 1200) == 0u);
 	CHECK(gta4l_zoom_op_mode(true) == 0xa0014401u);
@@ -60,6 +69,17 @@ int main(void)
 	}
 	/* Equal horizontal/vertical phase steps for the 3:5 panel aspect. */
 	CHECK(regs[5].val == regs[6].val && regs[7].val == regs[8].val);
+	struct Gta4lVigZoomReg regs67[GTA4L_ZOOM_REG_COUNT];
+	CHECK(gta4l_vig_zoom_build(804, 1340, 1200, 2000, true, regs67) == GTA4L_ZOOM_REG_COUNT);
+	const uint32_t vals67[GTA4L_ZOOM_REG_COUNT] = {
+		0x053c0324u, 0u, 0x07d004b0u, 0u, 0xa0014401u, 0x001570a3u, 0x001570a3u, 0x001570a3u,
+		0x001570a3u, 0x02040204u, 0x053c0324u, 0x053c0324u, 0x07d004b0u,
+		0u, 0u, 0u, 0u, 0u, 0u, 0x053c0324u, 0u, 0u, 0x053c0324u, 0u, 0u, 0x053c0324u,
+	};
+	for (unsigned i = 0; i < GTA4L_ZOOM_REG_COUNT; ++i) {
+		CHECK(regs67[i].off == offs[i]);
+		CHECK(regs67[i].val == vals67[i]);
+	}
 
 	/* Simulate a save -> program -> restore transition on an arbitrary original register file (GOP native defaults). */
 	uint32_t bank[0x1000];
