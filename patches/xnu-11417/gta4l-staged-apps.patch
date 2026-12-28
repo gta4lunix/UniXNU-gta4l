@@ -40,7 +40,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  static const char native_staged_apps_path[] = "/private/var/staged_system_apps";
 -#define NATIVE_STAGED_APPS_OWNER 501
 +static const char native_staged_apps_marker[] = "/private/var/db/.gta4l-apps-18-v1";
-+static const char native_staged_apps_ls_marker[] = "/private/var/db/.gta4l-apps-18-ls-v7";
++static const char native_staged_apps_ls_marker[] = "/private/var/db/.gta4l-apps-18-ls-v8";
 +static const char native_staged_apps_migration_sentinel[] = "/private/var/datamigrator/migrate";
 +static const char *const native_staged_apps_allowed[] = {
 +	"AppStore.app", "Camera.app", "Files.app", "MobileSafari.app",

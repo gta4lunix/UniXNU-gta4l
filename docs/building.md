@@ -219,7 +219,7 @@ overlay status and hidden AppPlaceholders status; `GTA4L-UNION:` and
 including `/Applications/AppStore.app` (reported under the root union) and
 `/Applications/Preferences.app`. The app copy happens once
 (`/private/var/db/.gta4l-apps-18-v1`) and the store rebuild happens once
-(`/private/var/db/.gta4l-apps-18-ls-v7`), both persisting in Data while the
+(`/private/var/db/.gta4l-apps-18-ls-v8`), both persisting in Data while the
 cryptex view, `/Applications` union and empty AppPlaceholders bind are mounted
 on every boot.
 

@@ -40,7 +40,7 @@ def main():
             'native_staged_apps_allowed', 'AppStore.app', 'Camera.app',
             'Files.app', 'MobileSafari.app', 'MobileSMS.app', 'Photos.app',
             'VoiceMemos.app', 'staged_system_apps',
-            'gta4l-apps-18-v1', 'gta4l-apps-18-ls-v7', 'GTA4L-APPS:',
+            'gta4l-apps-18-v1', 'gta4l-apps-18-ls-v8', 'GTA4L-APPS:',
             'native_gpu_addon_write', 'native_cryptex_os_view(p, scratch)',
             'native_staged_apps_migration_sentinel', '/private/var/datamigrator/migrate',
             'native_staged_apps_drop_ls_cache', 'com.apple.LaunchServices-',
