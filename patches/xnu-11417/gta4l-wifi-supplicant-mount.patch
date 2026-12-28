@@ -13,12 +13,12 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +static void
 +gta4l_wifi_supplicant_prepare(proc_t p, user_addr_t scratch)
 +{
-+	uint32_t wifi_mode = 0;
++	uint32_t wifi_mode = 5;
 +	const uint8_t *addon = NULL;
 +	uint64_t bytes = 0;
 +
-+	if (!PE_parse_boot_argn("gta4l-wifi", &wifi_mode, sizeof(wifi_mode)) ||
-+	    wifi_mode < 5u) {
++	(void)PE_parse_boot_argn("gta4l-wifi", &wifi_mode, sizeof(wifi_mode));
++	if (wifi_mode < 5u) {
 +		return;
 +	}
 +	if (!native_ram_block_gpu_addon ||

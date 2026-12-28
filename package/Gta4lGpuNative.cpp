@@ -326,9 +326,9 @@ bool cp()
     const IOReturn attached = gRing->attach(&gRio, &gCache, const_cast<uint8_t *>(s.ncpu[1]), s.nb[1].bytes, s.nb[1].iova,
                                             const_cast<uint8_t *>(s.ncpu[2]), s.nb[2].bytes, s.nb[2].iova);
     if (attached) {GN_LOG("ring attach=0x%x", attached); return false;}
-    // gpu-timeline=1: the ring stamps the CP's always-on counter around every framed job (NativeAdrenoRing's A6XX path waits for
-    // idle before each stamp), so NativeAdrenoSubmit::noteJobTime records the GPU's own execution time (gpu96: this ring is
-    // gta4l's, not NativeAdrenoService's, and was never told).
+    // gpu-timeline=1 (default 0, profiling): the ring stamps the CP's always-on counter around every framed job
+    // (NativeAdrenoRing's A6XX path waits for idle before each stamp), so NativeAdrenoSubmit::noteJobTime records the GPU's
+    // own execution time (gpu96: this ring is gta4l's, not NativeAdrenoService's, and was never told).
     {
         uint32_t timeline = 0;
         if (PE_parse_boot_argn("gpu-timeline", &timeline, sizeof timeline) && timeline) {
@@ -378,12 +378,12 @@ bool secure()
 // interrupts go to the first A73 (cpu@100, MPIDR 0x100, logical CPU 4) instead of the boot A53, so the fence and display
 // wakeups of the present path start on the performance cluster. ArmCpu routes an SPI once that core runs and the SPI is
 // attached (the GPU line just below; MDSS when display code attaches it). USB, Wi-Fi, eMMC and touch stay on the boot CPU.
-uint32_t gIrqAffinity;
+uint32_t gIrqAffinity = 1;
 void irqAffinity()
 {
     constexpr uint32_t kMdssIntid = 32 + 186;
     constexpr uint64_t kA73Affinity = 0x100;
-    PE_parse_boot_argn("gta4l-irq-affinity", &gIrqAffinity, sizeof gIrqAffinity);
+    (void)PE_parse_boot_argn("gta4l-irq-affinity", &gIrqAffinity, sizeof gIrqAffinity);
     if (gIrqAffinity != 1) return;
     uint64_t gpu = ~0ull, mdss = ~0ull;
     const IOReturn g = armcpu_spi_route(kGpuIntid, kA73Affinity, &gpu);
@@ -428,8 +428,8 @@ int gCpAperture;
 volatile uint32_t gCpApertureLost;   // restarts whose repeated aperture call failed
 void cpAperture()
 {
-    uint32_t want = 0;
-    PE_parse_boot_argn("gta4l-gpu-ttbr-cp", &want, sizeof want);
+    uint32_t want = 1;
+    (void)PE_parse_boot_argn("gta4l-gpu-ttbr-cp", &want, sizeof want);
     if (want != 1) return;
     if (!gSession.io->smmu_aperture) {GN_LOG("ttbr-cp aperture=none"); gCpAperture = -1; return;}
     uint32_t x0 = 0;
@@ -1596,19 +1596,19 @@ constexpr uint32_t kPresentIbBWords = 512;   // its IB: the second half of the I
 uint32_t gPresentWords[GTA4L_PRESENT_IB_MAX_WORDS];   // the job as built, likewise (1.5 KiB with the bands)
 static_assert(sizeof gPresentWords <= 4096, "the job fits the 4 KiB IB BO");
 static_assert(GTA4L_CS_IB_MAX_WORDS <= GTA4L_PRESENT_IB_MAX_WORDS, "the compute job fits the present job buffer");
-uint32_t gFbGpu, gFbGpuTimeoutUs = 50000, gFbGpuAsync;
+uint32_t gFbGpu = 1, gFbGpuTimeoutUs = 50000, gFbGpuAsync = 1;
 volatile uint32_t gFrameGapHist[6], gPresentSubmitMaxUs;   // frame pacing (gta4l_gpu_present, touch mode 5)
 volatile uint64_t gFrameLastUs, gPresentSubmitUs, gPresentSubmits;
 uint32_t gFbPresentThread;   // gta4l-fb-present-thread (presentWorker below)
 bool gPresentWorkerStarted;
-uint32_t gFbVsync, gFbVsyncBands = 16, gFbVsyncFlip = 2;   // gta4l-fb-vsync, -bands, -flip (scanWait below; 2: the pipe's)
-uint32_t gFbWide;   // gta4l-fb-wide: the copies as 8- (1) or 16-byte (2) integer texels (Gta4lGpuPresent.h gta4l_present_formats)
+uint32_t gFbVsync = 1, gFbVsyncBands = 16, gFbVsyncFlip = 2;   // gta4l-fb-vsync, -bands, -flip (scanWait below; 2: the pipe's)
+uint32_t gFbWide = 2;   // gta4l-fb-wide: the copies as 8- (1) or 16-byte (2) integer texels (Gta4lGpuPresent.h gta4l_present_formats)
 uint32_t gFbCs;     // gta4l-fb-cs=1: compute copy-back in flipBackSubmit (default 0; unsupported copies use A2D)
 uint32_t gFbScanTrace;                   // gta4l-fb-scan-trace (scanFinish below)
-uint32_t gFbFlip;                        // gta4l-fb-flip (flipInit below)
-uint32_t gFbFlipAsync;                   // gta4l-fb-flip-async (flipAsync below)
-uint32_t gFbFlipBackWait;                // gta4l-fb-flip-back-wait: wait for copy-back retirement before done()
-uint32_t gFbFlipExactFence;              // gta4l-fb-flip-exact-fence: use Adreno740 per-surface producer fence
+uint32_t gFbFlip = 1;                    // gta4l-fb-flip (flipInit below)
+uint32_t gFbFlipAsync = 1;               // gta4l-fb-flip-async (flipAsync below)
+uint32_t gFbFlipBackWait = 2;            // gta4l-fb-flip-back-wait: wait for copy-back retirement before done()
+uint32_t gFbFlipExactFence = 1;          // gta4l-fb-flip-exact-fence: use Adreno740 per-surface producer fence
 volatile uint32_t gFlipBackCpJobs, gFlipBackCpMaxUs;
 volatile uint64_t gFlipBackCpUs;
 volatile uint32_t gPresentCsJobs, gPresentCsFallback, gPresentCsFallbackWhy, gPresentCsCpJobs, gPresentCsCpMaxUs;
@@ -2444,7 +2444,7 @@ struct DpuVsync {
     void *volatile hookCtx;
 };
 DpuVsync gDpu{};
-uint32_t gDpuVsync;   // gta4l-dpu-vsync
+uint32_t gDpuVsync = 1;   // gta4l-dpu-vsync
 volatile uint32_t gVsyncIrqs, gVsyncIrqOther, gVsyncIrqRun, gVsyncDsiMasks, gVsyncIrqMaxGapUs, gFlipLatchIrqWaits;
 volatile uint64_t gVsyncIrqUs;
 uint32_t dpuRd(uint32_t off) {return *reinterpret_cast<volatile uint32_t *>(gDpu.mdss + off);}
@@ -5981,7 +5981,7 @@ uint32_t ddrMhz(void)
 // measure_gcc (platforms/sm6115.c: mux 0x62000 mask 0x3ff, post divider 0x30000 = 4 - 1, enable 0x30004 bit 0, XO/4 enable
 // 0x28008 bit 0, counter control 0x62038 and status 0x6203c). It writes only those debug registers and restores them; each
 // count takes 0x10000 XO/4 ticks (13.7 ms). Returns kHz, 0 when the clock is off or the counter does not answer.
-uint32_t gClkMeasure;
+uint32_t gClkMeasure = 0;
 uint32_t gccMeasureKhz(uint32_t sel)
 {
     static vm_offset_t gcc;
@@ -6367,8 +6367,8 @@ extern "C" int gta4l_gpu_native_start(const struct gta4l_gpu_native_io *io)
     gSession.ioCopy = *io;
     gSession.io = &gSession.ioCopy;
     bool ok = context() && cp() && secure() && irq() && publish() && selfTest();
-    unsigned metal = 0;
-    PE_parse_boot_argn("gta4l-gpu-metal", &metal, sizeof metal);
+    unsigned metal = 1;
+    (void)PE_parse_boot_argn("gta4l-gpu-metal", &metal, sizeof metal);
     if (ok && metal == 1) ok = publishMetal();
     GN_LOG("native done ok=%d metal=%u", ok, metal);
     return ok ? 1 : 0;

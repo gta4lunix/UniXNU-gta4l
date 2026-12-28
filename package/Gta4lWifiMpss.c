@@ -30,6 +30,10 @@
 #define GTA4L_WIFI_ARG "gta4l-wifi"
 #define GTA4L_DDR_MAX_ARG "gta4l-ddr-max"
 
+#ifndef GTA4L_WIFI_DEFAULT_MODE
+#define GTA4L_WIFI_DEFAULT_MODE 0u
+#endif
+
 extern void IOSleep(unsigned int milliseconds);
 extern void thread_terminate(thread_t thread);
 extern void thread_soft_bind_cluster_type(thread_t thread, char cluster_type) __attribute__((weak));
@@ -10973,14 +10977,14 @@ wp_thread(void *arg, wait_result_t wait_result)
 void
 gta4l_wifi_probe_start(void)
 {
-	unsigned int mode = 0u;
+	unsigned int mode = GTA4L_WIFI_DEFAULT_MODE;
 	thread_t thread;
 
 	if (gta4l_wifi_probe_ran != 0) {
 		return;
 	}
-	if (!PE_parse_boot_argn(GTA4L_WIFI_ARG, &mode, sizeof(mode)) ||
-	    mode == 0u) {
+	(void)PE_parse_boot_argn(GTA4L_WIFI_ARG, &mode, sizeof(mode));
+	if (mode == 0u) {
 		return;
 	}
 	if (mode != 1u && mode != 2u && mode != 3u && mode != 4u &&

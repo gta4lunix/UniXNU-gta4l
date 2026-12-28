@@ -2,8 +2,9 @@
 /*
  * gta4l Adreno 610 GPU G1 read-only power/SMMU/TZ probe.
  *
- * Started once from bsd_init only when the boot argument gta4l-gpu=1|2|3
- * is present (default off). Modes 2 and 3 run this read-only baseline
+ * Started once from bsd_init. The 22H390 build defaults to mode 6
+ * (NativeAdreno); gta4l-gpu=0 opts out and gta4l-gpu=1|2|3 selects a
+ * diagnostic rung. Modes 2 and 3 run this read-only baseline
  * first and then hand over to Gta4lGpuBringup.c. The probe reads the GCC GPU branches, the QFPROM
  * GPU speed-bin fuse and, only while gcc_gpu_cfg_ahb_clk is running, the
  * GPUCC PLL/GDSC/RCG/branch state. adreno_smmu ID/SMR/S2CR/context-bank
@@ -27,6 +28,10 @@
 #include "Gta4lGpuNative.h"
 
 #define GTA4L_GPU_ARG "gta4l-gpu"
+
+#ifndef GTA4L_GPU_DEFAULT_MODE
+#define GTA4L_GPU_DEFAULT_MODE 0u
+#endif
 
 extern void IOSleep(unsigned int milliseconds);
 extern void thread_terminate(thread_t thread);
@@ -615,14 +620,14 @@ gta4l_gpu_native_start(const struct gta4l_gpu_native_io *io)
 void
 gta4l_gpu_probe_start(void)
 {
-	unsigned int mode = 0u;
+	unsigned int mode = GTA4L_GPU_DEFAULT_MODE;
 	thread_t thread;
 
 	if (gta4l_gpu_probe_ran != 0) {
 		return;
 	}
-	if (!PE_parse_boot_argn(GTA4L_GPU_ARG, &mode, sizeof(mode)) ||
-	    mode == GTA4L_GPU_MODE_OFF) {
+	(void)PE_parse_boot_argn(GTA4L_GPU_ARG, &mode, sizeof(mode));
+	if (mode == GTA4L_GPU_MODE_OFF) {
 		return;
 	}
 	if (!gta4l_gpu_mode_supported(mode)) {

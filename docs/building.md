@@ -223,11 +223,14 @@ including `/Applications/AppStore.app` (reported under the root union) and
 cryptex view, `/Applications` union and empty AppPlaceholders bind are mounted
 on every boot.
 
-### 2c. 18.7.12 opt-in GPU diagnostic image
+### 2c. 18.7.12 GPU, display and Wi-Fi defaults
 
-GPU acceleration is an opt-in 22H390 diagnostic path only: the base board
-configuration leaves `gta4l-gpu` off and the default image boots the software
-GOP/CPU renderer. The NativeMetal bundle is built on macOS (or by the
+On 22H390 the GPU/NativeMetal/display/Wi-Fi configuration is default-on in
+code (`gta4l-gpu=6`, `gta4l-gpu-metal=1`, `gpu-addon=1`, `no-lc=1`,
+`gta4l-wifi=5`, the display flip/copy-back/damage/vsync path and the
+NativeMetal batch/shadow options; logging/profiling/diagnostic sampling stays off),
+so the payload command line carries none of those tokens. Explicit `=0` opts out; the 17.7.11 profile remains opt-in.
+The NativeMetal bundle is still required and is built on macOS (or by the
 `native-metal` workflow) with `python3 scripts/build-gta4l-native-metal.py
 out/gta4l/native-metal`, then packed into the NGPUADD2 addon and owner trust
 bundle with:
@@ -241,13 +244,15 @@ python3 scripts/build-gta4l-gpu-addon.py out/gta4l/gpu-addon \
 
 Pass `--gpu-addon out/gta4l/gpu-addon/gpu.gpuaddon` and
 `--owner-trust-cache out/gta4l/gpu-addon/gpu-trust.bundle` to the 18.7.12
-payload build together with the boot arguments `gpu-addon=1
-gta4l-gpu-metal=1 gta4l-gpu=6 no-lc=1` (and the normal diagnostic arguments
-needed for the test). The kernel unpacks the addon under `/private/var/ngpu`
-and unions `/System/Library/Extensions` with the bundle. GPU options, registers,
-hardware evidence and the opt-in/default-off limits are recorded in
-[gpu-audit.md](gpu-audit.md); do not treat the GPU diagnostic image as the
-release/default boot path.
+payload build (and only the remaining diagnostic arguments needed for the
+test). The kernel unpacks the addon under `/private/var/ngpu` and unions
+`/System/Library/Extensions` with the bundle; its xpc/wifi-bin entries supply
+the Wi-Fi supplicant. Rebuild the bundle from the updated NativeMetal patch
+before expecting the default NativeMetal options. GPU options, registers,
+hardware evidence and the remaining opt-in limits are recorded in
+[gpu-audit.md](gpu-audit.md). The release image carries the bundle/addon and
+the owner trust cache; without that addon the CPU display and software paths
+remain as the fallback.
 
 ## 3. Board inputs
 

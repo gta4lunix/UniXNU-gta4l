@@ -11,8 +11,8 @@ and never maps an unpowered block; runs the G2/G3 programs
 power ordering; runs the actual G2/G3 rungs (package/Gta4lGpuBringup.c)
 against clock, SMMU, TrustZone and CP models; builds the GPU presentation
 job (package/Gta4lGpuPresent.h) for the production geometry and checks it
-word for word; and verifies the source rules, the default-off boot
-arguments and the 17/18 kernel wiring. With
+word for word; and verifies the source rules, the default-on GPU
+arguments with their opt-outs and the 17/18 kernel wiring. With
 GTA4L_GPU_FIRMWARE_DIR set to a directory of stock files kept outside the
 tree, the SQE/ZAP pins are also checked against them. No kernel, image or
 device is touched.
@@ -176,6 +176,12 @@ def check_wiring():
     assert '+\textern void gta4l_gpu_probe_start(void);' in patch
     assert '+\tgta4l_gpu_probe_start();' in patch
     assert ' \tgta4l_wifi_probe_start();' in patch
+    default_patch = ROOT / 'patches' / 'xnu-11417' / 'gta4l-default-gpu-addon-no-lc.patch'
+    default_text = default_patch.read_text()
+    assert 'uint32_t enabled = 1;' in default_text
+    assert '(void)PE_parse_boot_argn("gpu-addon", &enabled, sizeof(enabled));' in default_text
+    assert 'uint32_t skip = 1;' in default_text
+    assert '(void)PE_parse_boot_argn("no-lc", &skip, sizeof(skip));' in default_text
     for series in SERIES:
         lines = [line.strip() for line in series.read_text().splitlines()
                  if line.strip() and not line.lstrip().startswith('#')]
@@ -184,6 +190,10 @@ def check_wiring():
         assert lines[-1] == entry, series.name
         assert lines.index('device:patches/xnu/gta4l-wifi-probe.patch') < \
             lines.index(entry), series.name
+        if series.name.startswith('series-18'):
+            assert 'device:patches/xnu-11417/gta4l-default-gpu-addon-no-lc.patch' in lines
+            assert lines.index('device:patches/xnu-11417/gta4l-default-gpu-addon-no-lc.patch') < \
+                lines.index('device:patches/xnu/gta4l-usb.patch')
     for defconfig in DEFCONFIGS:
         text = defconfig.read_text()
         assert text.count('{tree}/build/gta4l-gpu/libGta4lGpu.a') == 1, \
@@ -195,7 +205,12 @@ def check_wiring():
             assert '"build-gta4l-gpu.py"' in block
             assert block.index('"build-gta4l-wifi.py"') < \
                 block.index('"build-gta4l-gpu.py"')
-    # Default off: no shipped command line or default enables it.
+    # Default on for 22H390 only (gta4l-gpu=0 opts out); the shipped
+    # command line and compiled defaults stay free of the GPU token.
+    probe = PROBE.read_text()
+    assert '#ifndef GTA4L_GPU_DEFAULT_MODE' in probe
+    assert '#define GTA4L_GPU_DEFAULT_MODE 0u' in probe
+    assert 'unsigned int mode = GTA4L_GPU_DEFAULT_MODE;' in probe
     defaults = DEFAULTS.read_text()
     assert 'gta4l-gpu' not in defaults
     for path in ROOT.glob('configs/*'):
@@ -206,6 +221,8 @@ def check_wiring():
     build = BUILD.read_text()
     assert "'runtime_qualified': False" in build
     assert 'libGta4lGpu.a' in build
+    assert "DEFINES = ['-DGTA4L_GPU_DEFAULT_MODE=6u'] if BUILD_ID == '22H390' else []" in build
+    assert '*DEFINES' in build
 
 
 def check_clock_policy():
@@ -240,8 +257,16 @@ def check_present_static():
     assert '#include "Gta4lGpuPresent.h"' in native and '#include "Gta4lGpuCs.h"' in native
     assert 'extern "C" int gta4l_gpu_present(' in native
     assert 'PE_parse_boot_argn("gta4l-fb-gpu", &gFbGpu' in native
-    assert re.search(r'^uint32_t gFbGpu, gFbGpuTimeoutUs = 50000, gFbGpuAsync;$', native,
-                     flags=re.M), 'gta4l-fb-gpu and gta4l-fb-gpu-async default to 0'
+    assert re.search(r'^uint32_t gFbGpu = 1, gFbGpuTimeoutUs = 50000, gFbGpuAsync = 1;$', native,
+                     flags=re.M), 'gta4l-fb-gpu and gta4l-fb-gpu-async default to 1'
+    assert re.search(r'^uint32_t gFbVsync = 1,', native, flags=re.M)
+    assert re.search(r'^uint32_t gFbWide = 2;', native, flags=re.M)
+    assert re.search(r'^uint32_t gFbFlip = 1;', native, flags=re.M)
+    assert 'uint32_t gIrqAffinity = 1;' in native
+    assert 'uint32_t timeline = 0;' in native
+    assert 'uint32_t want = 1;' in native
+    assert 'uint32_t gClkMeasure = 0;' in native
+    assert 'unsigned metal = 1;' in native
     assert 'PE_parse_boot_argn("gta4l-fb-gpu-async", &gFbGpuAsync' in native
     # The job reads the scanout and surfaces only through the kernel
     # connection's imports. A synchronous job never outlives the swap it
@@ -254,20 +279,20 @@ def check_present_static():
     assert locked.index('presentRetire()') < locked.index('presentSurface(source'), 'retire before the slots'
     display = DISPLAY.read_text()
     assert 'PE_parse_boot_argn("gta4l-fb-gpu", &optFbGpu' in display
-    assert 'unsigned optFbGpu = 0;' in display
+    assert 'unsigned optFbGpu = 1;' in display
     kick = display[display.index('::kickOnce()'):]
     kick = kick[:kick.index('\n}\n')]
     assert kick.index('gta4l_gpu_swap_wait();') < \
         kick.index('gta4l_gpu_present(memory'), 'swap wait before the job'
     for path in ROOT.glob('configs/*'):
         assert 'gta4l-fb-gpu' not in path.read_text(), path.name
-    # gta4l-dpu-vsync and gta4l-fb-flip-async default to 0 on both sides; the
-    # asynchronous swap is tried before the synchronous wait, and the vsync
-    # handler clears the MDP status before it acts on it.
-    assert re.search(r'^uint32_t gFbFlipAsync;', native, flags=re.M)
-    assert re.search(r'^uint32_t gDpuVsync;', native, flags=re.M)
-    assert 'unsigned optFlipAsync = 0;' in display
-    assert 'unsigned optDpuVsync = 0;' in display
+    # gta4l-dpu-vsync and gta4l-fb-flip-async default to 1 on both sides
+    # (=0 opts out); the asynchronous swap is tried before the synchronous
+    # wait, and the vsync handler clears the MDP status before it acts on it.
+    assert re.search(r'^uint32_t gFbFlipAsync = 1;', native, flags=re.M)
+    assert re.search(r'^uint32_t gDpuVsync = 1;', native, flags=re.M)
+    assert 'unsigned optFlipAsync = 1;' in display
+    assert 'unsigned optDpuVsync = 1;' in display
     assert kick.index('gta4l_gpu_flip_async(memory') < kick.index('gta4l_gpu_swap_wait();')
     irq = native[native.index('void dpuIrq(void *)'):]
     irq = irq[:irq.index('\n}\n')]
@@ -275,21 +300,21 @@ def check_present_static():
     for path in ROOT.glob('configs/*'):
         text = path.read_text()
         assert 'gta4l-dpu-vsync' not in text and 'gta4l-fb-flip-async' not in text, path.name
-    # gta4l-fb-damage defaults to 0: no rectangle reaches Gta4lGpuNative and the
-    # copies stay whole. The rectangles are set before either GPU call, and the
-    # check reads the copy-back target before the copy-back writes it.
-    assert 'unsigned optFbDamage = 0, optFbDamageLog = 0, optFbDamageCheck = 0, optFbDamageFull = 0' in display
+    # gta4l-fb-damage and gta4l-fb-flip default to 1 (=0 opts out); the
+    # rectangles are set before either GPU call, and the check reads the
+    # copy-back target before the copy-back writes it.
+    assert 'unsigned optFbDamage = 1, optFbDamageLog = 0, optFbDamageCheck = 0, optFbDamageFull = 0, optFbFlip = 1;' in display
     assert 'if (optFbDamage && optFbGpu) gta4l_gpu_present_rects(' in display
     assert kick.index('gta4l_gpu_present_rects(') < kick.index('gta4l_gpu_flip_async(memory')
     assert kick.index('damageCheckRun(') < kick.index('gta4l_gpu_present(memory')
     assert 'volatile uint32_t gPresentRect[2][4], gPresentCuts;' in native
     for path in ROOT.glob('configs/*'):
         assert 'gta4l-fb-damage' not in path.read_text(), path.name
-    # New async display verification, copy-back race fixes, exact producer
-    # fence, fail-closed fences, and per-surface damage history: all off by
-    # default and ordered safely.
-    assert re.search(r'^uint32_t gFbFlipBackWait;', native, flags=re.M)
-    assert re.search(r'^uint32_t gFbFlipExactFence;', native, flags=re.M)
+    # Async display verification, copy-back race fixes, exact producer fence,
+    # fail-closed fences and per-surface damage history default on (explicit
+    # =0 opts out) and stay ordered safely.
+    assert re.search(r'^uint32_t gFbFlipBackWait = 2;', native, flags=re.M)
+    assert re.search(r'^uint32_t gFbFlipExactFence = 1;', native, flags=re.M)
     assert 'PE_parse_boot_argn("gta4l-fb-flip-back-wait", &gFbFlipBackWait' in native
     assert 'PE_parse_boot_argn("gta4l-fb-flip-exact-fence", &gFbFlipExactFence' in native
     assert 'kPresentBackStampOffset = 0xf60' in native
@@ -357,9 +382,13 @@ def check_present_static():
     assert 'PE_parse_boot_argn("gta4l-fb-dmg-dbg", &optDmgDbg' in display
     assert 'if (cur && optFbDamageHist == 2) {' in display
     assert 'if (optFbDamageHist > 2) optFbDamageHist = 0;' in display
-    assert 'unsigned optFbDamageHist = 0, optFbEventLog = 0, optFrameAudit = 0, optNoBack = 0;' in display
+    assert 'unsigned optFbDamageHist = 2, optFbEventLog = 0, optFrameAudit = 0, optNoBack = 0;' in display
     assert 'PE_parse_boot_argn("gta4l-fb-damage-hist", &optFbDamageHist' in display
     assert 'PE_parse_boot_argn("gta4l-fb-event-log", &optFbEventLog' in display
+    assert 'PE_parse_boot_argn("gta4l-frame-audit", &optFrameAudit' in display
+    assert 'const bool damageGiven = PE_parse_boot_argn("gta4l-fb-damage"' in display
+    assert 'if (!optFbDamage) optFbDamageHist = 0;' in display
+    assert 'unsigned value = 0;' in display
     for path in ROOT.glob('configs/*'):
         text = path.read_text()
         for arg in ('gta4l-fb-flip-back-wait', 'gta4l-fb-flip-exact-fence',
@@ -915,7 +944,7 @@ def main():
     print('PASS gta4l gpu host G1/G2/G3 (static rules, ASan/UBSan core, '
           'fuzz, G1 simulated-MMIO adapter, power-order model, hw_init '
           'table, PM4, G2/G3 rung with SMMU/TZ/CP models, GPU presentation '
-          'job, pacing replay, default-off boot arguments, 17/18 series)')
+          'job, pacing replay, default-on GPU arguments, 17/18 series)')
 
 
 if __name__ == '__main__':

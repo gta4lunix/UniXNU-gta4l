@@ -42,6 +42,9 @@ PROFILE = os.environ.get('UNIXNU_OS_PROFILE', '')
 BUILD_ID = '21H461' if (
     os.environ.get('UNIXNU_IPSW_BUILD') == '21H461' or
     'ipados-17.7.11-21H461' in PROFILE) else '22H390'
+# The 22H390 kernel links NativeAdreno, so mode 6 is the device default;
+# the 17.7.11 profile has no NativeAdreno archive and stays inert.
+DEFINES = ['-DGTA4L_GPU_DEFAULT_MODE=6u'] if BUILD_ID == '22H390' else []
 RECORD = (ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
           / 'bsd/DEVELOPMENT/bsd_init.o.json')
 CXX_RECORD = (ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
@@ -92,7 +95,7 @@ for source, header, obj in SOURCES:
         args[args.index('-o') + 1] = str(OUT / obj)
     except (ValueError, IndexError):
         raise SystemExit('compile record has no output path')
-    args += ['-I', str(DEVICE), '-Wall', '-Wextra', '-Werror',
+    args += ['-I', str(DEVICE), *DEFINES, '-Wall', '-Wextra', '-Werror',
              '-Wno-missing-include-dirs', '-Wno-cast-qual',
              '-Wno-unsafe-buffer-usage', '-Wno-shadow-header']
     subprocess.run(args, cwd=record['directory'], check=True)
@@ -125,7 +128,7 @@ for source, header, obj in CXX_SOURCES:
         elif not value.startswith('-W'):
             cleaned.append(value)
         index += 1
-    cleaned += ['-Wall', '-Wextra', '-Werror', '-Wshadow',
+    cleaned += [*DEFINES, '-Wall', '-Wextra', '-Werror', '-Wshadow',
                 '-Wno-unused-parameter', '-Wno-c99-designator',
                 '-Wno-reorder-init-list',
                 '-Wno-deprecated-enum-enum-conversion',

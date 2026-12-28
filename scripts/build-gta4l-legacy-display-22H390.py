@@ -771,20 +771,22 @@ class @CONCRETE@ : public @CLASS@ {
     uint64_t use = 0;
   };
   BackMap backMaps[2];
-  // GPU presentation (gta4l-fb-gpu, default 0): the A610 does the scanout copy and the copy-back (gta4l_gpu_present); a frame it
-  // refuses takes the CPU path below.
-  unsigned optFbGpu = 0;
+  // GPU presentation (gta4l-fb-gpu, default 1): the A610 does the scanout copy and the copy-back (gta4l_gpu_present); a frame it
+  // refuses takes the CPU path below. gta4l-fb-gpu=0 opts out.
+  unsigned optFbGpu = 1;
   unsigned optFbDefer = 0;   // gta4l-fb-defer
-  // Hardware vsync (gta4l-dpu-vsync, default 0): Gta4lGpuNative's MDSS vsync interrupt stamps each vsync and, while vsync
+  // Hardware vsync (gta4l-dpu-vsync, default 1): Gta4lGpuNative's MDSS vsync interrupt stamps each vsync and, while vsync
   // clients want it, signals vsyncSource, which notifies them under the work loop with the interrupt's times. The timer then
-  // only watches it and notifies again once no vsync came for two intervals (panel off, interrupt off).
-  unsigned optDpuVsync = 0;
+  // only watches it and notifies again once no vsync came for two intervals (panel off, interrupt off). gta4l-dpu-vsync=0
+  // opts out.
+  unsigned optDpuVsync = 1;
   IOInterruptEventSource *vsyncSource = nullptr;
   volatile uint64_t hwVsyncAbs = 0, hwVsyncCont = 0;
   volatile bool hwVsyncWanted = false;
-  // Asynchronous flip (gta4l-fb-flip-async, default 0): the swap whose flip is in flight and its copy-back geometry. The swap
+  // Asynchronous flip (gta4l-fb-flip-async, default 1): the swap whose flip is in flight and its copy-back geometry. The swap
   // stays current (transferred) until Gta4lGpuNative's worker reports the flip on screen; later swaps wait in the queue.
-  unsigned optFlipAsync = 0;
+  // gta4l-fb-flip-async=0 opts out.
+  unsigned optFlipAsync = 1;
   const OriginalLegacySwapRequest *asyncRequest = nullptr;
   IOMemoryDescriptor *asyncMemory = nullptr;
   IOMemoryDescriptor *asyncBackDesc = nullptr;
@@ -795,7 +797,7 @@ class @CONCRETE@ : public @CLASS@ {
   bool asyncBack = false, asyncDamageCut = false, asyncZeroSkip = false;
   uint32_t asyncBackRect[4] = {};
   bool asyncCheck = false;           // the verify hook runs the damage check against asyncBackRect (w == 0: the whole frame)
-  // Damage-limited copies (gta4l-fb-damage, default 0). QuartzCore keeps a damage shape per framebuffer surface and redraws a
+  // Damage-limited copies (gta4l-fb-damage, default 1; =0 opts out). QuartzCore keeps a damage shape per framebuffer surface and redraws a
   // reused surface over everything drawn since it last rendered into it (docs/gpu-audit.md, 1.4), and it reports each frame's
   // own damage as the swap's dirty rectangle (gta4lRequestDirty). The previous swap's surface (the copy-back target) and the GOP
   // framebuffer hold exactly the previous frame, so the copy-back (1) and also the scanout copy (2, not with a flip) only need
@@ -803,13 +805,13 @@ class @CONCRETE@ : public @CLASS@ {
   // (a swap rejected or cancelled in between), a blank swap, a swap without a rectangle and gta4l-fb-damage-full=N's every
   // Nth copy copy the whole frame. gta4l-fb-damage-log=N logs the first N swaps' rectangles (also with the mode off);
   // gta4l-fb-damage-check=1 checks, before the copy-back, that the frame equals the previous one outside the rectangle.
-  // gta4l-fb-damage-hist=1 (default 0) tracks per-surface accumulated damage across up to 4 surfaces (supporting 3+ surface
-  // rotations and skipping copy-back when a surface has zero accumulated damage). gta4l-fb-damage-hist=2 keeps a presented
-  // surface's missed damage until a copy-back covers it (damageCommit). gta4l-fb-dmg-dbg=<bits> (default 0, diagnostic, with
+  // gta4l-fb-damage-hist=1 tracks per-surface accumulated damage across up to 4 surfaces (supporting 3+ surface rotations and
+  // skipping copy-back when a surface has zero accumulated damage); default 2, which keeps a presented surface's missed damage
+  // until a copy-back covers it (damageCommit); =0 opts out. gta4l-fb-dmg-dbg=<bits> (default 0, diagnostic, with
   // gta4l-fb-damage-check=1): 1 logs each failing check's tiles, RGB and alpha-only rows and the surfaces' histories, 2 copies
   // the whole frame (control arm) while the check still uses the rectangle the history chose.
-  unsigned optFbDamage = 0, optFbDamageLog = 0, optFbDamageCheck = 0, optFbDamageFull = 0, optFbFlip = 0;
-  unsigned optFbDamageHist = 0, optFbEventLog = 0, optFrameAudit = 0, optNoBack = 0;
+  unsigned optFbDamage = 1, optFbDamageLog = 0, optFbDamageCheck = 0, optFbDamageFull = 0, optFbFlip = 1;
+  unsigned optFbDamageHist = 2, optFbEventLog = 0, optFrameAudit = 0, optNoBack = 0;
   unsigned optDmgDbg = 0;
   // gta4l-fb-dmg-dbg: per surface, presentations, the last presented and copied-back swaps, where that copy came from and the
   // producer generation then (updated in damageCommit, read by the check). dmgPrevBack is the last copy-back target.
@@ -946,7 +948,7 @@ void
 	PE_parse_boot_argn("gta4l-fb-copyback", &optCopyBack, sizeof(optCopyBack));
 	PE_parse_boot_argn("gta4l-fb-noback", &optNoBack, sizeof(optNoBack));
 	if (optNoBack == 1) optCopyBack = 0;
-	PE_parse_boot_argn("gta4l-fb-damage", &optFbDamage, sizeof(optFbDamage));
+	const bool damageGiven = PE_parse_boot_argn("gta4l-fb-damage", &optFbDamage, sizeof(optFbDamage));
 	PE_parse_boot_argn("gta4l-fb-damage-log", &optFbDamageLog, sizeof(optFbDamageLog));
 	PE_parse_boot_argn("gta4l-fb-damage-check", &optFbDamageCheck, sizeof(optFbDamageCheck));
 	PE_parse_boot_argn("gta4l-fb-damage-full", &optFbDamageFull, sizeof(optFbDamageFull));
@@ -958,7 +960,8 @@ void
 	PE_parse_boot_argn("gta4l-fb-flip", &optFbFlip, sizeof(optFbFlip));
 	if (optFbDamage > 2) optFbDamage = 0;
 	if (optFbDamageHist > 2) optFbDamageHist = 0;
-	if (optFbDamageHist && !optFbDamage) optFbDamage = 1;
+	if (optFbDamageHist && !damageGiven && !optFbDamage) optFbDamage = 1;
+	if (!optFbDamage) optFbDamageHist = 0;
 	PE_parse_boot_argn("gta4l-fb-gpu", &optFbGpu, sizeof(optFbGpu));
 	PE_parse_boot_argn("gta4l-fb-defer", &optFbDefer, sizeof(optFbDefer));
 	PE_parse_boot_argn("gta4l-dpu-vsync", &optDpuVsync, sizeof(optDpuVsync));
@@ -2681,7 +2684,7 @@ void
 	kickSwapQueue();
 }
 
-// Frame audit (gta4l-frame-audit=1, default 0). Each copied frame is hashed as an 8x10 tile grid (every 8th pixel of every
+// Frame audit (gta4l-frame-audit=1|2, default 0: diagnostic profiling off). Each copied frame is hashed as an 8x10 tile grid (every 8th pixel of every
 // 4th row). A tile whose hash equals frame N-2's but not N-1's went back to older content: that is the owner's flicker
 // (gpu53-gpu58: parts of the screen showing an earlier frame). The event names the tiles, the frame gaps and the
 // surfaces of N, N-1 and N-2: the same surface as N-2 means the compositor did not redraw the region in a reused

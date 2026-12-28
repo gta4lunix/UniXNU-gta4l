@@ -248,6 +248,9 @@ def check_static():
     defconfig = DEFCONFIG.read_text()
     for needle in (
             'GTA4L_WIFI_ARG "gta4l-wifi"',
+            '#ifndef GTA4L_WIFI_DEFAULT_MODE',
+            '#define GTA4L_WIFI_DEFAULT_MODE 0u',
+            'unsigned int mode = GTA4L_WIFI_DEFAULT_MODE;',
             'GTA4L-WIFI',
             'PE_parse_boot_argn',
             'kernel_thread_start',
@@ -633,10 +636,15 @@ def check_static():
         assert 'device:patches/xnu/gta4l-wifi-probe.patch' in series.read_text()
     supplicant17 = (ROOT / 'patches/xnu-10063' /
                     'gta4l-wifi-supplicant-mount.patch').read_text()
+    supplicant18 = (ROOT / 'patches/xnu-11417' /
+                    'gta4l-wifi-supplicant-mount.patch').read_text()
     for needle in ('gta4l_wifi_supplicant_prepare', 'native_ram_block_gpu_addon',
                    '/System/Library/xpc', '/usr/libexec/unixnu-wpa_supplicant',
                    'GTA4L-WIFI-SUPP:', 'native_gpu_addon_prepare(p, scratch);'):
-        assert needle in supplicant17, needle
+        assert needle in supplicant17 and needle in supplicant18, needle
+    assert 'uint32_t wifi_mode = 5;' in supplicant18
+    assert '(void)PE_parse_boot_argn("gta4l-wifi", &wifi_mode, sizeof(wifi_mode));' in supplicant18
+    assert 'uint32_t wifi_mode = 0;' in supplicant17
     union_patch = (ROOT / 'patches' / 'xnu-11417' /
                    'gta4l-union-one-volume.patch').read_text()
     assert '(mp->mnt_flag & MNT_VISFLAGMASK) & ~MNT_UNION' in union_patch
@@ -720,6 +728,8 @@ def check_static():
                    'gta4l_wifi_probe_start', 'network-original-bindings.S',
                    'Gta4lWifiNet.o'):
         assert needle in build, needle
+    assert "DEFINES = ['-DGTA4L_WIFI_DEFAULT_MODE=5u'] if BUILD_ID == '22H390' else []" in build
+    assert '*DEFINES' in build
     # 17/18 wiring; the default boot line keeps gta4l-wifi off.
     assert board.count('"build-gta4l-wifi.py"') == 2
     assert '"gta4l-wifi' not in board

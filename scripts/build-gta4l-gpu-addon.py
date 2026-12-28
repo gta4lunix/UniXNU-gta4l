@@ -13,12 +13,13 @@ usage: build-gta4l-gpu-addon.py OUT_DIR --bundle-dir DIR --trust BUNDLE [--clien
                       NATIVE_METAL_A610_3D, in those processes; MODE 2 emits everything but the draw packets, a
                       bring-up bisection, and the default 1 the full path), and with --air-cache-pack
                       addons/NativeAdrenoMetal.air-cache.nmpack (NMAIRPK1 precompiled AIR shader cache sibling). The kernel unpacks it into
-                      /private/var/ngpu and, with gpu-addon=1, union-mounts addons/ over /System/Library/Extensions
-                      (patches/xnu/zzy-native-gpu-addon-mount.patch), where Metal discovery finds the bundle by the
-                      accelerator's MetalPluginName.
+                      /private/var/ngpu and, with the default-on gpu-addon (gpu-addon=0 opts out), union-mounts
+                      addons/ over /System/Library/Extensions (patches/xnu/zzy-native-gpu-addon-mount.patch plus
+                      patches/xnu-11417/gta4l-default-gpu-addon-no-lc.patch), where Metal discovery finds the bundle by
+                      the accelerator's MetalPluginName.
   gpu-trust.bundle    the original modules byte for byte plus one version-2 module with the bundle's CDHash
   gpu-addon-report.json
-Boot with gta4l-gpu=6 gta4l-gpu-metal=1 gpu-addon=1 and pass --gpu-addon / --owner-trust-cache to unixnu build payload.
+On 22H390 gta4l-gpu=6, gta4l-gpu-metal=1, gpu-addon=1 and no-lc=1 are the code defaults (=0 opts out); pass --gpu-addon / --owner-trust-cache to unixnu build payload.
 """
 import argparse
 import hashlib
@@ -138,7 +139,7 @@ def main():
         'driver_rev': receipt.get('driver_rev'), 'clients': clients or ['(every process)'], 'a610_3d': args.a610_3d or False,
         'addon_files': [name for name, _, _ in files], 'addon_sha256': sha256(blob), 'addon_bytes': len(blob),
         'trust_source_sha256': TRUST_SHA256, 'trust_sha256': sha256(new_trust),
-        'boot_args': ['gta4l-gpu=6', 'gta4l-gpu-metal=1', 'gpu-addon=1'],
+        'boot_args': [],  # 22H390 code defaults: gta4l-gpu=6, gta4l-gpu-metal=1, gpu-addon=1, no-lc=1
     }
     if air_pack_bytes is not None:
         pack_name = 'addons/NativeAdrenoMetal.air-cache.nmpack'
