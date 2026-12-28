@@ -107,7 +107,34 @@ gates passed including the boot-chain check. jb4 was flashed BOOT-only with
 full readback (pre full p69 `d263abce…`/jb3 519eced8 -> post full p69
 `99d74a3c…`, image region `71fc2ea4…`, tail `38f3660c…`,
 protected/EFS/vroots/RECOVERY unchanged); the tablet is left in TWRP, not
-booted. Remaining validation requires the owner boot: first-boot install
-timing, Sileo opening with its bundled libzstd/liblzma, TrollStore Lite launch
-with the patched main binary, and Sileo `giveMeRoot` setuid behavior on the
-Data mount.
+booted.
+
+jb4 was then booted by the owner: the SpringBoard UI came up and TrollStore
+Lite opened, but Sileo aborted on startup. The jb4 log (generation 462, slot
+0, 2,237 blocks/655,178 B, 0 missing/torn) records at 668.8 s `System Policy:
+Sileo(454) deny(1) file-map-executable
+/private/var/jb/usr/lib/liblzma.5.dylib` (and the same for
+`libzstd.1.5.5.dylib`), followed by `gta4l abort: Sileo[454] ... Library not
+loaded: @rpath/libzstd.1.dylib`. The rootless bootstrap lies outside the
+stock 18 executable allow list and the Data mount is nosuid, so System
+Policy/Sandbox denied mapping its dylibs and would drop giveMeRoot's setuid
+bit.
+
+jb5 adds `patches/xnu-11417/gta4l-jailbreak-sandbox.patch` to both `series-18`
+and `series-18-core` after the addon patch. `mac_vnode_is_jailbreak_path`
+recognises vnodes under `/private/var/jb`; `mac_file_check_mmap` and
+`mac_vnode_check_exec` skip only the `Sandbox` MAC policy for that subtree
+(AMFI and other policies still run), matching the rootless
+`com.apple.sandbox.executable` extension; and `exec_check_permissions` honors
+VSUID/VSGID under `MNT_NOSUID` for `/private/var/jb`,
+`/private/var/staged_system_apps` and `/Applications`. The addon
+(`bad4e00a…`) and trust bundle (`dbe51a4c…`) are unchanged; kernel input
+`52eeb7dd…`, AMFI kernel `828bb3a0…`, payload `e8c5158a…` (83,886,080 B,
+507,904 B FAT free), BOOT `4e60e5f3…` (85,700,608 B); 21/21 host gates passed
+including the boot-chain check. jb5 was flashed BOOT-only with full readback
+(pre full p69 `99d74a3c…`/jb4 `71fc2ea4…` -> post full p69 `88d2e4f9…`, image
+region `4e60e5f3…`, tail `38f3660c…`, protected/EFS/vroots/RECOVERY
+unchanged, battery 100%); the tablet is left in TWRP, not booted. Remaining
+validation requires the owner boot: Sileo opening with the `/private/var/jb`
+liblzma/libzstd libraries, Sileo `giveMeRoot` setuid/root behavior, TrollStore
+Lite launch with the patched main binary, and Sileo package operations.
