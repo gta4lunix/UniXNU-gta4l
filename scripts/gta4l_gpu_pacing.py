@@ -126,6 +126,51 @@ def gesture_metrics(group, motion, intervals, misses):
     return result
 
 
+def gesture_totals(loops):
+    """Sum per-gesture intervals and exact GPU job totals across a window."""
+    totals = {g: {"gaps": 0, "misses": 0, "ws_n": 0, "ws_us": 0, "kern_n": 0, "kern_us": 0}
+              for g in range(1, len(GESTURES) + 1)}
+    found = False
+    for loop in loops.values():
+        for g, row in loop.get("gestures", {}).items():
+            found = True
+            total = totals[int(g)]
+            total["gaps"] += int(row["gaps"])
+            total["misses"] += int(row["misses"])
+            for owner in ("ws", "kern"):
+                count, cost = map(int, row[owner + "_sum"].removesuffix("us").split("/"))
+                total[owner + "_n"] += count
+                total[owner + "_us"] += cost
+    return totals if found else None
+
+
+def gesture_weights(boot):
+    rows = boot.get("_gestures")
+    if not rows:
+        return None
+    weights = {g: row["gaps"] + row["misses"] for g, row in rows.items()
+               if row["gaps"] + row["misses"] > 0}
+    return weights or None
+
+
+def fixed_weight_fps(boot, weights):
+    """Reweight a boot's per-gesture FPS by fixed (control) refresh-slot weights."""
+    rows = boot.get("_gestures")
+    if not rows or not weights:
+        return None
+    numerator = denominator = 0.0
+    for g, weight in weights.items():
+        row = rows.get(g)
+        if not row:
+            continue
+        slots = row["gaps"] + row["misses"]
+        if slots == 0:
+            continue
+        numerator += weight * 60 * row["gaps"] / slots
+        denominator += weight
+    return numerator / denominator if denominator else None
+
+
 def metrics(loop, mhz, *, selection_only=False):
     active, latch, gpu = loop["active"], loop["latch"], loop["gpu"]
     mv, sel, khz = (int(active[k]) for k in ("mv", "msel", "gfx3d"))
@@ -202,9 +247,21 @@ def summarize(lines, mhz, window=WINDOW, *, selection_only=False):
     if any("gestures" in loop for loop in loops.values()) and (
             not motion or not all("gestures" in loop for loop in loops.values())):
         raise ValueError("incomplete gesture records")
+    pooled = {"intervals": 0, "misses": 0, "late2": 0, "late5": 0,
+              "ws_n": 0, "ws_us": 0, "kern_n": 0, "kern_us": 0}
     for index, loop in loops.items():
         try:
             samples.append(metrics(loop, mhz, selection_only=selection_only))
+            counts = [int(x.split(":")[1]) for x in loop["latch"]["rf"].split("/")]
+            pooled["intervals"] += sum(counts)
+            pooled["misses"] += int(loop["latch"]["misses"])
+            if "motion" in loop:
+                pooled["late2"] += int(loop["motion"]["late2"])
+                pooled["late5"] += int(loop["motion"]["late5"])
+                for owner in ("ws", "kern"):
+                    count, cost = map(int, loop["motion"][owner].removesuffix("us").split("/"))
+                    pooled[owner + "_n"] += count
+                    pooled[owner + "_us"] += count * cost
             if detailed:
                 frames = loop["frames"]
                 home.append(home_frame(frames))
@@ -215,6 +272,13 @@ def summarize(lines, mhz, window=WINDOW, *, selection_only=False):
     keys = dict.fromkeys(key for row in samples for key in row)
     result = {}
     result["_samples"] = {}
+    gestures = gesture_totals(loops)
+    if gestures is not None:
+        result["_gestures"] = gestures
+        pooled["ws_n"] = sum(row["ws_n"] for row in gestures.values())
+        pooled["ws_us"] = sum(row["ws_us"] for row in gestures.values())
+        pooled["kern_n"] = sum(row["kern_n"] for row in gestures.values())
+        pooled["kern_us"] = sum(row["kern_us"] for row in gestures.values())
     for key in keys:
         values = [row[key] for row in samples if row.get(key) is not None]
         result[key] = median(values) if values else None
@@ -231,6 +295,22 @@ def summarize(lines, mhz, window=WINDOW, *, selection_only=False):
         # quiet loops the same weight as loops with many missed refreshes.
         for name in (*STAGES, "late2", "late5"):
             result[f"miss {name}"] = sum(int(loop["motion"][name]) for loop in loops.values())
+    intervals, misses = pooled["intervals"], pooled["misses"]
+    if intervals > 0:
+        result["pooled FPS"] = 60 * intervals / (intervals + misses)
+    if motion and intervals > 0:
+        # Aggregate across every measured interval in the window; these are not
+        # averages of per-loop medians.
+        for ms in (2, 5):
+            saved = pooled[f"late{ms}"]
+            result[f"pooled if <= {ms}ms FPS"] = 60 * intervals / (intervals + misses - saved)
+        if pooled["ws_n"] > 0:
+            result["pooled WS ms/interval"] = pooled["ws_us"] / (1000 * intervals)
+            result["pooled K ms/interval"] = pooled["kern_us"] / (1000 * intervals)
+            result["pooled CP ms/interval"] = (pooled["ws_us"] + pooled["kern_us"]) / (1000 * intervals)
+            result["pooled WS ms/job"] = pooled["ws_us"] / (1000 * pooled["ws_n"])
+            result["pooled K ms/job"] = pooled["kern_us"] / (1000 * pooled["kern_n"]) if pooled["kern_n"] else None
+            result["pooled CP ms/job"] = (pooled["ws_us"] + pooled["kern_us"]) / (1000 * pooled["ws_n"])
     return result
 
 
@@ -284,13 +364,26 @@ def main():
     labels = [f"{side}{i + 1}" for side in ("base", "test") for i in range(n)]
     loop_label = ("loops 8-21" if args.base_window == "8:21" and args.test_window == "8:21"
                   else f"loops {args.base_window}/{args.test_window}")
-    print(f"{loop_label:18}" + "".join(f"{s:>10}" for s in labels) + "     delta")
+    print(f"{loop_label:22}" + "".join(f"{s:>10}" for s in labels) + "     delta")
+    base_gestures = [boot.get("_gestures") for boot in boots[:n]]
+    weights = None
+    if base_gestures and all(base_gestures):
+        weights = {g: sum(row[g]["gaps"] + row[g]["misses"] for row in base_gestures)
+                   for g in range(1, len(GESTURES) + 1)}
+        weights = {g: weight for g, weight in weights.items() if weight > 0}
+    if weights:
+        for boot in boots:
+            boot["fixed-weight FPS"] = fixed_weight_fps(boot, weights)
     keys = [key for key in dict.fromkeys(k for boot in boots for k in boot) if not key.startswith("_")]
+    if "fixed-weight FPS" in keys:
+        keys.remove("fixed-weight FPS")
+        position = keys.index("pooled FPS") + 1 if "pooled FPS" in keys else len(keys)
+        keys.insert(position, "fixed-weight FPS")
     for key in keys:
         values = [boot.get(key) for boot in boots]
         cells = "".join(f"{v:10.3f}" if v is not None else f"{'-':>10}" for v in values)
         delta = "-" if any(v is None for v in values) else f"{mean(values[n:]) - mean(values[:n]):+.3f}"
-        print(f"{key:18}{cells}{delta:>10}")
+        print(f"{key:22}{cells}{delta:>10}")
     partial = []
     for label, boot in zip(labels, boots):
         counts = boot.get("_samples", {})

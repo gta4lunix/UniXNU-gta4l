@@ -4,7 +4,7 @@
 
 import unittest
 
-from gta4l_gpu_pacing import hardware_violations, parse_window, summarize
+from gta4l_gpu_pacing import fixed_weight_fps, gesture_weights, hardware_violations, parse_window, summarize
 
 
 LOOP = """touch active loop 8 gaps=20 over34=3 p95=40000 mhz=465 gfx3d=465001 msel=465 mv=0
@@ -136,6 +136,35 @@ class TestPacing(unittest.TestCase):
             with self.subTest(line=line.strip()):
                 self.assertEqual(len(hardware_violations([line])), 1)
         self.assertEqual(len(hardware_violations(bad)), len(bad))
+
+    def test_pooled_metrics_and_fixed_gesture_weights(self):
+        loop9 = (LOOP.replace("loop 8", "loop 9")
+                 .replace("rf=1:5/2:4/3:0/4:0/5:0/6+:1 misses=14", "rf=1:2/2:0/3:0/4:0/5:0/6+:2 misses=10")
+                 .replace("gaps=20 over34=3", "gaps=12 over34=0"))
+        motion9 = ("touch motion loop 9 req=1 queue=0 fence=8 armed=1 unknown=0 late2=1 late5=3 "
+                   "ws=20/10000us kern=20/4000us\n")
+        result = summarize((LOOP + MOTION + loop9 + motion9).splitlines(), 465, [8, 9])
+        self.assertAlmostEqual(result["pooled FPS"], 60 * 14 / 38)
+        self.assertAlmostEqual(result["pooled if <= 2ms FPS"], 60 * 14 / 35)
+        self.assertAlmostEqual(result["pooled if <= 5ms FPS"], 60 * 14 / 29)
+        self.assertAlmostEqual(result["pooled WS ms/interval"], (61 * 17000 + 20 * 10000) / 14000)
+        self.assertAlmostEqual(result["pooled K ms/interval"], (61 * 3300 + 20 * 4000) / 14000)
+        self.assertAlmostEqual(result["pooled CP ms/job"], (61 * 20300 + 20 * 14000) / 81000)
+        control = {"_gestures": {
+            1: {"gaps": 2, "misses": 1}, 2: {"gaps": 1, "misses": 3},
+            3: {"gaps": 4, "misses": 1}, 4: {"gaps": 1, "misses": 1},
+        }}
+        test = {"_gestures": {
+            1: {"gaps": 3, "misses": 0}, 2: {"gaps": 2, "misses": 2},
+            3: {"gaps": 1, "misses": 4}, 4: {"gaps": 1, "misses": 1},
+        }}
+        weights = gesture_weights(control)
+        self.assertEqual(weights, {1: 3, 2: 4, 3: 5, 4: 2})
+        expected = (3 * 60 + 4 * 60 * 2 / 4 + 5 * 60 * 1 / 5 + 2 * 60 * 1 / 2) / 14
+        self.assertAlmostEqual(fixed_weight_fps(test, weights), expected)
+        self.assertAlmostEqual(fixed_weight_fps(control, weights), 60 * 8 / 14)
+        self.assertIsNone(gesture_weights({"_gestures": {1: {"gaps": 0, "misses": 0}}}))
+        self.assertIsNone(fixed_weight_fps(test, {}))
 
     def test_parse_window(self):
         self.assertEqual(list(parse_window("50:63")), list(range(50, 64)))
