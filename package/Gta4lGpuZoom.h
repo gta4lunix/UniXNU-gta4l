@@ -91,8 +91,8 @@ static inline uint32_t gta4l_zoom_phase_step(uint32_t src, uint32_t dst)
 
 static inline uint32_t gta4l_zoom_op_mode(bool alpha_enable)
 {
-	/* QSEED3 y_rgb_filter_cfg bits [17:16]: DPU_SCALE_1D_SEP = 2 (separable Catmull-Rom LUT); DE bit 8 clear. */
-	uint32_t mode = (1u << 0) | (1u << 14) | (2u << 16) | (1u << 31);
+	/* QSEED3 y_rgb_filter_cfg bits [17:16]: DPU_SCALE_1D_SEP = 2 (separable Catmull-Rom LUT); DE bit 8 on. */
+	uint32_t mode = (1u << 0) | (1u << 14) | (1u << GTA4L_ZOOM_DE_BIT) | (2u << 16) | (1u << 31);
 	if (alpha_enable) mode |= (1u << 10) | (1u << 29);
 	return mode;
 }
@@ -133,7 +133,7 @@ static inline uint32_t gta4l_vig_zoom_build(uint32_t src_w, uint32_t src_h, uint
 		{0x110u, 0u}, {0x114u, 0u}, {0x118u, src},
 		{0x120u, 0u}, {0x124u, 0u}, {0x128u, src},
 		/* QSEED detail enhancer vendor defaults (inactive while op mode bit 8 is clear) and dir weight. */
-		{(uint16_t)(s + 0x24u), 0x000c000cu}, {(uint16_t)(s + 0x28u), 0x00f48600u},
+		{(uint16_t)(s + 0x24u), 0x00060006u}, {(uint16_t)(s + 0x28u), 0x00f48600u},
 		{(uint16_t)(s + 0x2cu), 0x03ff0000u}, {(uint16_t)(s + 0x30u), 0x02000028u},
 		{(uint16_t)(s + 0x34u), 0x3f800066u}, {(uint16_t)(s + 0x38u), 0x02004000u},
 		{(uint16_t)(s + 0x3cu), 0x3fe00000u}, {GTA4L_ZOOM_DIR_WEIGHT_OFF, 0x20u},
