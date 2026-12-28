@@ -2635,6 +2635,7 @@ bool flipZoomWrite(bool original)
         gta4l_vig_zoom_build(f.srcWidth, f.srcHeight, f.targetWidth, f.targetHeight, alpha, regs);
         for (uint32_t i = 0; i < GTA4L_ZOOM_REG_COUNT; ++i)
             if (i != 4) flipWr(f.sspp, regs[i].off, regs[i].val);   // op mode (index 4) last
+        GN_LOG("present zoom pre a4c=%08x", flipRd(f.sspp, GTA4L_ZOOM_LUT_CTRL_OFF));
         const uint32_t *lut = gta4l_zoom_lut_words();
         for (uint32_t i = 0; i < GTA4L_ZOOM_LUT_WORDS; ++i) flipWr(f.sspp, GTA4L_ZOOM_LUT_Y_OFF + 4u * i, lut[i]);
         for (uint32_t i = 0; i < GTA4L_ZOOM_LUT_WORDS; ++i) flipWr(f.sspp, GTA4L_ZOOM_LUT_UV_OFF + 4u * i, lut[i]);

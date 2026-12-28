@@ -614,6 +614,7 @@ def check_zoom(scratch):
     assert 'flipWr(f.sspp, GTA4L_ZOOM_LUT_CTRL_OFF, 1u);' in native
     assert 'flipWr(f.sspp, regs[4].off, regs[4].val);' in native
     assert 'present zoom check ver=%08x a04=%08x a08=%08x' in native
+    assert 'present zoom pre a4c=%08x' in native
     assert 'f.zoomVerified = false;' in native
     off = native[native.index('void flipOff(uint32_t stage)\n{'):]
     off = off[:off.index('\n}\n')]

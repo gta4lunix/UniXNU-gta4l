@@ -52,7 +52,7 @@ int main(void)
 	CHECK(gta4l_zoom_op_mode(false) == 0x80024101u);
 	const uint32_t *lut = gta4l_zoom_lut_words();
 	CHECK(lut != NULL);
-	CHECK(lut[0] == 0x00000000u && lut[16] == 0xeede3afau && lut[32] == 0xf09090f0u);
+	CHECK(lut[0] == 0x00000000u && lut[16] == 0xe5e143f7u && lut[32] == 0xe89898e8u);
 	for (unsigned i = 0; i < GTA4L_ZOOM_LUT_WORDS; ++i)
 		CHECK((((lut[i] >> 24) & 0xffu) + ((lut[i] >> 16) & 0xffu) + ((lut[i] >> 8) & 0xffu) +
 		       (lut[i] & 0xffu)) % 256u == 0u);
@@ -69,7 +69,7 @@ int main(void)
 		0x05780348u, 0u, 0x07d004b0u, 0u, 0xa0024501u, 0x00166666u, 0x00166666u, 0x00166666u,
 		0x00166666u, 0x02040204u, 0x05780348u, 0x05780348u, 0x07d004b0u,
 		0u, 0u, 0u, 0u, 0u, 0u, 0x05780348u, 0u, 0u, 0x05780348u, 0u, 0u, 0x05780348u,
-		0x0018000cu, 0x00f48600u, 0x03ff0008u, 0x0200001cu,
+		0x00080000u, 0x00f48400u, 0x03ff0000u, 0x02000028u,
 		0x3f800066u, 0x02004000u, 0x3fe00000u, 0x00000020u,
 
 	};
@@ -92,7 +92,7 @@ int main(void)
 		0x053c0324u, 0u, 0x07d004b0u, 0u, 0xa0024501u, 0x001570a3u, 0x001570a3u, 0x001570a3u,
 		0x001570a3u, 0x02040204u, 0x053c0324u, 0x053c0324u, 0x07d004b0u,
 		0u, 0u, 0u, 0u, 0u, 0u, 0x053c0324u, 0u, 0u, 0x053c0324u, 0u, 0u, 0x053c0324u,
-		0x0018000cu, 0x00f48600u, 0x03ff0008u, 0x0200001cu,
+		0x00080000u, 0x00f48400u, 0x03ff0000u, 0x02000028u,
 		0x3f800066u, 0x02004000u, 0x3fe00000u, 0x00000020u,
 
 	};
@@ -106,7 +106,7 @@ int main(void)
 		0x04b002d0u, 0u, 0x07d004b0u, 0u, 0xa0024501u, 0x00133333u, 0x00133333u, 0x00133333u,
 		0x00133333u, 0x02040204u, 0x04b002d0u, 0x04b002d0u, 0x07d004b0u,
 		0u, 0u, 0u, 0u, 0u, 0u, 0x04b002d0u, 0u, 0u, 0x04b002d0u, 0u, 0u, 0x04b002d0u,
-		0x0018000cu, 0x00f48600u, 0x03ff0008u, 0x0200001cu,
+		0x00080000u, 0x00f48400u, 0x03ff0000u, 0x02000028u,
 		0x3f800066u, 0x02004000u, 0x3fe00000u, 0x00000020u,
 
 	};
@@ -125,7 +125,7 @@ int main(void)
 	for (unsigned i = 0; i < GTA4L_ZOOM_REG_COUNT; ++i) saved[i] = bank[regs[i].off];
 	for (unsigned i = 0; i < GTA4L_ZOOM_REG_COUNT; ++i) bank[regs[i].off] = regs[i].val;
 	CHECK(bank[0x000] == 0x05780348u && bank[0x00c] == 0x07d004b0u && bank[0xa04] == 0xa0024501u);
-	CHECK(bank[0xa24] == 0x0018000cu && bank[0xa60] == 0x00000020u && bank[0xb00] == original[0xb00]);
+	CHECK(bank[0xa24] == 0x00080000u && bank[0xa60] == 0x00000020u && bank[0xb00] == original[0xb00]);
 	CHECK(bank[0x030] == 0x000237ffu && bank[0x038] == 0x80006000u && bank[0xa4c] == original[0xa4c]); /* flip/format/LUT preserved */
 	for (unsigned i = 0; i < GTA4L_ZOOM_REG_COUNT; ++i) bank[regs[i].off] = saved[i];
 	CHECK(memcmp(bank, original, sizeof bank) == 0);

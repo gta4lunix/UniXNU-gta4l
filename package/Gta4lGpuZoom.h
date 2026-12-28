@@ -6,10 +6,12 @@
  * canvas (840x1400 at gta4l-zoom=70, 804x1340 at gta4l-zoom=67 / Balanced Zoomed, 720x1200 at gta4l-zoom=60): UIKit/CoreAnimation render that canvas
  * and copyback stays in canvas coordinates, while VIG0's QSEED3 block upscales each scanned surface to the
  * native panel. The register
- * values follow Linux dpu_6_3_sm6115.h (VIG0 = 0x4000, scaler block +0xa00, QSEED3 version 3.0) and
- * dpu_plane.c / dpu_hw_util.c: bilinear Y/RGB filter cfg 3 (DPU_SCALE_BIL, enum dpu_hw_filter_yuv) and
+ * values follow Linux dpu_6_3_sm6115.h (VIG0 = 0x4000, scaler block +0xa00, QSEED3 version 3.0),
+ * dpu_plane.c / dpu_hw_util.c and the QSEED3Lite separable LUT path: RGB filter cfg 2
+ * (DPU_SCALE_1D_SEP, enum dpu_hw_filter_yuv), 33-entry separable LUT banks at VIG0 +0xb00/+0xd00,
  * alpha filter 1, QSEED4 preload H=4/V=2 because version >= 0x3000, per-axis phase steps, and the
- * pixel-extension req-pixel registers.
+ * pixel-extension req-pixel registers. gpu219 uses Keys cubic C=0.75 with whisper-light edge-only DE
+ * (level1=0, level2=8, limit=2, vendor thresholds); the native/GOP template clears DE and disables QSEED.
  */
 #ifndef GTA4L_GPU_ZOOM_H
 #define GTA4L_GPU_ZOOM_H
@@ -91,22 +93,22 @@ static inline uint32_t gta4l_zoom_phase_step(uint32_t src, uint32_t dst)
 
 static inline uint32_t gta4l_zoom_op_mode(bool alpha_enable)
 {
-	/* QSEED3 y_rgb_filter_cfg bits [17:16]: DPU_SCALE_1D_SEP = 2 (separable Catmull-Rom LUT); DE bit 8 on. */
+	/* QSEED3 y_rgb_filter_cfg bits [17:16]: DPU_SCALE_1D_SEP = 2 (separable Keys LUT); DE bit 8 on. */
 	uint32_t mode = (1u << 0) | (1u << 14) | (1u << GTA4L_ZOOM_DE_BIT) | (2u << 16) | (1u << 31);
 	if (alpha_enable) mode |= (1u << 10) | (1u << 29);
 	return mode;
 }
 
-/* 33-entry Catmull-Rom separable LUT (4 x signed 8-bit coefficients per word, 33 phases at t=i/64). */
+/* 33-entry Keys cubic C=0.75 separable LUT (4 x signed 8-bit coefficients per word, 33 phases at t=i/64). */
 static inline const uint32_t *gta4l_zoom_lut_words(void)
 {
 	static const uint32_t words[GTA4L_ZOOM_LUT_WORDS] = {
-		0x00000000u, 0xfe000200u, 0xfc000400u, 0xfbfe0700u, 0xf9fd0a00u, 0xf8fc0dffu,
-		0xf6fb10ffu, 0xf5f814ffu, 0xf4f717feu, 0xf3f41bfeu, 0xf2f21ffdu, 0xf1ef23fdu,
-		0xf0ed27fcu, 0xefe92cfcu, 0xefe630fbu, 0xeee235fbu, 0xeede3afau, 0xeeda3ff9u,
-		0xedd644f9u, 0xedd249f8u, 0xedce4ef7u, 0xedc854f7u, 0xedc459f6u, 0xedc05ef5u,
-		0xedba64f5u, 0xedb669f4u, 0xeeb06ff3u, 0xeeab74f3u, 0xeea67af2u, 0xefa07ff2u,
-		0xef9b85f1u, 0xf0958af1u, 0xf09090f0u,
+		0x00000000u, 0xfd000300u, 0xfa000600u, 0xf8fe0a00u, 0xf5ff0dffu, 0xf3fd11ffu,
+		0xf1fc15feu, 0xeffa19feu, 0xeef81dfdu, 0xecf522fdu, 0xebf326fcu, 0xe9f12bfbu,
+		0xe8ee2ffbu, 0xe7eb34fau, 0xe6e839f9u, 0xe6e43ef8u, 0xe5e143f7u, 0xe4de48f6u,
+		0xe4da4df5u, 0xe4d652f4u, 0xe4d158f3u, 0xe4cd5df2u, 0xe4c962f1u, 0xe4c468f0u,
+		0xe4c06defu, 0xe4bb73eeu, 0xe5b678edu, 0xe5b27decu, 0xe5ad83ebu, 0xe6a888eau,
+		0xe7a28deau, 0xe79d93e9u, 0xe89898e8u,
 	};
 	return words;
 }
@@ -133,8 +135,8 @@ static inline uint32_t gta4l_vig_zoom_build(uint32_t src_w, uint32_t src_h, uint
 		{0x110u, 0u}, {0x114u, 0u}, {0x118u, src},
 		{0x120u, 0u}, {0x124u, 0u}, {0x128u, src},
 		/* QSEED detail enhancer vendor defaults (inactive while op mode bit 8 is clear) and dir weight. */
-		{(uint16_t)(s + 0x24u), 0x0018000cu}, {(uint16_t)(s + 0x28u), 0x00f48600u},
-		{(uint16_t)(s + 0x2cu), 0x03ff0008u}, {(uint16_t)(s + 0x30u), 0x0200001cu},
+		{(uint16_t)(s + 0x24u), 0x00080000u}, {(uint16_t)(s + 0x28u), 0x00f48400u},
+		{(uint16_t)(s + 0x2cu), 0x03ff0000u}, {(uint16_t)(s + 0x30u), 0x02000028u},
 		{(uint16_t)(s + 0x34u), 0x3f800066u}, {(uint16_t)(s + 0x38u), 0x02004000u},
 		{(uint16_t)(s + 0x3cu), 0x3fe00000u}, {GTA4L_ZOOM_DIR_WEIGHT_OFF, 0x20u},
 	};
