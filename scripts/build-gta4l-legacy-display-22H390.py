@@ -264,16 +264,16 @@ extern "C" void gta4l_gpu_present_rects(const uint32_t *back, const uint32_t *sc
 // own damage rectangle (null unknown), for the gta4l_gpu_present or gta4l_gpu_flip_async that follows.
 extern "C" void gta4l_gpu_present_req(uint64_t at, const uint32_t *rect);
 extern "C" int gta4l_gpu_present(IOMemoryDescriptor *source, uint64_t stride, IOMemoryDescriptor *back, uint32_t width,
-    uint32_t height, uint32_t targetWidth, uint32_t targetHeight, uint64_t scanoutPhys, uint64_t scanoutBytes,
-    uint32_t scanoutPitch);
+    uint32_t height, uint32_t backStride, uint32_t targetWidth, uint32_t targetHeight, uint64_t scanoutPhys,
+    uint64_t scanoutBytes, uint32_t scanoutPitch);
 // Gta4lGpuNative.cpp (gta4l-fb-flip-async): 1 when the flip of this swap's surface is in flight and done(ctx, ok) will be
 // called from its worker once the surface is on screen and its copy-back submitted (ok 1), flipped with failed copy-back
 // (ok 2), or the flip failed (ok 0); 0 when the swap takes the synchronous paths. It waits for nothing. Optional verify
 // runs strictly after the previous copy-back retires and before this frame's copy-back or done().
 extern "C" int gta4l_gpu_flip_async(IOMemoryDescriptor *source, uint64_t stride, IOMemoryDescriptor *back, uint32_t width,
-    uint32_t height, uint32_t targetWidth, uint32_t targetHeight, uint64_t scanoutPhys, uint64_t scanoutBytes,
-    uint32_t scanoutPitch, void (*done)(void *, int), void *ctx, void (*verify)(void *, const void *, const void *),
-    void *verifyCtx);
+    uint32_t height, uint32_t backStride, uint32_t targetWidth, uint32_t targetHeight, uint64_t scanoutPhys,
+    uint64_t scanoutBytes, uint32_t scanoutPitch, void (*done)(void *, int), void *ctx,
+    void (*verify)(void *, const void *, const void *), void *verifyCtx);
 extern "C" void gta4l_gpu_flip_async_superseded(void);
 extern "C" void gta4l_gpu_flip_to_gop(void);
 // Gta4lGpuNative.cpp: the verify hook's damage check (which 0) and frame audit (1) times in us (`metal flip post` dc=/fa=), and
@@ -515,7 +515,7 @@ static inline bool gta4lCopyPixelsNc(void *destination,
 static inline bool gta4lCopyPixelsNcBack(void *destination,
     uint64_t destinationBytes, uint64_t destinationStride, const void *source,
     uint64_t sourceBytes, uint64_t sourceStride, uint32_t width,
-    uint32_t height, unsigned char *back) {
+    uint32_t height, unsigned char *back, uint64_t backStride) {
 	if (!gta4lCopyLayout((volatile void *)destination, destinationBytes,
 	                     destinationStride, source, sourceBytes, sourceStride,
 	                     width, height)) return false;
@@ -537,17 +537,19 @@ static inline bool gta4lCopyPixelsNcBack(void *destination,
 			memcpy(&value, in + at, 4);
 			*(volatile uint32_t *)(out + at) = value;
 		}
-		memcpy(back + (uint64_t)row * sourceStride, in, bytes);
+		memcpy(back + (uint64_t)row * backStride, in, bytes);
 	}
 	return true;
 }
 
 // gta4l-fb-damage: the frame's rows y..y+h-1, columns x..x+w-1 (rect; w == 0 the whole frame) into the scanout (null to skip;
-// write-combined with wc, as gta4lCopyPixelsNc writes it) and the same rectangle of the copy-back surface (null to skip). The
-// caller has checked the whole frame's layout (gta4lCopyLayout).
+// write-combined with wc, as gta4lCopyPixelsNc writes it) and the same rectangle of the copy-back surface (null to skip;
+// backStride may differ from sourceStride, since UIKit's rotating surfaces carry 3456 and 3584 at 840x1400). The caller has
+// checked the whole frame's layout (gta4lCopyLayout).
 static inline void gta4lCopyRect(void *destination, uint64_t destinationStride,
     const void *source, uint64_t sourceStride, uint32_t width,
-    uint32_t height, const uint32_t rect[4], bool wc, unsigned char *back) {
+    uint32_t height, const uint32_t rect[4], bool wc, unsigned char *back,
+    uint64_t backStride) {
 	const uint32_t x = rect[2] ? rect[0] : 0, y = rect[2] ? rect[1] : 0;
 	const uint32_t w = rect[2] ? rect[2] : width, h = rect[2] ? rect[3] : height;
 	uintptr_t dst = (uintptr_t)destination, src = (uintptr_t)source;
@@ -571,7 +573,7 @@ static inline void gta4lCopyRect(void *destination, uint64_t destinationStride,
 			}
 		}
 		if (back)
-			memcpy(back + (uint64_t)row * sourceStride + (uint64_t)x * 4, in, (size_t)w * 4);
+			memcpy(back + (uint64_t)row * backStride + (uint64_t)x * 4, in, (size_t)w * 4);
 	}
 }
 
@@ -768,6 +770,7 @@ class @CONCRETE@ : public @CLASS@ {
   OSObject *asyncSurface = nullptr;
   uint64_t asyncStride = 0;
   uint32_t asyncWidth = 0, asyncHeight = 0;
+  uint32_t asyncBackStride = 0;
   bool asyncBack = false, asyncDamageCut = false, asyncZeroSkip = false;
   uint32_t asyncBackRect[4] = {};
   bool asyncCheck = false;           // the verify hook runs the damage check against asyncBackRect (w == 0: the whole frame)
@@ -805,7 +808,7 @@ class @CONCRETE@ : public @CLASS@ {
   IOMemoryDescriptor *dmgPrevBack = nullptr;
   DmgDbgSurface *dmgDbgFind(IOMemoryDescriptor *desc, bool add);
   void damageCheckRun(const void *frame, const void *previous, IOMemoryDescriptor *srcDesc, IOMemoryDescriptor *dstDesc,
-      uint64_t stride, uint32_t width, uint32_t height, const uint32_t rect[4], bool invalidate);
+      uint64_t stride, uint64_t previousStride, uint32_t width, uint32_t height, const uint32_t rect[4], bool invalidate);
   struct DamageSeq {
     const OriginalLegacySwapRequest *request = nullptr;
     uint32_t seq = 0;
@@ -841,8 +844,8 @@ class @CONCRETE@ : public @CLASS@ {
   static void asyncFlipVerify(void *ctx, const void *srcPixels, const void *dstPixels);
   void runAsyncFlipVerify(const void *srcPixels, const void *dstPixels);
   void finishAsyncFlip(int ok);
-  bool copyBackWanted(IOMemoryDescriptor *memory, uint64_t stride, uint32_t width, uint32_t height) const;
-  unsigned char *copyBackTarget(IOMemoryDescriptor *memory, uint64_t stride, uint32_t width, uint32_t height);
+  bool copyBackWanted(IOMemoryDescriptor *memory, uint32_t width, uint32_t height) const;
+  unsigned char *copyBackTarget(IOMemoryDescriptor *memory, uint32_t width, uint32_t height);
   void copyBackFinish(IOMemoryDescriptor *memory, unsigned char *back, uint64_t stride, uint32_t width, uint32_t height,
       bool gpuBack = false, const uint32_t *rect = nullptr, bool zeroSkip = false);
   void parseFrameOptions();
@@ -1004,6 +1007,7 @@ void
 	OSSafeReleaseNULL(backDesc);
 	asyncRequest = nullptr;
 	asyncSurface = nullptr;
+	asyncBackStride = 0;
 	asyncDamageCut = false;
 	asyncZeroSkip = false;
 	asyncCheck = false;
@@ -1013,20 +1017,21 @@ void
 
 static uint32_t gta4lCopyBacks, gta4lCopyBackSkips;
 
-// Whether this swap may copy into the previous swap's surface (same geometry, another surface).
+// Whether this swap may copy into the previous swap's surface (same canvas geometry, another surface). The previous surface's
+// own stride is used for the copy: at 840x1400 UIKit alternates surfaces with 3456- and 3584-byte rows.
 bool
-@CONCRETE@::copyBackWanted(IOMemoryDescriptor *memory, uint64_t stride, uint32_t width, uint32_t height) const
+@CONCRETE@::copyBackWanted(IOMemoryDescriptor *memory, uint32_t width, uint32_t height) const
 {
-	return optCopyBack == 1 && memory && backDesc && backDesc != memory &&
-	    backStride == stride && backWidth == width && backHeight == height;
+	return optCopyBack == 1 && memory && backDesc && backDesc != memory && backStride &&
+	    backWidth == width && backHeight == height;
 }
 
 // The previous swap's surface as a writable Copyback mapping when this swap may copy into it; null otherwise.
 unsigned char *
-@CONCRETE@::copyBackTarget(IOMemoryDescriptor *memory, uint64_t stride, uint32_t width, uint32_t height)
+@CONCRETE@::copyBackTarget(IOMemoryDescriptor *memory, uint32_t width, uint32_t height)
 {
-	if (!copyBackWanted(memory, stride, width, height)) return nullptr;
-	const uint64_t bytes = stride * height;
+	if (!copyBackWanted(memory, width, height)) return nullptr;
+	const uint64_t bytes = backStride * height;
 	BackMap *slot = nullptr;
 	for (auto &entry : backMaps) if (entry.desc == backDesc) slot = &entry;
 	if (!slot) {
@@ -1055,17 +1060,18 @@ void
     bool gpuBack, const uint32_t *rect, bool zeroSkip)
 {
 	if (optCopyBack != 1 || !memory) return;
+	const uint64_t dstStride = backStride;
 	if (back || gpuBack) {
 		if (back && rect && rect[2] && rect[3])
-			FlushPoC_DcacheRegion((uintptr_t)back + (uintptr_t)(rect[1] * stride + rect[0] * 4),
-			    (size_t)((rect[3] - 1) * stride + rect[2] * 4));
-		else if (back) FlushPoC_DcacheRegion((uintptr_t)back, (size_t)(stride * height));
+			FlushPoC_DcacheRegion((uintptr_t)back + (uintptr_t)(rect[1] * dstStride + rect[0] * 4),
+			    (size_t)((rect[3] - 1) * dstStride + rect[2] * 4));
+		else if (back) FlushPoC_DcacheRegion((uintptr_t)back, (size_t)(dstStride * height));
 		if (gta4lCopyBacks++ == 0)
-			IOLog("gta4l legacy display: copy-back on, %ux%u stride %llu%s\n", (unsigned)width, (unsigned)height,
-			    (unsigned long long)stride, gpuBack ? " (gpu)" : "");
+			IOLog("gta4l legacy display: copy-back on, %ux%u stride %llu/%llu%s\n", (unsigned)width, (unsigned)height,
+			    (unsigned long long)stride, (unsigned long long)dstStride, gpuBack ? " (gpu)" : "");
 	} else if (!zeroSkip && backDesc && backDesc != memory && gta4lCopyBackSkips++ < 4) {
 		IOLog("gta4l legacy display: copy-back skipped %ux%u stride %llu/%llu\n", (unsigned)width, (unsigned)height,
-		    (unsigned long long)stride, (unsigned long long)backStride);
+		    (unsigned long long)stride, (unsigned long long)dstStride);
 	}
 	if (backDesc != memory) {
 		OSSafeReleaseNULL(backDesc);
@@ -1369,7 +1375,8 @@ gta4lTileMask(const uint32_t rect[4], bool full, uint32_t width, uint32_t height
 static uint64_t gta4lDmgDbgLastTiles;
 static uint32_t gta4lDmgDbgLastTilesHi;
 static bool
-gta4lDamageCheck(const unsigned char *frame, const unsigned char *previous, uint64_t stride, uint32_t width, uint32_t height,
+gta4lDamageCheck(const unsigned char *frame, const unsigned char *previous, uint64_t stride,
+    uint64_t previousStride, uint32_t width, uint32_t height,
     const uint32_t rect[4], bool invalidate = true, bool whole = false, Gta4lDamageDetail *detail = nullptr)
 {
 	if (!frame || !previous || (!rect[2] && !whole) || width < 8 || height < 10) return false;
@@ -1377,7 +1384,7 @@ gta4lDamageCheck(const unsigned char *frame, const unsigned char *previous, uint
 	uint32_t bad = 0, badRow = 0, badColumn = 0;
 	for (uint32_t y = 0; y < height; y += 8) {
 		const uint32_t *a = reinterpret_cast<const uint32_t *>(frame + (uint64_t)y * stride);
-		const uint32_t *b = reinterpret_cast<const uint32_t *>(previous + (uint64_t)y * stride);
+		const uint32_t *b = reinterpret_cast<const uint32_t *>(previous + (uint64_t)y * previousStride);
 		if (invalidate) {
 			FlushPoC_DcacheRegion((uintptr_t)a, (size_t)width * 4);
 			FlushPoC_DcacheRegion((uintptr_t)b, (size_t)width * 4);
@@ -1453,13 +1460,13 @@ gta4lDamageCheck(const unsigned char *frame, const unsigned char *previous, uint
 // redrawn_src, redrawn_dst, unreached).
 void
 @CONCRETE@::damageCheckRun(const void *frame, const void *previous, IOMemoryDescriptor *srcDesc, IOMemoryDescriptor *dstDesc,
-    uint64_t stride, uint32_t width, uint32_t height, const uint32_t rect[4], bool invalidate)
+    uint64_t stride, uint64_t previousStride, uint32_t width, uint32_t height, const uint32_t rect[4], bool invalidate)
 {
 	const bool whole = (optDmgDbg & 2) != 0;
 	Gta4lDamageDetail detail;
 	const bool bad = gta4lDamageCheck(reinterpret_cast<const unsigned char *>(frame),
-	    reinterpret_cast<const unsigned char *>(previous), stride, width, height, rect, invalidate, whole,
-	    optDmgDbg ? &detail : nullptr);
+	    reinterpret_cast<const unsigned char *>(previous), stride, previousStride, width, height, rect, invalidate,
+	    whole, optDmgDbg ? &detail : nullptr);
 	if (!optDmgDbg) return;
 	if (bad) {
 		if (detail.rgbRows) ++gta4lDmgDbgRgb;
@@ -2306,7 +2313,7 @@ void
 	// gta4l-fb-damage: the copy rectangles of this swap (whole frame unless both swaps carry a rectangle and follow each other).
 	uint32_t backRect[4] = {}, scanRect[4] = {};
 	bool damageZeroSkip = false;
-	const bool backEligible = copyBackWanted(memory, sourceStride, width, height);
+	const bool backEligible = copyBackWanted(memory, width, height);
 	bool damageCut = sameCanvas && damageRects(request, width, height, backRect, scanRect,
 	    backEligible ? backDesc : nullptr, &damageZeroSkip);
 	// gta4l-fb-damage-check=1: the check compares outside checkRect (the copy-back's rectangle). gta4l-fb-dmg-dbg=2 (control
@@ -2346,6 +2353,7 @@ void
 		asyncStride = sourceStride;
 		asyncWidth = width;
 		asyncHeight = height;
+		asyncBackStride = (wantBack && backDesc) ? (uint32_t)backStride : 0u;
 		asyncBack = wantBack;
 		asyncDamageCut = damageCut;
 		asyncZeroSkip = damageZeroSkip;
@@ -2353,11 +2361,12 @@ void
 		for (unsigned i = 0; i < 4; ++i) asyncBackRect[i] = checkRect[i];
 		transferred = true;
 		if (gta4l_gpu_flip_async(memory, sourceStride, wantBack ? backDesc : nullptr, width, height,
-		    physicalWidth, physicalHeight, bootMapping->getPhysicalAddress(), bootMapping->getLength(),
+		    asyncBackStride, physicalWidth, physicalHeight, bootMapping->getPhysicalAddress(), bootMapping->getLength(),
 		    (uint32_t)video.v_rowBytes, &@CONCRETE@::asyncFlipDone, this,
 		    wantVerify ? &@CONCRETE@::asyncFlipVerify : nullptr, wantVerify ? this : nullptr) == 1) return;
 		asyncRequest = nullptr;
 		asyncSurface = nullptr;
+		asyncBackStride = 0;
 		asyncDamageCut = false;
 		asyncZeroSkip = false;
 		asyncCheck = false;
@@ -2394,13 +2403,14 @@ void
 		FlushPoC_DcacheRegion((uintptr_t)sourcePixels,
 		                      (size_t)flushBytes);
 	const uint64_t costT2 = mach_absolute_time();
-	if (checkOn && copyBackWanted(memory, sourceStride, width, height))
-		damageCheckRun(sourcePixels, copyBackTarget(memory, sourceStride, width, height), memory, backDesc, sourceStride, width,
+	if (checkOn && copyBackWanted(memory, width, height))
+		damageCheckRun(sourcePixels, copyBackTarget(memory, width, height), memory, backDesc, sourceStride, backStride, width,
 		    height, checkRect, true);
 	bool gpuPresented = false, gpuBack = false;
 	if (tryGpu) {
-		IOMemoryDescriptor *gpuBackDesc = (!damageZeroSkip && copyBackWanted(memory, sourceStride, width, height)) ? backDesc : nullptr;
-		gpuPresented = gta4l_gpu_present(memory, sourceStride, gpuBackDesc, width, height, physicalWidth, physicalHeight,
+		IOMemoryDescriptor *gpuBackDesc = (!damageZeroSkip && copyBackWanted(memory, width, height)) ? backDesc : nullptr;
+		gpuPresented = gta4l_gpu_present(memory, sourceStride, gpuBackDesc, width, height,
+		    gpuBackDesc ? (uint32_t)backStride : 0u, physicalWidth, physicalHeight,
 		    bootMapping->getPhysicalAddress(), bootMapping->getLength(), (uint32_t)video.v_rowBytes) == 1;
 		gpuBack = gpuPresented && gpuBackDesc;
 		if (gpuPresented) {
@@ -2414,7 +2424,7 @@ void
 				FlushPoC_DcacheRegion((uintptr_t)sourcePixels, (size_t)flushBytes);
 		}
 	}
-	unsigned char *back = (sameCanvas && !gpuPresented && !damageZeroSkip) ? copyBackTarget(memory, sourceStride, width, height) : nullptr;
+	unsigned char *back = (sameCanvas && !gpuPresented && !damageZeroSkip) ? copyBackTarget(memory, width, height) : nullptr;
 	bool copied;
 	if (gpuPresented) {
 		copied = true;
@@ -2423,18 +2433,18 @@ void
 		    sourceStride, width, height);
 		if (copied) {
 			gta4lCopyRect(const_cast<void *>(scanout), video.v_rowBytes, sourcePixels, sourceStride, width, height, scanRect,
-			    optFbWc == 1, nullptr);
+			    optFbWc == 1, nullptr, 0);
 			if (back)
-				gta4lCopyRect(nullptr, 0, sourcePixels, sourceStride, width, height, backRect, false, back);
+				gta4lCopyRect(nullptr, 0, sourcePixels, sourceStride, width, height, backRect, false, back, backStride);
 		}
 	} else if (sameCanvas && nativePanel && back && optFbWc == 1) {
 		copied = gta4lCopyPixelsNcBack(const_cast<void *>(scanout),
 		    bootMapping->getLength(), video.v_rowBytes, sourcePixels,
-		    source->getLength(), sourceStride, width, height, back);
+		    source->getLength(), sourceStride, width, height, back, backStride);
 	} else if (sameCanvas && nativePanel) {
 		if (back) {
 			for (uint32_t y = 0; y < height; ++y)
-				memcpy(back + (uint64_t)y * sourceStride,
+				memcpy(back + (uint64_t)y * backStride,
 				    reinterpret_cast<const unsigned char *>(sourcePixels) + (uint64_t)y * sourceStride,
 				    (size_t)width * 4);
 		}
@@ -2453,9 +2463,9 @@ void
 		    physicalWidth, physicalHeight);
 		if (copied && back) {
 			if (damageCut)
-				gta4lCopyRect(nullptr, 0, sourcePixels, sourceStride, width, height, backRect, false, back);
+				gta4lCopyRect(nullptr, 0, sourcePixels, sourceStride, width, height, backRect, false, back, backStride);
 			else
-				gta4lCopyRect(nullptr, 0, sourcePixels, sourceStride, width, height, nullptr, false, back);
+				gta4lCopyRect(nullptr, 0, sourcePixels, sourceStride, width, height, nullptr, false, back, backStride);
 		}
 	} else {
 		copied = gta4lCopyScaled(const_cast<void *>(scanout),
@@ -2531,8 +2541,8 @@ void
 	};
 	if (asyncCheck && optFbDamageCheck == 1 && asyncBack && srcPixels && dstPixels) {
 		const uint64_t t0 = mach_absolute_time();
-		damageCheckRun(srcPixels, dstPixels, asyncMemory, asyncBackDesc, asyncStride, asyncWidth, asyncHeight, asyncBackRect,
-		    false);
+		damageCheckRun(srcPixels, dstPixels, asyncMemory, asyncBackDesc, asyncStride, asyncBackStride, asyncWidth, asyncHeight,
+		    asyncBackRect, false);
 		gta4l_gpu_flip_verify_cost(0, elapsedUs(t0));
 	}
 	if (gta4lAuditActive(optFrameAudit, gta4lAuditFrames) && srcPixels) {
@@ -2559,6 +2569,7 @@ void
 	asyncMemory = nullptr;
 	asyncBackDesc = nullptr;
 	asyncSurface = nullptr;
+	asyncBackStride = 0;
 	const bool backWanted = asyncBack;
 	const bool zeroSkip = asyncZeroSkip;
 	asyncBack = false;

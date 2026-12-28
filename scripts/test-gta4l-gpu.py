@@ -559,9 +559,22 @@ def check_zoom(scratch):
     assert 'bool nativePanel = width == physicalWidth && height == physicalHeight;' in display
     assert 'const bool tryGpu = sameCanvas && nativePanel && optFbGpu != 0;' in display
     assert 'physicalWidth, physicalHeight, bootMapping->getPhysicalAddress()' in display
-    assert 'gta4l_gpu_present(memory, sourceStride, gpuBackDesc, width, height, physicalWidth, physicalHeight,' in display
+    assert 'gta4l_gpu_present(memory, sourceStride, gpuBackDesc, width, height,\n\t\t    gpuBackDesc ? (uint32_t)backStride : 0u, physicalWidth, physicalHeight,' in display
+    assert 'presentLocked(source, stride, back, width, height, backStride, targetWidth, targetHeight, scanoutPhys,' in native
+    assert 'int presentLocked(IOMemoryDescriptor *source, uint64_t stride, IOMemoryDescriptor *back, uint32_t width, uint32_t height,\n                  uint32_t backStride, uint32_t targetWidth' in native
     for path in ROOT.glob('configs/*'):
         assert 'gta4l-zoom' not in path.read_text(), path.name
+    assert 'backStride == stride' not in display
+    assert 'asyncBackStride' in display
+    assert 'backWidth == width && backHeight == height' in display
+    assert 'uint64_t dstStride = backStride;' in display
+    assert 'gta4lCopyRect(nullptr, 0, sourcePixels, sourceStride, width, height, backRect, false, back, backStride)' in display
+    assert 'gta4lCopyPixelsNcBack(const_cast<void *>(scanout),\n\t\t    bootMapping->getLength(), video.v_rowBytes, sourcePixels,\n\t\t    source->getLength(), sourceStride, width, height, back, backStride)' in display
+    assert 'uint32_t backStride, uint32_t targetWidth' in native
+    assert 'const bool hasBack = back && back != source && !gNoBack;' in native
+    assert 'dst ? backStride : uint32_t(stride)' in native
+    assert 'a.backNeedBytes = dst ? needBack : 0;' in native
+    assert 'presentWcMap(a.dst, a.backNeedBytes)' in native
     assert 'bool flipZoomWrite(bool original)' in native and 'void flipZoomRestore()' in native
     assert 'if (!f.zoom) return true;' in native
     assert 'f.zoomOrig[i] = flipRd(f.sspp, regs[i].off);' in native
@@ -663,7 +676,7 @@ int main(void) {
     std::vector<uint8_t> backs(GUARD + STRIDE * H + GUARD, 0x5A);
     uint8_t *back = backs.data() + GUARD;
     const uint32_t dmg[4] = {800, 1380, 40, 20};
-    gta4lCopyRect(nullptr, 0, src, STRIDE, W, H, dmg, false, back);
+    gta4lCopyRect(nullptr, 0, src, STRIDE, W, H, dmg, false, back, STRIDE);
     for (uint32_t y = 0; y < H; ++y) {
         const uint32_t *srow = reinterpret_cast<const uint32_t *>(src + (uint64_t)y * STRIDE);
         const bool inY = y >= dmg[1] && y < dmg[1] + dmg[3];
@@ -685,7 +698,7 @@ int main(void) {
         uint32_t *row = reinterpret_cast<uint32_t *>(src2 + (uint64_t)y * STRIDE);
         for (uint32_t x = 0; x < W; ++x) row[x] = ~(((y & 0xffu) << 24) | ((x & 0xffffu) << 8) | ((x + y) & 0xffu));
     }
-    gta4lCopyRect(scan2, PSTRIDE, src2, STRIDE, W, H, dmg, true, back2);
+    gta4lCopyRect(scan2, PSTRIDE, src2, STRIDE, W, H, dmg, true, back2, STRIDE);
     for (uint32_t y = 0; y < H; ++y) {
         const uint32_t *srow = reinterpret_cast<const uint32_t *>(src2 + (uint64_t)y * STRIDE);
         const uint32_t *brow = reinterpret_cast<const uint32_t *>(back2 + (uint64_t)y * STRIDE);
@@ -705,6 +718,45 @@ int main(void) {
         CHECK(src2s[GUARD + STRIDE * H + i] == 0xA5 && scan2s[GUARD + PSTRIDE * PH + i] == 0xEE &&
               back2s[GUARD + STRIDE * H + i] == 0xD5);
     }
+
+    /* Mixed copy-back stride (UIKit alternates 3456 and 3584 at 840x1400): source rows keep STRIDE, back rows use
+       BACK_STRIDE, only the damage rectangle changes and padding/guard bytes stay untouched. */
+    const uint32_t BACK_STRIDE = 3584;
+    std::vector<uint8_t> mixs(GUARD + BACK_STRIDE * H + GUARD, 0x3C);
+    uint8_t *mix = mixs.data() + GUARD;
+    gta4lCopyRect(nullptr, 0, src, STRIDE, W, H, dmg, false, mix, BACK_STRIDE);
+    for (uint32_t y = 0; y < H; ++y) {
+        const uint32_t *srow = reinterpret_cast<const uint32_t *>(src + (uint64_t)y * STRIDE);
+        const bool inY = y >= dmg[1] && y < dmg[1] + dmg[3];
+        for (uint32_t x : {0u, 400u, 799u, 800u, 839u}) {
+            const bool in = inY && x >= dmg[0] && x < dmg[0] + dmg[2];
+            const uint32_t word = *reinterpret_cast<const uint32_t *>(mix + (uint64_t)y * BACK_STRIDE + (uint64_t)x * 4);
+            if (in) { CHECK(word == srow[x]); } else { CHECK(word == 0x3C3C3C3Cu); }
+        }
+        for (uint32_t off = W * 4; off < BACK_STRIDE; ++off)
+            CHECK(mix[(uint64_t)y * BACK_STRIDE + off] == 0x3C);
+    }
+    for (uint32_t i = 0; i < GUARD; ++i)
+        CHECK(mixs[i] == 0x3C && mixs[GUARD + BACK_STRIDE * H + i] == 0x3C);
+
+    /* Full-frame mixed-stride copy through the fast NcBack path also uses the back stride for every row. */
+    std::vector<uint8_t> mix2s(GUARD + BACK_STRIDE * H + GUARD, 0x3C);
+    std::vector<uint8_t> scans2s(GUARD + PSTRIDE * PH + GUARD, 0xEE);
+    uint8_t *mix2 = mix2s.data() + GUARD, *scans2 = scans2s.data() + GUARD;
+    CHECK(gta4lCopyPixelsNcBack(scans2, PSTRIDE * PH, PSTRIDE, src, STRIDE * H, STRIDE, W, H, mix2, BACK_STRIDE));
+    for (uint32_t y : {0u, 1u, 1399u}) {
+        const uint32_t *srow = reinterpret_cast<const uint32_t *>(src + (uint64_t)y * STRIDE);
+        const uint32_t *prow = reinterpret_cast<const uint32_t *>(scans2 + (uint64_t)y * PSTRIDE);
+        const uint32_t *mrow = reinterpret_cast<const uint32_t *>(mix2 + (uint64_t)y * BACK_STRIDE);
+        for (uint32_t x : {0u, 1u, 420u, 839u}) { CHECK(prow[x] == srow[x]); CHECK(mrow[x] == srow[x]); }
+        for (uint32_t off = W * 4; off < BACK_STRIDE; ++off)
+            CHECK(mix2[(uint64_t)y * BACK_STRIDE + off] == 0x3C);
+        for (uint32_t off = W * 4; off < PSTRIDE; ++off)
+            CHECK(scans2[(uint64_t)y * PSTRIDE + off] == 0xEE);
+    }
+    for (uint32_t i = 0; i < GUARD; ++i)
+        CHECK(mix2s[i] == 0x3C && mix2s[GUARD + BACK_STRIDE * H + i] == 0x3C &&
+              scans2s[i] == 0xEE && scans2s[GUARD + PSTRIDE * PH + i] == 0xEE);
     printf("PASS gta4l display zoom copy (%u checks)\n", checks);
     return failures ? 1 : 0;
 }

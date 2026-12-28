@@ -3002,7 +3002,7 @@ struct FlipAsync {
     uint32_t addr, stride, want0, want1;
     bool exactFence;
     uint32_t exactRing, exactWant, exactGen, recovery0;
-    uint64_t swapUs, armUs, latchUs, latchVsync, inputUs, needBytes;
+    uint64_t swapUs, armUs, latchUs, latchVsync, inputUs, needBytes, backNeedBytes;
     uint64_t reqUs;      // the display's validateSwap of this swap (gta4l_gpu_present_req), 0 unknown
     int32_t reqArea;     // its damage rectangle in thousands of pixels, 0 the whole frame, -1 unknown
     uint64_t submitUs;   // when flipAsyncFinish submitted the copy-back (kPostSr), 0 without one
@@ -4101,7 +4101,7 @@ void flipAsyncFinish()
         if (!retireStage && a.verify) {
             __asm__ volatile("dsb sy" ::: "memory");
             const void *srcPx = presentWcMap(a.src, a.needBytes);
-            const void *dstPx = a.dst ? presentWcMap(a.dst, a.needBytes) : nullptr;
+            const void *dstPx = a.dst ? presentWcMap(a.dst, a.backNeedBytes) : nullptr;
             const uint64_t v0 = naNow(nullptr);
             heldUs += v0 - lockUs;
             IOLockUnlock(p.lock);
@@ -4213,13 +4213,16 @@ void flipAsyncWorker(void *, wait_result_t)
 }
 // gta4l_gpu_flip_async under gPresent.lock: 1 with the flip in flight, 0 when the swap takes the synchronous paths.
 int flipAsyncLocked(IOMemoryDescriptor *source, uint64_t stride, IOMemoryDescriptor *back, uint32_t width, uint32_t height,
-                    uint32_t targetWidth, uint32_t targetHeight, uint64_t scanoutPhys, uint64_t scanoutBytes,
-                    void (*done)(void *, int), void *ctx, gta4l_gpu_flip_verify_fn verify, void *verifyCtx)
+                    uint32_t backStride, uint32_t targetWidth, uint32_t targetHeight, uint64_t scanoutPhys,
+                    uint64_t scanoutBytes, void (*done)(void *, int), void *ctx, gta4l_gpu_flip_verify_fn verify,
+                    void *verifyCtx)
 {
     Present &p = gPresent;
     FlipAsync &a = gAsync;
     if (p.dead || !p.ib || !gFbFlip || !flipAsyncDrain() || !presentServerLive()) return 0;
     if (!width || !height || !stride || stride > 0xffffu) return 0;
+    const bool hasBack = back && back != source && !gNoBack;
+    if (hasBack && (!backStride || backStride > 0xffffu || (backStride & 63u) || (stride & 63u))) return 0;
     // Detect if a previous copy-back into `source` is still running on the GPU when `source` is re-submitted.
     for (const auto &s : p.surf) {
         if (s.desc == source && s.writeFence) {
@@ -4248,10 +4251,11 @@ int flipAsyncLocked(IOMemoryDescriptor *source, uint64_t stride, IOMemoryDescrip
     // leaves a flip copy-back alone pending when both surfaces already hold slots (no import, no eviction): this flip is then
     // ordered behind it by its fences below (flipBackEarly), and flipAsyncFinish retires it before the next verify.
     const uint64_t need = stride * (height - 1) + uint64_t(width) * 4;
+    const uint64_t needBack = hasBack ? uint64_t(backStride) * (height - 1) + uint64_t(width) * 4 : 0;
     IOMemoryDescriptor *const backUsed = gNoBack ? nullptr : back;
     const uint64_t overlapFence = gFbFlipBackWait == 2 && p.pendingFence && p.pendingFlipBack && !p.pendingFenceB &&
                                           presentResident(source, need) &&
-                                          (!backUsed || backUsed == source || presentResident(backUsed, need))
+                                          (!backUsed || backUsed == source || presentResident(backUsed, needBack))
                                       ? p.pendingFence : 0;
     if ((p.pendingFence || p.pendingFenceB) && !overlapFence) {
         if (const uint32_t stage = presentRetire()) {
@@ -4263,7 +4267,7 @@ int flipAsyncLocked(IOMemoryDescriptor *source, uint64_t stride, IOMemoryDescrip
     PresentSurface *src = presentSurface(source, need, &status);
     if (!src) return 0;
     if (gNoBack) back = nullptr;
-    PresentSurface *dst = back && back != source ? presentSurface(back, need, &status) : nullptr;
+    PresentSurface *dst = back && back != source ? presentSurface(back, needBack, &status) : nullptr;
     if ((back && back != source && !dst) || dst == src) return 0;
     if (!gPipeRead && scanInit()) pipeRead(scanoutPhys, scanoutBytes);
     if (!flipInit(scanoutPhys, scanoutBytes, width, height, targetWidth, targetHeight)) return 0;
@@ -4330,12 +4334,14 @@ int flipAsyncLocked(IOMemoryDescriptor *source, uint64_t stride, IOMemoryDescrip
     a.workCopyBlocked = false;
     a.src = src;
     a.dst = dst;
-    a.back = presentCut({presentIova(src), dst ? presentIova(dst) : 0, uint32_t(stride), uint32_t(stride), width, height, wide}, 0);
+    a.back = presentCut({presentIova(src), dst ? presentIova(dst) : 0, uint32_t(stride),
+                         dst ? backStride : uint32_t(stride), width, height, wide}, 0);
     a.done = done;
     a.ctx = ctx;
     a.verify = verify;
     a.verifyCtx = verifyCtx;
     a.needBytes = need;
+    a.backNeedBytes = dst ? needBack : 0;
     a.inputUs = gTouchLastEventUs;
     a.inputSeq = gTouchEventSeq;
     a.latchVsync = 0;
@@ -4358,8 +4364,8 @@ int flipAsyncLocked(IOMemoryDescriptor *source, uint64_t stride, IOMemoryDescrip
 }
 
 int presentLocked(IOMemoryDescriptor *source, uint64_t stride, IOMemoryDescriptor *back, uint32_t width, uint32_t height,
-                  uint32_t targetWidth, uint32_t targetHeight, uint64_t scanoutPhys, uint64_t scanoutBytes,
-                  uint32_t scanoutPitch)
+                  uint32_t backStride, uint32_t targetWidth, uint32_t targetHeight, uint64_t scanoutPhys,
+                  uint64_t scanoutBytes, uint32_t scanoutPitch)
 {
     Present &p = gPresent;
     if (p.dead) return presentRefuse(kStageOff, kIOReturnNotReady);
@@ -4391,20 +4397,25 @@ int presentLocked(IOMemoryDescriptor *source, uint64_t stride, IOMemoryDescripto
         uint64_t(scanoutPitch) * (height - 1) + uint64_t(width) * 4 > scanoutBytes)
         return presentRefuse(kStageGeometry, kIOReturnBadArgument);
     const uint64_t need = stride * (height - 1) + uint64_t(width) * 4;
+    const bool hasBack = back && back != source && !gNoBack;
+    if (hasBack && (!backStride || (backStride & 63u) || uint64_t(width) * 4 > backStride))
+        return presentRefuse(kStageGeometry, kIOReturnBadArgument);
+    const uint64_t needBack = hasBack ? uint64_t(backStride) * (height - 1) + uint64_t(width) * 4 : 0;
     IOReturn status = kIOReturnSuccess;
     PresentSurface *src = presentSurface(source, need, &status);
     if (!src) return presentRefuse(kStageSource, status);
     // gta4l-fb-noback-ab=1 (gpu97, diagnostic): touch mode 5's odd loops present without the copy-back (gNoBack), to measure
     // what 5.4 ms less GPU work a frame does to the pacing. The compositor may show stale regions in those loops.
     if (gNoBack) back = nullptr;
-    PresentSurface *dst = back && back != source ? presentSurface(back, need, &status) : nullptr;
+    PresentSurface *dst = back && back != source ? presentSurface(back, needBack, &status) : nullptr;
     if (back && back != source && !dst) return presentRefuse(kStageBack, status);
     if (dst == src) return presentRefuse(kStageBack, kIOReturnInternalError);   // the import evicted the source
     const uint32_t wide = gFbWide && !(width & ((1u << gFbWide) - 1u)) ? gFbWide : 0u;
     // gta4l-fb-damage: the copy-back cut to the display's rectangle (presentCut); the scanout copy only in the plain job below.
     const gta4l_present_copy copies[2] = {
         {presentIova(src), kPresentScanoutIova, uint32_t(stride), scanoutPitch, width, height, wide},
-        presentCut({presentIova(src), dst ? presentIova(dst) : 0, uint32_t(stride), uint32_t(stride), width, height, wide}, 0)};
+        presentCut({presentIova(src), dst ? presentIova(dst) : 0, uint32_t(stride),
+                    dst ? backStride : uint32_t(stride), width, height, wide}, 0)};
     // gta4l-fb-flip: the pipe scans the surface (flipInit above); only the copy-back runs, once the flip has applied.
     if (gFbFlip && gFbGpuAsync && p.ib) {
         if (!gPipeRead && scanInit()) pipeRead(scanoutPhys, scanoutBytes);
@@ -4616,8 +4627,8 @@ extern "C" void gta4l_gpu_present_rects(const uint32_t *back, const uint32_t *sc
 // before the page-table switch to the kernel connection). The touch script's mode 5 logs and resets them per loop.
 static void presentPace(uint64_t start);
 extern "C" int gta4l_gpu_present(IOMemoryDescriptor *source, uint64_t stride, IOMemoryDescriptor *back, uint32_t width,
-                                 uint32_t height, uint32_t targetWidth, uint32_t targetHeight, uint64_t scanoutPhys,
-                                 uint64_t scanoutBytes, uint32_t scanoutPitch)
+                                 uint32_t height, uint32_t backStride, uint32_t targetWidth, uint32_t targetHeight,
+                                 uint64_t scanoutPhys, uint64_t scanoutBytes, uint32_t scanoutPitch)
 {
     if (!gFbGpu || !gPresent.lock || !gPresent.uc || !source) return 0;
     // The job's fence wait sleeps.
@@ -4630,7 +4641,8 @@ extern "C" int gta4l_gpu_present(IOMemoryDescriptor *source, uint64_t stride, IO
         IOLockUnlock(gPresent.lock);
         return presentRefuse(kStageOff, kIOReturnBusy);
     }
-    const int done = presentLocked(source, stride, back, width, height, targetWidth, targetHeight, scanoutPhys, scanoutBytes, scanoutPitch);
+    const int done = presentLocked(source, stride, back, width, height, backStride, targetWidth, targetHeight, scanoutPhys,
+                                   scanoutBytes, scanoutPitch);
     if (!done && gFlip.ready && gFlip.shown >= 0) flipOff(4);   // the CPU copies this frame into the GOP framebuffer
     IOLockUnlock(gPresent.lock);
     const uint64_t took = naNow(nullptr) - start;
@@ -4673,9 +4685,10 @@ static void presentPace(uint64_t start)
 // gta4l_gpu_present). Only while the vsync interrupt delivers. Optional verify runs strictly after the previous copy-back
 // retires and before this frame's copy-back or done().
 extern "C" int gta4l_gpu_flip_async(IOMemoryDescriptor *source, uint64_t stride, IOMemoryDescriptor *back, uint32_t width,
-                                    uint32_t height, uint32_t targetWidth, uint32_t targetHeight, uint64_t scanoutPhys,
-                                    uint64_t scanoutBytes, uint32_t scanoutPitch, void (*done)(void *, int), void *ctx,
-                                    gta4l_gpu_flip_verify_fn verify = nullptr, void *verifyCtx = nullptr)
+                                    uint32_t height, uint32_t backStride, uint32_t targetWidth, uint32_t targetHeight,
+                                    uint64_t scanoutPhys, uint64_t scanoutBytes, uint32_t scanoutPitch,
+                                    void (*done)(void *, int), void *ctx, gta4l_gpu_flip_verify_fn verify = nullptr,
+                                    void *verifyCtx = nullptr)
 {
     (void)scanoutPitch;
     if (gFbFlipAsync != 1 || !gFbFlip || !gFbGpu || !gFbGpuAsync || !gPresent.lock || !gPresent.uc || !source || !done ||
@@ -4688,8 +4701,8 @@ extern "C" int gta4l_gpu_flip_async(IOMemoryDescriptor *source, uint64_t stride,
         if (start > retired && start - retired <= 100000) postNote(kPostRn, start - retired);
     }
     IOLockLock(gPresent.lock);
-    const int queued = flipAsyncLocked(source, stride, back, width, height, targetWidth, targetHeight, scanoutPhys, scanoutBytes,
-                                       done, ctx, verify, verifyCtx);
+    const int queued = flipAsyncLocked(source, stride, back, width, height, backStride, targetWidth, targetHeight, scanoutPhys,
+                                       scanoutBytes, done, ctx, verify, verifyCtx);
     IOLockUnlock(gPresent.lock);
     if (!queued) return 0;
     presentPace(start);
