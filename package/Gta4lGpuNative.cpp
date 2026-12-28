@@ -48,6 +48,7 @@
 #include "Gta4lGpuNative.h"
 #include "Gta4lGpuPresent.h"
 #include "Gta4lGpuCs.h"
+#include "Gta4lGpuZoom.h"
 #include "Gta4lGpuWork.h"
 extern "C" {
 #include "Gta4lGpuCore.h"
@@ -2563,7 +2564,7 @@ constexpr unsigned kFlipSlots = 4;
 constexpr uint64_t kFlipWindow = 0x80000000ull, kFlipWindowBytes = 0x1000000ull;   // 16 MiB a slot
 constexpr uint32_t kFlipTablePages = 1 + 2 + kFlipSlots * 8;   // L1, L2 for 1-2 GiB (the GOP framebuffer) and 2-3 GiB, L3s
 constexpr uint64_t kPteValid = 1, kPteTable = 3, kPtePage = 3, kPteAf = 1ull << 10, kPteUser = 1ull << 6, kPteNg = 1ull << 11;
-struct FlipSlot {IOMemoryDescriptor *desc; uint64_t bytes, use; uint32_t stride;};
+struct FlipSlot {IOMemoryDescriptor *desc; uint64_t bytes, use; uint32_t stride, width, height;};
 struct Flip {
     bool tried, ready, va64;
     vm_offset_t smmu, cb, ctl, sspp;
@@ -2571,6 +2572,9 @@ struct Flip {
     volatile uint64_t *t;   // the table pages: [0] L1, [1] L2 (1-2 GiB), [2] L2 (2-3 GiB), [3 + 8 * slot + i] L3
     uint64_t tablesPhys;
     uint32_t sctlr0, flushBits, origAddr, origStride, cbStreams;
+    uint32_t srcWidth, srcHeight, targetWidth, targetHeight, origFormat;
+    uint32_t zoomOrig[GTA4L_ZOOM_REG_COUNT];
+    bool zoom, zoomSaved, zoomApplied, zoomLogged;
     FlipSlot slot[kFlipSlots];
     uint64_t clock;
     int shown;   // the slot on screen, -1 the GOP framebuffer
@@ -2613,12 +2617,60 @@ uint32_t flipFault()
     return fsr;
 }
 void flipOff(uint32_t stage);
-bool flipInit(uint64_t scanoutPhys, uint64_t scanoutBytes)
+// Write the saved VIG0 geometry/scaler registers (original = GOP) or the zoom configuration. The writes are staged and only
+// take effect with the CTL FLUSH of the following flipLatch/flipAsyncArm.
+bool flipZoomWrite(bool original)
 {
     Flip &f = gFlip;
-    if (f.tried) return f.ready;
+    if (!f.zoomSaved) return false;
+    struct Gta4lVigZoomReg regs[GTA4L_ZOOM_REG_COUNT];
+    gta4l_vig_zoom_build(f.srcWidth, f.srcHeight, f.targetWidth, f.targetHeight, (f.origFormat & 0x100u) != 0, regs);
+    for (uint32_t i = 0; i < GTA4L_ZOOM_REG_COUNT; ++i)
+        flipWr(f.sspp, regs[i].off, original ? f.zoomOrig[i] : regs[i].val);
+    __asm__ volatile("dsb sy" ::: "memory");
+    f.zoomApplied = !original;
+    return true;
+}
+bool flipZoomApply()
+{
+    Flip &f = gFlip;
+    if (!f.zoom) return true;
+    if (!f.zoomSaved) return false;
+    if (f.zoomApplied) return true;
+    if (!flipZoomWrite(false)) return false;
+    if (!f.zoomLogged) {
+        f.zoomLogged = true;
+        struct Gta4lVigZoomReg regs[GTA4L_ZOOM_REG_COUNT];
+        gta4l_vig_zoom_build(f.srcWidth, f.srcHeight, f.targetWidth, f.targetHeight, (f.origFormat & 0x100u) != 0, regs);
+        GN_LOG("present zoom %ux%u->%ux%u op=%08x step=%08x/%08x preload=%08x src=%08x dst=%08x alpha=%u", f.srcWidth, f.srcHeight,
+               f.targetWidth, f.targetHeight, regs[4].val, regs[5].val, regs[6].val, regs[9].val, regs[0].val, regs[2].val,
+               (f.origFormat & 0x100u) ? 1u : 0u);
+    }
+    return true;
+}
+void flipZoomRestore()
+{
+    Flip &f = gFlip;
+    if (f.zoomSaved && f.zoomApplied) (void)flipZoomWrite(true);
+}
+bool flipInit(uint64_t scanoutPhys, uint64_t scanoutBytes, uint32_t srcWidth, uint32_t srcHeight, uint32_t dstWidth,
+              uint32_t dstHeight)
+{
+    Flip &f = gFlip;
+    if (f.tried) {
+        if (f.ready && (f.srcWidth != srcWidth || f.srcHeight != srcHeight || f.targetWidth != dstWidth ||
+                        f.targetHeight != dstHeight)) {
+            GN_LOG("present flip off: scale changed %ux%u->%ux%u", srcWidth, srcHeight, dstWidth, dstHeight);
+            return false;
+        }
+        return f.ready;
+    }
     f.tried = true;
     f.shown = -1;
+    if (!gta4l_zoom_scale_supported(srcWidth, srcHeight, dstWidth, dstHeight)) {
+        GN_LOG("present flip off: unsupported scale %ux%u->%ux%u", srcWidth, srcHeight, dstWidth, dstHeight);
+        return false;
+    }
     if (gPipe.which != 1 && gPipe.which != 2) {GN_LOG("present flip off: no scanning pipe (%u)", gPipe.which); return false;}
     if (scanoutPhys < 0x40000000ull || scanoutPhys + scanoutBytes > 0x80000000ull) {
         GN_LOG("present flip off: scanout %llx+%llx outside 1-2 GiB", (unsigned long long)scanoutPhys,
@@ -2695,15 +2747,31 @@ bool flipInit(uint64_t scanoutPhys, uint64_t scanoutBytes)
     if (!flipTlbSync()) {GN_LOG("present flip off: tlb sync"); return false;}
     f.origAddr = flipRd(f.sspp, 0x14);
     f.origStride = flipRd(f.sspp, 0x24);
+    f.origFormat = flipRd(f.sspp, 0x30);
+    f.srcWidth = srcWidth;
+    f.srcHeight = srcHeight;
+    f.targetWidth = dstWidth;
+    f.targetHeight = dstHeight;
+    f.zoom = srcWidth != dstWidth || srcHeight != dstHeight;
+    if (f.zoom) {
+        if (gPipe.which != 1) {
+            GN_LOG("present flip off: zoom needs VIG0 (%u)", gPipe.which);
+            return false;
+        }
+        struct Gta4lVigZoomReg regs[GTA4L_ZOOM_REG_COUNT];
+        gta4l_vig_zoom_build(srcWidth, srcHeight, dstWidth, dstHeight, (f.origFormat & 0x100u) != 0, regs);
+        for (uint32_t i = 0; i < GTA4L_ZOOM_REG_COUNT; ++i) f.zoomOrig[i] = flipRd(f.sspp, regs[i].off);
+        f.zoomSaved = true;
+    }
     f.flushBits = (gPipe.which == 1 ? 1u << 0 : 1u << 11) | (1u << 6) | (1u << 17);
     // Translation on: M, TRE, AFE, CFRE; no CFIE, CFCFG 0.
     flipWr(f.cb, 0x0, 0x27u);
     __asm__ volatile("dsb sy" ::: "memory");
     IOSleep(60);   // a few refreshes through the identity map
     const uint32_t fsr = flipFault();
-    GN_LOG("present flip on: tables=%llx va64=%d sctlr=%08x fsr=%08x far=%08x pipe=%u addr=%08x stride=%08x flush=%08x",
+    GN_LOG("present flip on: tables=%llx va64=%d sctlr=%08x fsr=%08x far=%08x pipe=%u addr=%08x stride=%08x flush=%08x zoom=%u",
            (unsigned long long)f.tablesPhys, f.va64, flipRd(f.cb, 0x0), fsr, gFlipFar, gPipe.which, f.origAddr, f.origStride,
-           f.flushBits);
+           f.flushBits, f.zoom ? 1u : 0u);
     if (fsr) {
         flipWr(f.cb, 0x0, f.sctlr0);
         (void)flipTlbSync();
@@ -2727,12 +2795,18 @@ void flipUnmapSlot(unsigned s)
     gFlipEvictions = gFlipEvictions + 1;
 }
 // The slot holding desc, mapping it into a free or the least recently used slot that is not on screen. -1 when it cannot.
-int flipSlot(IOMemoryDescriptor *desc, uint64_t need, uint32_t stride)
+int flipSlot(IOMemoryDescriptor *desc, uint64_t need, uint32_t stride, uint32_t width, uint32_t height)
 {
     Flip &f = gFlip;
     int at = -1;
     for (unsigned s = 0; s < kFlipSlots; ++s) if (f.slot[s].desc == desc) at = int(s);
-    if (at >= 0 && f.slot[at].bytes >= need) {f.slot[at].use = ++f.clock; f.slot[at].stride = stride; return at;}
+    if (at >= 0 && f.slot[at].bytes >= need) {
+        f.slot[at].use = ++f.clock;
+        f.slot[at].stride = stride;
+        f.slot[at].width = width;
+        f.slot[at].height = height;
+        return at;
+    }
     if (at >= 0 && at == f.shown) return -1;
     if (at < 0) for (unsigned s = 0; s < kFlipSlots; ++s) if (!f.slot[s].desc) {at = int(s); break;}
     if (at < 0)
@@ -2759,7 +2833,7 @@ int flipSlot(IOMemoryDescriptor *desc, uint64_t need, uint32_t stride)
     flipClean(flipPage(3 + 8 * at), 8 * 4096);
     (void)flipTlbSync();
     desc->retain();
-    f.slot[at] = FlipSlot{desc, bytes, ++f.clock, stride};
+    f.slot[at] = FlipSlot{desc, bytes, ++f.clock, stride, width, height};
     gFlipMaps = gFlipMaps + 1;
     return at;
 }
@@ -2806,19 +2880,27 @@ void flipOff(uint32_t stage)
     gFbFlip = 0;
     gFlipOff = gFlipOff + 1;
     gFlipOffStage = stage;
+    const bool zoomRestored = f.zoomSaved && f.zoomApplied;
+    flipZoomRestore();
     const bool latched = flipLatch(f.origAddr, f.origStride);
     f.shown = -1;
-    GN_LOG("present flip off: stage=%u latched=%d frames=%u fsr=%08x far=%08x", stage, latched, gFlipFrames, gFlipFsr, gFlipFar);
+    GN_LOG("present flip off: stage=%u latched=%d frames=%u fsr=%08x far=%08x zoom_restored=%u", stage, latched, gFlipFrames,
+           gFlipFsr, gFlipFar, zoomRestored ? 1u : 0u);
 }
 // The frame on screen for the screenshots: the shown surface retained (caller releases) and its stride; null for the GOP
 // framebuffer.
-IOMemoryDescriptor *flipShownSurface(uint32_t *stride)
+IOMemoryDescriptor *flipShownSurface(uint32_t *stride, uint32_t *width = nullptr, uint32_t *height = nullptr)
 {
     Flip &f = gFlip;
     if (!gPresent.lock) return nullptr;
     IOLockLock(gPresent.lock);
     IOMemoryDescriptor *d = f.ready && f.shown >= 0 ? f.slot[f.shown].desc : nullptr;
-    if (d) {d->retain(); *stride = f.slot[f.shown].stride;}
+    if (d) {
+        d->retain();
+        *stride = f.slot[f.shown].stride;
+        if (width) *width = f.slot[f.shown].width;
+        if (height) *height = f.slot[f.shown].height;
+    }
     IOLockUnlock(gPresent.lock);
     return d;
 }
@@ -4131,8 +4213,8 @@ void flipAsyncWorker(void *, wait_result_t)
 }
 // gta4l_gpu_flip_async under gPresent.lock: 1 with the flip in flight, 0 when the swap takes the synchronous paths.
 int flipAsyncLocked(IOMemoryDescriptor *source, uint64_t stride, IOMemoryDescriptor *back, uint32_t width, uint32_t height,
-                    uint64_t scanoutPhys, uint64_t scanoutBytes, void (*done)(void *, int), void *ctx,
-                    gta4l_gpu_flip_verify_fn verify, void *verifyCtx)
+                    uint32_t targetWidth, uint32_t targetHeight, uint64_t scanoutPhys, uint64_t scanoutBytes,
+                    void (*done)(void *, int), void *ctx, gta4l_gpu_flip_verify_fn verify, void *verifyCtx)
 {
     Present &p = gPresent;
     FlipAsync &a = gAsync;
@@ -4184,9 +4266,9 @@ int flipAsyncLocked(IOMemoryDescriptor *source, uint64_t stride, IOMemoryDescrip
     PresentSurface *dst = back && back != source ? presentSurface(back, need, &status) : nullptr;
     if ((back && back != source && !dst) || dst == src) return 0;
     if (!gPipeRead && scanInit()) pipeRead(scanoutPhys, scanoutBytes);
-    if (!flipInit(scanoutPhys, scanoutBytes)) return 0;
+    if (!flipInit(scanoutPhys, scanoutBytes, width, height, targetWidth, targetHeight)) return 0;
     // A surface the flip cannot map goes to the synchronous path, which refuses it the same way and turns the flip off.
-    const int slot = flipSlot(source, need, uint32_t(stride));
+    const int slot = flipSlot(source, need, uint32_t(stride), width, height);
     if (slot < 0) return 0;
     if (!a.worker) {
         thread_t worker = THREAD_NULL;
@@ -4225,6 +4307,7 @@ int flipAsyncLocked(IOMemoryDescriptor *source, uint64_t stride, IOMemoryDescrip
     uint32_t f[4] = {};
     const bool fenced = native_adreno_both_rings_fences(&f[0], &f[1], &f[2], &f[3]);
     if (!fenced) return 0;   // fail closed: take the synchronous path if ring fence state is unavailable
+    if (!flipZoomApply()) return 0;
     const uint32_t wide = gFbWide && !(width & ((1u << gFbWide) - 1u)) ? gFbWide : 0u;
     a.slot = slot;
     a.addr = uint32_t(kFlipWindow + uint64_t(slot) * kFlipWindowBytes);
@@ -4275,10 +4358,13 @@ int flipAsyncLocked(IOMemoryDescriptor *source, uint64_t stride, IOMemoryDescrip
 }
 
 int presentLocked(IOMemoryDescriptor *source, uint64_t stride, IOMemoryDescriptor *back, uint32_t width, uint32_t height,
-                  uint64_t scanoutPhys, uint64_t scanoutBytes, uint32_t scanoutPitch)
+                  uint32_t targetWidth, uint32_t targetHeight, uint64_t scanoutPhys, uint64_t scanoutBytes,
+                  uint32_t scanoutPitch)
 {
     Present &p = gPresent;
     if (p.dead) return presentRefuse(kStageOff, kIOReturnNotReady);
+    // The A2D engine copies 1:1 only; scaled canvases use the DPU VIG0 flip path or the scaled CPU fallback.
+    if (width != targetWidth || height != targetHeight) return presentRefuse(kStageGeometry, kIOReturnUnsupported);
     presentFlushScan();
     if (const uint32_t stage = presentRetire()) return presentRefuse(stage, kIOReturnAborted);
     if (!presentServerLive()) return presentRefuse(kStageNoServer, kIOReturnNotReady);
@@ -4322,8 +4408,8 @@ int presentLocked(IOMemoryDescriptor *source, uint64_t stride, IOMemoryDescripto
     // gta4l-fb-flip: the pipe scans the surface (flipInit above); only the copy-back runs, once the flip has applied.
     if (gFbFlip && gFbGpuAsync && p.ib) {
         if (!gPipeRead && scanInit()) pipeRead(scanoutPhys, scanoutBytes);
-        if (flipInit(scanoutPhys, scanoutBytes) && stride <= 0xffffu) {
-            const int slot = flipSlot(source, need, uint32_t(stride));
+        if (flipInit(scanoutPhys, scanoutBytes, width, height, targetWidth, targetHeight) && stride <= 0xffffu) {
+            const int slot = flipSlot(source, need, uint32_t(stride), width, height);
             if (slot < 0) {
                 flipOff(1);
             } else if (!flipLatch(uint32_t(kFlipWindow + uint64_t(slot) * kFlipWindowBytes), uint32_t(stride))) {
@@ -4530,7 +4616,8 @@ extern "C" void gta4l_gpu_present_rects(const uint32_t *back, const uint32_t *sc
 // before the page-table switch to the kernel connection). The touch script's mode 5 logs and resets them per loop.
 static void presentPace(uint64_t start);
 extern "C" int gta4l_gpu_present(IOMemoryDescriptor *source, uint64_t stride, IOMemoryDescriptor *back, uint32_t width,
-                                 uint32_t height, uint64_t scanoutPhys, uint64_t scanoutBytes, uint32_t scanoutPitch)
+                                 uint32_t height, uint32_t targetWidth, uint32_t targetHeight, uint64_t scanoutPhys,
+                                 uint64_t scanoutBytes, uint32_t scanoutPitch)
 {
     if (!gFbGpu || !gPresent.lock || !gPresent.uc || !source) return 0;
     // The job's fence wait sleeps.
@@ -4543,7 +4630,7 @@ extern "C" int gta4l_gpu_present(IOMemoryDescriptor *source, uint64_t stride, IO
         IOLockUnlock(gPresent.lock);
         return presentRefuse(kStageOff, kIOReturnBusy);
     }
-    const int done = presentLocked(source, stride, back, width, height, scanoutPhys, scanoutBytes, scanoutPitch);
+    const int done = presentLocked(source, stride, back, width, height, targetWidth, targetHeight, scanoutPhys, scanoutBytes, scanoutPitch);
     if (!done && gFlip.ready && gFlip.shown >= 0) flipOff(4);   // the CPU copies this frame into the GOP framebuffer
     IOLockUnlock(gPresent.lock);
     const uint64_t took = naNow(nullptr) - start;
@@ -4586,8 +4673,8 @@ static void presentPace(uint64_t start)
 // gta4l_gpu_present). Only while the vsync interrupt delivers. Optional verify runs strictly after the previous copy-back
 // retires and before this frame's copy-back or done().
 extern "C" int gta4l_gpu_flip_async(IOMemoryDescriptor *source, uint64_t stride, IOMemoryDescriptor *back, uint32_t width,
-                                    uint32_t height, uint64_t scanoutPhys, uint64_t scanoutBytes, uint32_t scanoutPitch,
-                                    void (*done)(void *, int), void *ctx,
+                                    uint32_t height, uint32_t targetWidth, uint32_t targetHeight, uint64_t scanoutPhys,
+                                    uint64_t scanoutBytes, uint32_t scanoutPitch, void (*done)(void *, int), void *ctx,
                                     gta4l_gpu_flip_verify_fn verify = nullptr, void *verifyCtx = nullptr)
 {
     (void)scanoutPitch;
@@ -4601,8 +4688,8 @@ extern "C" int gta4l_gpu_flip_async(IOMemoryDescriptor *source, uint64_t stride,
         if (start > retired && start - retired <= 100000) postNote(kPostRn, start - retired);
     }
     IOLockLock(gPresent.lock);
-    const int queued = flipAsyncLocked(source, stride, back, width, height, scanoutPhys, scanoutBytes, done, ctx,
-                                       verify, verifyCtx);
+    const int queued = flipAsyncLocked(source, stride, back, width, height, targetWidth, targetHeight, scanoutPhys, scanoutBytes,
+                                       done, ctx, verify, verifyCtx);
     IOLockUnlock(gPresent.lock);
     if (!queued) return 0;
     presentPace(start);
@@ -4615,6 +4702,15 @@ extern "C" int gta4l_gpu_flip_async(IOMemoryDescriptor *source, uint64_t stride,
 extern "C" void gta4l_gpu_flip_async_superseded(void)
 {
     gAsyncSuperseded = gAsyncSuperseded + 1;
+}
+// The display returning the pipe to the GOP framebuffer (blank swap, stop): finish an in-flight flip and restore the original
+// VIG0 geometry/scaler and GOP address/stride under gPresent.lock.
+extern "C" void gta4l_gpu_flip_to_gop(void)
+{
+    if (!gPresent.lock) return;
+    IOLockLock(gPresent.lock);
+    if (gFlip.ready && flipAsyncDrain() && gFlip.ready) flipOff(6);
+    IOLockUnlock(gPresent.lock);
 }
 // The display's verify hook: the time (us) its damage check (which 0) or frame audit (1) took, for `metal flip post` dc=/fa=.
 extern "C" void gta4l_gpu_flip_verify_cost(uint32_t which, uint32_t us)
@@ -5465,26 +5561,49 @@ vm_offset_t screenMap()
     return fb;
 }
 
+// The displayed view: the flipped surface (its actual canvas geometry, e.g. 840x1400 in zoom mode) through a temporary
+// kernel read-only mapping, or the physical GOP framebuffer when no flip is on screen.
+bool shownView(uint32_t *pitch, uint32_t *width, uint32_t *height, IOMemoryMap **map, vm_offset_t *pixels)
+{
+    uint32_t p = 0, w = 0, h = 0;
+    if (IOMemoryDescriptor *shown = flipShownSurface(&p, &w, &h)) {
+        IOMemoryMap *m = shown->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly);
+        shown->release();
+        if (m && w && h && m->getLength() >= uint64_t(p) * (h - 1) + uint64_t(w) * 4 && m->getVirtualAddress()) {
+            *pitch = p;
+            *width = w;
+            *height = h;
+            *map = m;
+            *pixels = m->getVirtualAddress();
+            return true;
+        }
+        OSSafeReleaseNULL(m);
+    }
+    vm_offset_t fb = screenMap();
+    if (!fb) return false;
+    *pitch = 4800u;
+    *width = 1200u;
+    *height = 2000u;
+    *map = nullptr;
+    *pixels = fb;
+    return true;
+}
+
 // The touch script's 240x400 screenshot (as screenThumb's, under its own tag so the host tool keeps them apart).
 void screenShot(unsigned tag)
 {
-    // gta4l-fb-flip: the surface on screen, through a temporary kernel mapping (read only, cached: a diagnostic view).
-    uint32_t pitch = 4800u;
+    uint32_t pitch = 0, width = 0, height = 0;
     IOMemoryMap *shownMap = nullptr;
     vm_offset_t fb = 0;
-    if (IOMemoryDescriptor *shown = flipShownSurface(&pitch)) {
-        shownMap = shown->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly);
-        if (shownMap && shownMap->getLength() >= uint64_t(pitch) * 2000u) fb = shownMap->getVirtualAddress();
-        shown->release();
-    }
-    if (!fb) {pitch = 4800u; fb = screenMap();}
-    if (!fb) {OSSafeReleaseNULL(shownMap); return;}
+    if (!shownView(&pitch, &width, &height, &shownMap, &fb)) return;
     for (uint32_t row = 0; row < 400; ++row) {
+        const uint32_t y = uint32_t(((uint64_t)(2 * row + 1) * height) / 800u);
         for (uint32_t part = 0; part < 4; ++part) {
             char line[60 * 6 + 1];
             size_t at = 0;
             for (uint32_t col = part * 60; col < (part + 1) * 60; ++col) {
-                const uint32_t px = *reinterpret_cast<volatile uint32_t *>(fb + (row * 5 + 2) * pitch + (col * 5 + 2) * 4);
+                const uint32_t x = uint32_t(((uint64_t)(2 * col + 1) * width) / 480u);
+                const uint32_t px = *reinterpret_cast<volatile uint32_t *>(fb + y * pitch + x * 4);
                 at += snprintf(line + at, sizeof line - at, "%06x", px & 0xffffff);
             }
             kprintf("GTA4L-GPU g6 metal shot t=%u y=%03u x=%03u %s\n", tag, row, part * 60, line);
@@ -5498,14 +5617,20 @@ void screenShot(unsigned tag)
 // A 240-pixel-wide crop from (x0, y0), every `step`-th pixel of every `step`-th row, `rows` rows, in screenShot's format.
 void screenCrop(unsigned tag, uint32_t x0, uint32_t y0, uint32_t step, uint32_t rows)
 {
-    const vm_offset_t fb = screenMap();
-    if (!fb || !step || x0 + 239 * step >= 1200 || y0 + (rows - 1) * step >= 2000) return;
+    uint32_t pitch = 0, width = 0, height = 0;
+    IOMemoryMap *shownMap = nullptr;
+    vm_offset_t fb = 0;
+    if (!step || !rows || !shownView(&pitch, &width, &height, &shownMap, &fb) ||
+        x0 + 239u * step >= width || y0 + (rows - 1u) * step >= height) {
+        OSSafeReleaseNULL(shownMap);
+        return;
+    }
     for (uint32_t row = 0; row < rows; ++row) {
         for (uint32_t part = 0; part < 4; ++part) {
             char line[60 * 6 + 1];
             size_t at = 0;
             for (uint32_t col = part * 60; col < (part + 1) * 60; ++col) {
-                const uint32_t px = *reinterpret_cast<volatile uint32_t *>(fb + (y0 + row * step) * 4800u + (x0 + col * step) * 4);
+                const uint32_t px = *reinterpret_cast<volatile uint32_t *>(fb + (y0 + row * step) * pitch + (x0 + col * step) * 4);
                 at += snprintf(line + at, sizeof line - at, "%06x", px & 0xffffff);
             }
             kprintf("GTA4L-GPU g6 metal shot t=%u y=%03u x=%03u %s\n", tag, row, part * 60, line);
@@ -5513,6 +5638,7 @@ void screenCrop(unsigned tag, uint32_t x0, uint32_t y0, uint32_t step, uint32_t 
         if (row % 8 == 7) gta4l_log_flush_now();
     }
     gta4l_log_flush_now();
+    OSSafeReleaseNULL(shownMap);
 }
 
 // The home screen's widget as one line: 41 rows (y = 125, 135, .. 525) of the mean colour of x 200..540 (every 4th pixel),

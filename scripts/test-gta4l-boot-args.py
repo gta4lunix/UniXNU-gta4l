@@ -278,7 +278,8 @@ def main():
             'unsigned enabled = 1;', 'unsigned phase = 4;',
             'unsigned optValidate = 1, optTransfer = 1, optRetire = 0, optCpuPresent = 1;',
             'unsigned optVsyncHz = 60, optVsyncFixed = 1;',
-            'static uint32_t panelPower = 1;'],
+            'static uint32_t panelPower = 1;',
+            'PE_parse_boot_argn("gta4l-zoom", &zoom'],
     }
     for relative, needles in code_checks.items():
         path = ROOT / relative

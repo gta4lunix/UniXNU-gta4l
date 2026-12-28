@@ -20,6 +20,7 @@ device is touched.
 import argparse
 import os
 import re
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -42,6 +43,8 @@ BRINGUP_TEST = ROOT / 'scripts' / 'test-gta4l-gpu-bringup.c'
 PRESENT_HEADER = ROOT / 'package' / 'Gta4lGpuPresent.h'
 CS_HEADER = ROOT / 'package' / 'Gta4lGpuCs.h'
 PRESENT_TEST = ROOT / 'scripts' / 'test-gta4l-gpu-present.c'
+ZOOM_HEADER = ROOT / 'package' / 'Gta4lGpuZoom.h'
+ZOOM_TEST = ROOT / 'scripts' / 'test-gta4l-display-zoom.c'
 WORK_HEADER = ROOT / 'package' / 'Gta4lGpuWork.h'
 WORK_TEST = ROOT / 'scripts' / 'test-gta4l-gpu-work.c'
 PACING_TEST = ROOT / 'scripts' / 'test-gta4l-gpu-pacing.py'
@@ -396,6 +399,8 @@ def check_docs():
     assert 'Gta4lGpuProbe.c' in audit and 'test-gta4l-gpu.py' in audit
     assert '0x55615000' in audit
     assert 'gta4l-fb-cs=1' in boot
+    assert re.search(r'^\| `gta4l-zoom=70` \|', boot, flags=re.M), \
+        'boot-arguments.md documents gta4l-zoom=70'
 
 
 ADAPTER_STUBS = {
@@ -542,6 +547,184 @@ def check_present(scratch):
     assert int(re.search(r'\((\d+) checks\)', out).group(1)) >= 1000
 
 
+def check_zoom(scratch):
+    native = NATIVE.read_text()
+    display = DISPLAY.read_text()
+    assert '#include "Gta4lGpuZoom.h"' in native
+    assert 'PE_parse_boot_argn("gta4l-zoom", &zoom' in display
+    assert 'zoom == 70 && physicalWidth == 1200 && physicalHeight == 2000' in display
+    assert 'canvasWidth = 840;' in display and 'canvasHeight = 1400;' in display
+    assert 'IOLog("gta4l legacy display: gta4l-zoom=%u unsupported; native canvas %ux%u\\n"' in display
+    assert display.count('if (optFbFlip) gta4l_gpu_flip_to_gop();') >= 3
+    assert 'bool nativePanel = width == physicalWidth && height == physicalHeight;' in display
+    assert 'const bool tryGpu = sameCanvas && nativePanel && optFbGpu != 0;' in display
+    assert 'physicalWidth, physicalHeight, bootMapping->getPhysicalAddress()' in display
+    assert 'gta4l_gpu_present(memory, sourceStride, gpuBackDesc, width, height, physicalWidth, physicalHeight,' in display
+    for path in ROOT.glob('configs/*'):
+        assert 'gta4l-zoom' not in path.read_text(), path.name
+    assert 'bool flipZoomWrite(bool original)' in native and 'void flipZoomRestore()' in native
+    assert 'if (!f.zoom) return true;' in native
+    assert 'f.zoomOrig[i] = flipRd(f.sspp, regs[i].off);' in native
+    off = native[native.index('void flipOff(uint32_t stage)\n{'):]
+    off = off[:off.index('\n}\n')]
+    assert off.index('flipZoomRestore();') < off.index('flipLatch(f.origAddr'), 'restore before GOP latch'
+    init = native[native.index('bool flipInit('):]
+    init = init[:init.index('\n}\n')]
+    assert 'if (f.zoom) {' in init and 'gPipe.which != 1' in init
+    apply = native[native.index('bool flipZoomApply()'):]
+    apply = apply[:apply.index('\n}\n')]
+    assert 'if (!f.zoom) return true;' in apply and 'flipZoomWrite(false)' in apply
+    async_locked = native[native.index('int flipAsyncLocked('):]
+    async_locked = async_locked[:async_locked.index('\n}\n')]
+    assert 'flipInit(scanoutPhys, scanoutBytes, width, height, targetWidth, targetHeight)' in async_locked
+    assert async_locked.index('flipInit(') < async_locked.index('if (!flipZoomApply()) return 0;')
+    present = native[native.index('int presentLocked('):]
+    present = present[:present.index('\n}\n')]
+    assert 'if (width != targetWidth || height != targetHeight) return presentRefuse(kStageGeometry, kIOReturnUnsupported);' in present
+    assert 'if (gFlip.ready && flipAsyncDrain() && gFlip.ready) flipOff(6);' in native
+    assert 'm->getLength() >= uint64_t(p) * (h - 1) + uint64_t(w) * 4' in native
+    assert 'pitch * 2000u' not in native
+    out = compile_run(scratch, 'test-gpu-zoom', [ZOOM_TEST],
+                      r'^PASS gta4l display zoom \((\d+) checks\)$')
+    assert int(re.search(r'\((\d+) checks\)', out).group(1)) >= 80
+    # The display generator's pure geometry/dirty/copy helpers, exercised against the 840x1400 canvas and guard regions.
+    module = runpy.run_path(str(DISPLAY))
+    cpp = module['CPP']
+    start = cpp.index('static inline bool gta4lRequestGeometry')
+    end = cpp.index('static bool gta4lPublishOrMatchWord', start)
+    body = cpp[start:end]
+    test = r'''
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <string.h>
+#include <stdio.h>
+#include <vector>
+enum { kRequestRect0 = 0x11, kRequestRect1 = 0x51, kRequestDirtyRect = 0x1a1, kRequestDirtyValid = 0x228 };
+''' + body + r'''
+int main(void) {
+    unsigned checks = 0, failures = 0;
+    #define CHECK(c) do { ++checks; if (!(c)) { ++failures; printf("FAIL line %d\n", __LINE__); } } while (0)
+    unsigned char req[0x400] = {};
+    int32_t src_rect[4] = {0, 0, 840, 1400}, dst_rect[4] = {0, 0, 840, 1400};
+    memcpy(req + kRequestRect0, src_rect, sizeof src_rect);
+    memcpy(req + kRequestRect1, dst_rect, sizeof dst_rect);
+    uint32_t sw = 0, sh = 0;
+    CHECK(gta4lRequestGeometry(req, 840, 1400, &sw, &sh) && sw == 840 && sh == 1400);
+    CHECK(!gta4lRequestGeometry(req, 1200, 2000, &sw, &sh));
+    CHECK(!gta4lRequestGeometry(req, 1200, 2000, nullptr, &sh));
+    unsigned char valid = 1;
+    int32_t raw[4] = {800, 1380, 100, 100};
+    memcpy(req + kRequestDirtyValid, &valid, 1);
+    memcpy(req + kRequestDirtyRect, raw, sizeof raw);
+    uint32_t rect[4] = {};
+    bool empty = true;
+    CHECK(gta4lRequestDirty(req, 840, 1400, rect, &empty) && !empty);
+    CHECK(rect[0] == 800 && rect[1] == 1380 && rect[2] == 40 && rect[3] == 20);
+    int32_t zero[4] = {0, 0, 0, 0};
+    memcpy(req + kRequestDirtyRect, zero, sizeof zero);
+    CHECK(!gta4lRequestDirty(req, 840, 1400, rect, &empty) && empty);
+    int32_t neg[4] = {-1, 0, 10, 10};
+    memcpy(req + kRequestDirtyRect, neg, sizeof neg);
+    CHECK(!gta4lRequestDirty(req, 840, 1400, rect, &empty) && !empty);
+    int32_t outside[4] = {840, 0, 10, 10};
+    memcpy(req + kRequestDirtyRect, outside, sizeof outside);
+    CHECK(!gta4lRequestDirty(req, 840, 1400, rect, &empty));
+
+    const uint32_t W = 840, H = 1400, STRIDE = 3456, PW = 1200, PH = 2000, PSTRIDE = 4864, GUARD = 128;
+    const uint64_t alloc = ((uint64_t)STRIDE * H + 4095) & ~uint64_t(4095);
+    CHECK(gta4lSurfaceBounds(W, H, STRIDE, alloc, alloc));
+    CHECK(!gta4lSurfaceBounds(W, H, W * 4 - 4, alloc, alloc));
+    CHECK(!gta4lSurfaceBounds(W, H, STRIDE, uint64_t(STRIDE) * H - 4, alloc));
+    CHECK(!gta4lSurfaceBounds(W, H, STRIDE, alloc, alloc - 4));
+
+    std::vector<uint8_t> srcs(GUARD + STRIDE * H + GUARD, 0xA5);
+    uint8_t *src = srcs.data() + GUARD;
+    for (uint32_t y = 0; y < H; ++y) {
+        uint32_t *row = reinterpret_cast<uint32_t *>(src + (uint64_t)y * STRIDE);
+        for (uint32_t x = 0; x < W; ++x) row[x] = ((y & 0xffu) << 24) | ((x & 0xffffu) << 8) | ((x + y) & 0xffu);
+    }
+    std::vector<uint8_t> scans(GUARD + PSTRIDE * PH + GUARD, 0xCC);
+    uint8_t *scan = scans.data() + GUARD;
+    CHECK(gta4lCopyScaled(scan, PSTRIDE * PH, PSTRIDE, src, STRIDE * H, STRIDE, W, H, PW, PH));
+    for (uint32_t y : {0u, 1u, 999u, 1999u}) {
+        const uint32_t sy = (uint32_t)(((uint64_t)y * H) / PH);
+        const uint32_t *srow = reinterpret_cast<const uint32_t *>(src + (uint64_t)sy * STRIDE);
+        const uint32_t *drow = reinterpret_cast<const uint32_t *>(scan + (uint64_t)y * PSTRIDE);
+        for (uint32_t x : {0u, 1u, 420u, 1199u}) {
+            const uint32_t sx = (uint32_t)(((uint64_t)x * W) / PW);
+            CHECK(drow[x] == srow[sx]);
+        }
+        for (uint32_t off = PW * 4; off < PSTRIDE; ++off) CHECK(scan[(uint64_t)y * PSTRIDE + off] == 0xCC);
+    }
+    for (uint32_t i = 0; i < GUARD; ++i) CHECK(scans[i] == 0xCC && scans[GUARD + PSTRIDE * PH + i] == 0xCC);
+    for (uint32_t off = W * 4; off < STRIDE; ++off) CHECK(src[off] == 0xA5 && src[(uint64_t)(H - 1) * STRIDE + off] == 0xA5);
+
+    std::vector<uint8_t> backs(GUARD + STRIDE * H + GUARD, 0x5A);
+    uint8_t *back = backs.data() + GUARD;
+    const uint32_t dmg[4] = {800, 1380, 40, 20};
+    gta4lCopyRect(nullptr, 0, src, STRIDE, W, H, dmg, false, back);
+    for (uint32_t y = 0; y < H; ++y) {
+        const uint32_t *srow = reinterpret_cast<const uint32_t *>(src + (uint64_t)y * STRIDE);
+        const bool inY = y >= dmg[1] && y < dmg[1] + dmg[3];
+        for (uint32_t x : {0u, 400u, 799u, 800u, 839u}) {
+            const bool in = inY && x >= dmg[0] && x < dmg[0] + dmg[2];
+            const uint32_t word = *reinterpret_cast<const uint32_t *>(back + (uint64_t)y * STRIDE + (uint64_t)x * 4);
+            if (in) { CHECK(word == srow[x]); }
+            else { CHECK(word == 0x5A5A5A5Au); }
+        }
+        for (uint32_t off = W * 4; off < STRIDE; ++off) CHECK(back[(uint64_t)y * STRIDE + off] == 0x5A);
+    }
+    for (uint32_t i = 0; i < GUARD; ++i) CHECK(backs[i] == 0x5A && backs[GUARD + STRIDE * H + i] == 0x5A);
+
+    /* Alternating second buffer and the wide copy path; destination and guard bytes stay untouched outside the rectangle. */
+    std::vector<uint8_t> src2s(GUARD + STRIDE * H + GUARD, 0xA5), scan2s(GUARD + PSTRIDE * PH + GUARD, 0xEE),
+        back2s(GUARD + STRIDE * H + GUARD, 0xD5);
+    uint8_t *src2 = src2s.data() + GUARD, *scan2 = scan2s.data() + GUARD, *back2 = back2s.data() + GUARD;
+    for (uint32_t y = 0; y < H; ++y) {
+        uint32_t *row = reinterpret_cast<uint32_t *>(src2 + (uint64_t)y * STRIDE);
+        for (uint32_t x = 0; x < W; ++x) row[x] = ~(((y & 0xffu) << 24) | ((x & 0xffffu) << 8) | ((x + y) & 0xffu));
+    }
+    gta4lCopyRect(scan2, PSTRIDE, src2, STRIDE, W, H, dmg, true, back2);
+    for (uint32_t y = 0; y < H; ++y) {
+        const uint32_t *srow = reinterpret_cast<const uint32_t *>(src2 + (uint64_t)y * STRIDE);
+        const uint32_t *brow = reinterpret_cast<const uint32_t *>(back2 + (uint64_t)y * STRIDE);
+        const uint32_t *prow = reinterpret_cast<const uint32_t *>(scan2 + (uint64_t)y * PSTRIDE);
+        const bool inY = y >= dmg[1] && y < dmg[1] + dmg[3];
+        for (uint32_t x : {0u, 799u, 800u, 839u, 840u, 1199u}) {
+            const bool in = inY && x >= dmg[0] && x < dmg[0] + dmg[2];
+            if (x < W) CHECK(brow[x] == (in ? srow[x] : 0xD5D5D5D5u));
+            CHECK(prow[x] == (in ? srow[x] : 0xEEEEEEEEu));
+        }
+        for (uint32_t off = W * 4; off < STRIDE; ++off) CHECK(back2[(uint64_t)y * STRIDE + off] == 0xD5);
+        for (uint32_t off = PW * 4; off < PSTRIDE; ++off) CHECK(scan2[(uint64_t)y * PSTRIDE + off] == 0xEE);
+        (void)brow;
+    }
+    for (uint32_t i = 0; i < GUARD; ++i) {
+        CHECK(src2s[i] == 0xA5 && scan2s[i] == 0xEE && back2s[i] == 0xD5);
+        CHECK(src2s[GUARD + STRIDE * H + i] == 0xA5 && scan2s[GUARD + PSTRIDE * PH + i] == 0xEE &&
+              back2s[GUARD + STRIDE * H + i] == 0xD5);
+    }
+    printf("PASS gta4l display zoom copy (%u checks)\n", checks);
+    return failures ? 1 : 0;
+}
+'''
+    path = scratch / 'zoom-copy-test.cpp'
+    path.write_text(test)
+    binary = scratch / 'test-gpu-zoom-copy'
+    command = ['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', *SANITIZE,
+               '-I', str(ROOT / 'package'), str(path), '-o', str(binary)]
+    result = run(command)
+    if result.returncode != 0:
+        raise SystemExit('zoom copy compile failed:\n' + result.stdout + result.stderr)
+    result = run([str(binary)], env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0'})
+    if result.returncode != 0:
+        raise SystemExit(result.stdout + result.stderr)
+    match = re.search(r'^PASS gta4l display zoom copy \((\d+) checks\)$', result.stdout, flags=re.M)
+    if not match or int(match.group(1)) < 500:
+        raise SystemExit('unexpected zoom copy output: ' + result.stdout)
+
+
 def check_work(scratch):
     # gta4l-nm-work=1 (gpu188): 30-word Note record validation and fence/timeline helpers.
     header = WORK_HEADER.read_text()
@@ -602,8 +785,8 @@ def main():
     args = parser.parse_args()
     inputs = [HEADER, CORE, PROBE, WIFI_CORE, WIFI_HEADER, TEST_C,
               ADAPTER_TEST, HW_HEADER, HW, BRINGUP, VENDOR, HW_TEST,
-              BRINGUP_TEST, PRESENT_HEADER, CS_HEADER, PRESENT_TEST, WORK_HEADER, WORK_TEST,
-              PACING_TEST, NATIVE, DISPLAY,
+              BRINGUP_TEST, PRESENT_HEADER, CS_HEADER, PRESENT_TEST, ZOOM_HEADER, ZOOM_TEST,
+              WORK_HEADER, WORK_TEST, PACING_TEST, NATIVE, DISPLAY,
               BUILD, PATCH, AUDIT, BOOT_ARGS, BOARD,
               PAYLOAD_CHECK, DEFAULTS, *DEFCONFIGS, *SERIES]
     for path in inputs:
@@ -626,6 +809,7 @@ def main():
         check_hw(scratch)
         check_bringup(scratch)
         check_present(scratch)
+        check_zoom(scratch)
         check_work(scratch)
     print('PASS gta4l gpu host G1/G2/G3 (static rules, ASan/UBSan core, '
           'fuzz, G1 simulated-MMIO adapter, power-order model, hw_init '
