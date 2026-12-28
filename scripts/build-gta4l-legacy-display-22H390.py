@@ -89,6 +89,7 @@ OWNED = {
     178: ('int', 'swap_submit',
           '(const OriginalLegacySwapRequest *request)'),
     184: ('bool', 'isMainDisplay', '()'),
+    187: ('int', 'setCanvasSize', '(uint32_t width, uint32_t height)'),
     188: ('IOReturn', 'getDotPitch', '(uint32_t *pitch)'),
     214: ('IOReturn', 'supportedFrameInfo',
           '(uint32_t index, uint32_t *count, char *key, uint32_t *mask)'),
@@ -1725,9 +1726,29 @@ void
 	memcpy(self + kDisplayDefaultSurface, &surface, sizeof(surface));
 }
 
-// Selector 53 (setCanvasSize) records a pending canvas and flag in the original class; the work-loop tick calls slot 344
-// when it sees the flag. Runtime Display Zoom changes arrive here: normalize the 3:5 panel geometry, restore VIG0/GOP and
-// leave the old surface state, then publish the new canvas dimensions and default surface.
+// IOMobileFramebufferLegacy slot 187 (user-client selector 53): record the requested canvas, then apply it on the work loop
+// (the original base-class work-loop callback is not registered by our stand-in). applyPendingCanvas retries from
+// vsyncTick if a swap was still in flight.
+int
+@CONCRETE@::setCanvasSize(uint32_t width, uint32_t height)
+{
+	auto self = reinterpret_cast<unsigned char *>(this);
+	memcpy(self + kDisplayPendingWidth, &width, sizeof(width));
+	memcpy(self + kDisplayPendingHeight, &height, sizeof(height));
+	const unsigned char pending = 1;
+	memcpy(self + kDisplayPendingFlag, &pending, 1);
+	IOLog("gta4l legacy display: canvas request selector53 %ux%u\n",
+	    (unsigned)width, (unsigned)height);
+	if (IOWorkLoop *loop = getWorkLoop())
+		loop->runAction([](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+			static_cast<@CONCRETE@ *>(owner)->applyPendingCanvas();
+			return kIOReturnSuccess;
+		}, this);
+	return 0;
+}
+
+// Selector 53's pending canvas (normalized to the 3:5 panel): restore VIG0/GOP and leave the old surface state, then
+// publish the new canvas dimensions and default surface. Called from the slot 187 work-loop action and vsyncTick.
 void
 @CONCRETE@::applyPendingCanvas()
 {
@@ -2010,6 +2031,10 @@ void
 @CONCRETE@::vsyncTick()
 {
 	vsyncArmed = false;
+	auto self = reinterpret_cast<unsigned char *>(this);
+	unsigned char pending = 0;
+	memcpy(&pending, self + kDisplayPendingFlag, 1);
+	if (pending == 1) applyPendingCanvas();
 	if (!vsyncTimer) return;
 	if (!vsyncWanted()) return;
 	const uint64_t now = mach_absolute_time();

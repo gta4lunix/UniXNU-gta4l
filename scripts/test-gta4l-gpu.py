@@ -560,7 +560,11 @@ def check_zoom(scratch):
     assert 'canvasWidth = 720;' in display and 'canvasHeight = 1200;' in display
     assert 'IOLog("gta4l legacy display: gta4l-zoom=%u unsupported; native canvas %ux%u\\n"' in display
     assert "344: ('void', 'applyPendingCanvas', '()')" in display
+    assert "187: ('int', 'setCanvasSize', '(uint32_t width, uint32_t height)')" in display
+    assert 'setCanvasSize(uint32_t width, uint32_t height)' in display
     assert 'applyPendingCanvas()' in display and 'gta4l_gpu_flip_canvas_reset();' in display
+    assert 'canvas request selector53 %ux%u' in display
+    assert "memcpy(&pending, self + kDisplayPendingFlag, 1);" in display and 'if (pending == 1) applyPendingCanvas();' in display
     assert 'canvas request %ux%u unsupported; keeping %ux%u' in display
     assert 'kDisplayPendingWidth = 0x19a8' in display
     assert 'kDisplayPendingHeight = 0x19ac' in display
