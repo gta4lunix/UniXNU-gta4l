@@ -562,20 +562,31 @@ def check_zoom(scratch):
     assert "344: ('void', 'applyPendingCanvas', '()')" in display
     assert "187: ('int', 'setCanvasSize', '(uint32_t width, uint32_t height)')" in display
     assert 'setCanvasSize(uint32_t width, uint32_t height)' in display
-    assert 'applyPendingCanvas()' in display and 'gta4l_gpu_flip_canvas_reset();' in display
-    assert 'canvas request selector53 %ux%u' in display
-    assert "memcpy(&pending, self + kDisplayPendingFlag, 1);" in display and 'if (pending == 1) applyPendingCanvas();' in display
-    assert 'canvas request %ux%u unsupported; keeping %ux%u' in display
-    assert 'kDisplayPendingWidth = 0x19a8' in display
-    assert 'kDisplayPendingHeight = 0x19ac' in display
-    assert 'kDisplayPendingFlag = 0x19b6' in display
-    assert 'canvasWidth = newWidth;' in display and 'canvasHeight = newHeight;' in display
-    assert 'gta4l legacy display: canvas %ux%u -> %ux%u' in display
-    assert display.count('if (optFbFlip) gta4l_gpu_flip_to_gop();') >= 3
-    assert 'bool nativePanel = width == physicalWidth && height == physicalHeight;' in display
+    assert 'canvas request selector53 %ux%u (panel %ux%u)' in display
+    assert 'applyPendingCanvas()' in display
+    assert 'gta4lScaledCanvasSwap(sourceWidth, sourceHeight, width, height)' in display
+    assert 'const bool scaledCanvas = !sameCanvas &&' in display
+    assert 'const bool canvasSwap = sameCanvas || scaledCanvas;' in display
+    assert 'const uint32_t canvasW = sourceWidth, canvasH = sourceHeight;' in display
+    assert 'canvas geometry %ux%u -> %ux%u' in display
+    assert 'streamCanvasWidth = canvasW;' in display and 'streamCanvasHeight = canvasH;' in display
+    assert 'if (sameCanvas) {\n\t\tdamageCut = damageRects(request, canvasW, canvasH' in display
+    assert 'if (canvasSwap && optFbGpu && optFlipAsync == 1 && !asyncMemory)' in display
+    assert 'gta4l_gpu_flip_async(memory, sourceStride, wantBack ? backDesc : nullptr, canvasW, canvasH,' in display
+    assert 'if (optFbFlip && optFlipAsync == 1) gta4l_gpu_flip_suspend();' in display
+    assert display.count('if (optFbFlip) gta4l_gpu_flip_to_gop();') >= 2
+    assert 'const bool nativePanel = sourceWidth == physicalWidth && sourceHeight == physicalHeight;' in display
     assert 'const bool tryGpu = sameCanvas && nativePanel && optFbGpu != 0;' in display
     assert 'physicalWidth, physicalHeight, bootMapping->getPhysicalAddress()' in display
-    assert 'gta4l_gpu_present(memory, sourceStride, gpuBackDesc, width, height,\n\t\t    gpuBackDesc ? (uint32_t)backStride : 0u, physicalWidth, physicalHeight,' in display
+    assert 'gta4l_gpu_present(memory, sourceStride, gpuBackDesc, canvasW, canvasH,\n\t\t    gpuBackDesc ? (uint32_t)backStride : 0u, physicalWidth, physicalHeight,' in display
+    assert 'gta4lFrameAudit(sourcePixels, sourceStride, canvasW, canvasH, surface' in display
+    assert 'extern "C" void gta4l_gpu_flip_suspend(void)' in native
+    assert 'present flip suspend frames=%u' in native
+    assert 'f.srcWidth = f.srcHeight = f.targetWidth = f.targetHeight = 0;' in native
+    assert 'void flipSuspendLocked()' in native and 'flipSuspendLocked();' in native
+    assert 'const bool full = !rect || !rect[2];' in display
+    assert 'if (last < first + 0x1000000ull) last = first + 0x1000000ull;' in native
+    assert 'regs[4].val = (1u << 14) | (alpha ? (1u << 10) : 0u);' in native
     assert 'presentLocked(source, stride, back, width, height, backStride, targetWidth, targetHeight, scanoutPhys,' in native
     assert 'int presentLocked(IOMemoryDescriptor *source, uint64_t stride, IOMemoryDescriptor *back, uint32_t width, uint32_t height,\n                  uint32_t backStride, uint32_t targetWidth' in native
     for path in ROOT.glob('configs/*'):
@@ -584,8 +595,8 @@ def check_zoom(scratch):
     assert 'asyncBackStride' in display
     assert 'backWidth == width && backHeight == height' in display
     assert 'uint64_t dstStride = backStride;' in display
-    assert 'gta4lCopyRect(nullptr, 0, sourcePixels, sourceStride, width, height, backRect, false, back, backStride)' in display
-    assert 'gta4lCopyPixelsNcBack(const_cast<void *>(scanout),\n\t\t    bootMapping->getLength(), video.v_rowBytes, sourcePixels,\n\t\t    source->getLength(), sourceStride, width, height, back, backStride)' in display
+    assert 'gta4lCopyRect(nullptr, 0, sourcePixels, sourceStride, canvasW, canvasH, backRect, false, back, backStride)' in display
+    assert 'gta4lCopyPixelsNcBack(const_cast<void *>(scanout),\n\t\t    bootMapping->getLength(), video.v_rowBytes, sourcePixels,\n\t\t    source->getLength(), sourceStride, canvasW, canvasH, back, backStride)' in display
     assert 'uint32_t backStride, uint32_t targetWidth' in native
     assert 'const bool hasBack = back && back != source && !gNoBack;' in native
     assert 'dst ? backStride : uint32_t(stride)' in native
@@ -709,6 +720,16 @@ int main(void) {
         for (uint32_t off = W * 4; off < STRIDE; ++off) CHECK(back[(uint64_t)y * STRIDE + off] == 0x5A);
     }
     for (uint32_t i = 0; i < GUARD; ++i) CHECK(backs[i] == 0x5A && backs[GUARD + STRIDE * H + i] == 0x5A);
+
+    /* A null rectangle copies the whole frame (the scaled-canvas CPU fallback path). */
+    std::vector<uint8_t> fulls(GUARD + STRIDE * H + GUARD, 0x11);
+    uint8_t *full = fulls.data() + GUARD;
+    gta4lCopyRect(nullptr, 0, src, STRIDE, W, H, nullptr, false, full, STRIDE);
+    for (uint32_t y = 0; y < H; ++y) {
+        CHECK(memcmp(full + (uint64_t)y * STRIDE, src + (uint64_t)y * STRIDE, W * 4) == 0);
+        for (uint32_t off = W * 4; off < STRIDE; ++off) CHECK(full[(uint64_t)y * STRIDE + off] == 0x11);
+    }
+    for (uint32_t i = 0; i < GUARD; ++i) CHECK(fulls[i] == 0x11 && fulls[GUARD + STRIDE * H + i] == 0x11);
 
     /* Alternating second buffer and the wide copy path; destination and guard bytes stay untouched outside the rectangle. */
     std::vector<uint8_t> src2s(GUARD + STRIDE * H + GUARD, 0xA5), scan2s(GUARD + PSTRIDE * PH + GUARD, 0xEE),

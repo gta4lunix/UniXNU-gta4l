@@ -2618,16 +2618,23 @@ uint32_t flipFault()
 }
 void flipOff(uint32_t stage);
 bool flipLatch(uint32_t addr, uint32_t stride);
-// Write the saved VIG0 geometry/scaler registers (original = GOP) or the zoom configuration. The writes are staged and only
-// take effect with the CTL FLUSH of the following flipLatch/flipAsyncArm.
+// Write a known full-panel VIG0 state: the GOP/native configuration (scaler disabled, 1:1 1200x2000 geometry and pixel
+// extension) or the zoom configuration. Explicit native values avoid depending on unreadable/reserved boot scaler registers
+// when the pipe returns to the GOP. The writes are staged and take effect with the CTL FLUSH of flipLatch/flipAsyncArm.
 bool flipZoomWrite(bool original)
 {
     Flip &f = gFlip;
-    if (!f.zoomSaved) return false;
+    const bool alpha = (f.origFormat & 0x100u) != 0;
     struct Gta4lVigZoomReg regs[GTA4L_ZOOM_REG_COUNT];
-    gta4l_vig_zoom_build(f.srcWidth, f.srcHeight, f.targetWidth, f.targetHeight, (f.origFormat & 0x100u) != 0, regs);
-    for (uint32_t i = 0; i < GTA4L_ZOOM_REG_COUNT; ++i)
-        flipWr(f.sspp, regs[i].off, original ? f.zoomOrig[i] : regs[i].val);
+    if (original) {
+        gta4l_vig_zoom_build(1200, 2000, 1200, 2000, alpha, regs);
+        regs[4].val = (1u << 14) | (alpha ? (1u << 10) : 0u);   // QSEED disabled (dpu_hw_setup_scaler3 !enable path)
+        for (uint32_t i = 0; i < GTA4L_ZOOM_REG_COUNT; ++i) flipWr(f.sspp, regs[i].off, regs[i].val);
+    } else {
+        if (!f.zoomSaved) return false;
+        gta4l_vig_zoom_build(f.srcWidth, f.srcHeight, f.targetWidth, f.targetHeight, alpha, regs);
+        for (uint32_t i = 0; i < GTA4L_ZOOM_REG_COUNT; ++i) flipWr(f.sspp, regs[i].off, regs[i].val);
+    }
     __asm__ volatile("dsb sy" ::: "memory");
     f.zoomApplied = !original;
     return true;
@@ -2686,6 +2693,17 @@ void flipCanvasResetLocked()
     f.zoomSaved = false;
     f.zoomApplied = false;
     f.zoomLogged = false;
+    f.srcWidth = f.srcHeight = f.targetWidth = f.targetHeight = 0;   // next flip re-prepares VIG0
+}
+// Blank swap (panel off/sleep): point the pipe at the GOP framebuffer for the black blank frame but keep the current
+// VIG0 scaler geometry (the source box fits inside the GOP identity map), so the next nonblank swap with the same canvas
+// only re-arms the surface address/stride instead of rewriting scaler state across a panel power transition.
+void flipSuspendLocked()
+{
+    Flip &f = gFlip;
+    if (!f.ready) return;
+    (void)flipLatch(f.origAddr, f.origStride);
+    f.shown = -1;
 }
 bool flipInit(uint64_t scanoutPhys, uint64_t scanoutBytes, uint32_t srcWidth, uint32_t srcHeight, uint32_t dstWidth,
               uint32_t dstHeight)
@@ -2765,8 +2783,11 @@ bool flipInit(uint64_t scanoutPhys, uint64_t scanoutBytes, uint32_t srcWidth, ui
     // L1: 1 GiB each; the GOP framebuffer's GiB and the windows' GiB point at their L2s.
     flipPage(0)[1] = flipPagePhys(1) | kPteTable;
     flipPage(0)[2] = flipPagePhys(2) | kPteTable;
-    // The GOP framebuffer, identity, 2 MiB blocks (normal non-cacheable, attribute 0).
-    const uint64_t first = scanoutPhys & ~0x1fffffull, last = (scanoutPhys + scanoutBytes + 0x1fffffull) & ~0x1fffffull;
+    // The GOP framebuffer, identity, 2 MiB blocks (normal non-cacheable, attribute 0). Cover at least 16 MiB so a
+    // transient QSEED/pixel-extension prefetch past the 9.6 MiB 1200x2000 frame stays inside the translation.
+    const uint64_t first = scanoutPhys & ~0x1fffffull;
+    uint64_t last = (scanoutPhys + scanoutBytes + 0x1fffffull) & ~0x1fffffull;
+    if (last < first + 0x1000000ull) last = first + 0x1000000ull;
     for (uint64_t a = first; a < last; a += 0x200000ull)
         flipPage(1)[(a >> 21) & 511u] = a | kPteAf | kPteUser | kPteNg | kPteValid;
     // The windows' L3 tables, empty.
@@ -4773,6 +4794,19 @@ extern "C" void gta4l_gpu_flip_canvas_reset(void)
     if (gFlip.ready && flipAsyncDrain() && gFlip.ready) {
         flipCanvasResetLocked();
         GN_LOG("present canvas reset frames=%u", gFlipFrames);
+    }
+    IOLockUnlock(gPresent.lock);
+}
+// The display's blank swap (panel off/sleep): point the pipe at the GOP framebuffer for the blank frame but keep the
+// current VIG0 zoom state and keep the flip path armed, so the first nonblank swap after wake only re-arms the surface
+// address/stride instead of rewriting scaler state across the panel power transition.
+extern "C" void gta4l_gpu_flip_suspend(void)
+{
+    if (!gPresent.lock) return;
+    IOLockLock(gPresent.lock);
+    if (gFlip.ready && flipAsyncDrain() && gFlip.ready) {
+        flipSuspendLocked();
+        GN_LOG("present flip suspend frames=%u", gFlipFrames);
     }
     IOLockUnlock(gPresent.lock);
 }

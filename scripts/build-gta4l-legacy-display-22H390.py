@@ -283,6 +283,7 @@ extern "C" int gta4l_gpu_flip_async(IOMemoryDescriptor *source, uint64_t stride,
 extern "C" void gta4l_gpu_flip_async_superseded(void);
 extern "C" void gta4l_gpu_flip_to_gop(void);
 extern "C" void gta4l_gpu_flip_canvas_reset(void);
+extern "C" void gta4l_gpu_flip_suspend(void);
 // Gta4lGpuNative.cpp: the verify hook's damage check (which 0) and frame audit (1) times in us (`metal flip post` dc=/fa=), and
 // (gta4l-fb-dmg-dbg) a surface's producer-table generation and whether that write still runs (1 when the table knows it).
 extern "C" void gta4l_gpu_flip_verify_cost(uint32_t which, uint32_t us);
@@ -331,6 +332,17 @@ static inline bool gta4lRequestGeometry(const unsigned char *request,
 	*sourceWidth = source[2];
 	*sourceHeight = source[3];
 	return true;
+}
+
+// iPadOS Display Zoom keeps the published display/panel dimensions at 1200x2000 while the compositor
+// renders the zoomed canvas (804x1340 for Balanced/Zoomed) as the swap source. The VIG0 QSEED3 flip
+// path scales the source canvas to the physical panel.
+static inline bool gta4lScaledCanvasSwap(uint32_t sourceWidth, uint32_t sourceHeight,
+    uint32_t width, uint32_t height) {
+	if (width != 1200 || height != 2000) return false;
+	return (sourceWidth == 840 && sourceHeight == 1400) ||
+	       (sourceWidth == 804 && sourceHeight == 1340) ||
+	       (sourceWidth == 720 && sourceHeight == 1200);
 }
 
 // The swap's dirty rectangle (kRequestDirtyRect, clipped to the frame); false when the swap carries none or it misses the frame.
@@ -557,8 +569,9 @@ static inline void gta4lCopyRect(void *destination, uint64_t destinationStride,
     const void *source, uint64_t sourceStride, uint32_t width,
     uint32_t height, const uint32_t rect[4], bool wc, unsigned char *back,
     uint64_t backStride) {
-	const uint32_t x = rect[2] ? rect[0] : 0, y = rect[2] ? rect[1] : 0;
-	const uint32_t w = rect[2] ? rect[2] : width, h = rect[2] ? rect[3] : height;
+	const bool full = !rect || !rect[2];
+	const uint32_t x = full ? 0u : rect[0], y = full ? 0u : rect[1];
+	const uint32_t w = full ? width : rect[2], h = full ? height : rect[3];
 	uintptr_t dst = (uintptr_t)destination, src = (uintptr_t)source;
 	const bool wide = wc && !(dst & 7) && !(destinationStride & 7) &&
 	                  !(src & 7) && !(sourceStride & 7) && !(x & 1);
@@ -731,6 +744,7 @@ class @CONCRETE@ : public @CLASS@ {
   unsigned optValidate = 1, optTransfer = 1, optRetire = 0, optCpuPresent = 1;
   unsigned optFbWc = 1, optFbCached = 1;
   uint32_t physicalWidth = 0, physicalHeight = 0, canvasWidth = 0, canvasHeight = 0;
+  uint32_t streamCanvasWidth = 0, streamCanvasHeight = 0;   // presented swap source geometry
   unsigned optVsyncHz = 60, optVsyncFixed = 1;
   IOTimerEventSource *vsyncTimer = nullptr;
   uint64_t vsyncInterval = 0, vsyncNext = 0;
@@ -1020,6 +1034,8 @@ void
 	asyncCheck = false;
 	OSSafeReleaseNULL(asyncBackDesc);
 	OSSafeReleaseNULL(asyncMemory);
+	streamCanvasWidth = 0;
+	streamCanvasHeight = 0;
 }
 
 static uint32_t gta4lCopyBacks, gta4lCopyBackSkips;
@@ -1726,87 +1742,22 @@ void
 	memcpy(self + kDisplayDefaultSurface, &surface, sizeof(surface));
 }
 
-// IOMobileFramebufferLegacy slot 187 (user-client selector 53): record the requested canvas, then apply it on the work loop
-// (the original base-class work-loop callback is not registered by our stand-in). applyPendingCanvas retries from
-// vsyncTick if a swap was still in flight.
+// IOMobileFramebufferLegacy slot 187 (user-client selector 53): iPadOS changes its Display Zoom canvas
+// (swap source rectangle) and MobileGestalt preferences; the panel/display geometry stays physical so
+// the next compositor restart submits the zoomed source to the panel-sized swap, where VIG0 scales it.
 int
 @CONCRETE@::setCanvasSize(uint32_t width, uint32_t height)
 {
-	auto self = reinterpret_cast<unsigned char *>(this);
-	memcpy(self + kDisplayPendingWidth, &width, sizeof(width));
-	memcpy(self + kDisplayPendingHeight, &height, sizeof(height));
-	const unsigned char pending = 1;
-	memcpy(self + kDisplayPendingFlag, &pending, 1);
-	IOLog("gta4l legacy display: canvas request selector53 %ux%u\n",
-	    (unsigned)width, (unsigned)height);
-	if (IOWorkLoop *loop = getWorkLoop())
-		loop->runAction([](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
-			static_cast<@CONCRETE@ *>(owner)->applyPendingCanvas();
-			return kIOReturnSuccess;
-		}, this);
+	IOLog("gta4l legacy display: canvas request selector53 %ux%u (panel %ux%u)\n",
+	    (unsigned)width, (unsigned)height, (unsigned)physicalWidth,
+	    (unsigned)physicalHeight);
 	return 0;
 }
 
-// Selector 53's pending canvas (normalized to the 3:5 panel): restore VIG0/GOP and leave the old surface state, then
-// publish the new canvas dimensions and default surface. Called from the slot 187 work-loop action and vsyncTick.
+// Kept as an owned slot for the 22H390 vtable; canvas geometry is established by each validated swap.
 void
 @CONCRETE@::applyPendingCanvas()
 {
-	auto self = reinterpret_cast<unsigned char *>(this);
-	unsigned char pending = 0;
-	memcpy(&pending, self + kDisplayPendingFlag, 1);
-	if (pending != 1) return;
-	if (asyncMemory || transferred) return;
-	uint32_t requestWidth = 0, requestHeight = 0;
-	memcpy(&requestWidth, self + kDisplayPendingWidth, sizeof(requestWidth));
-	memcpy(&requestHeight, self + kDisplayPendingHeight, sizeof(requestHeight));
-	uint32_t newWidth = 0, newHeight = 0;
-	if (requestWidth == 1200) {
-		newWidth = 1200; newHeight = 2000;
-	} else if (requestWidth == 804) {
-		newWidth = 804; newHeight = 1340;
-	} else if (requestWidth == 840) {
-		newWidth = 840; newHeight = 1400;
-	} else if (requestWidth == 720) {
-		newWidth = 720; newHeight = 1200;
-	}
-	const uint32_t oldWidth = canvasWidth, oldHeight = canvasHeight;
-	if (!newWidth) {
-		IOLog("gta4l legacy display: canvas request %ux%u unsupported; keeping %ux%u\n",
-		    (unsigned)requestWidth, (unsigned)requestHeight, (unsigned)oldWidth,
-		    (unsigned)oldHeight);
-	} else {
-		if (requestHeight != newHeight)
-			IOLog("gta4l legacy display: canvas request %ux%u -> %ux%u\n",
-			    (unsigned)requestWidth, (unsigned)requestHeight,
-			    (unsigned)newWidth, (unsigned)newHeight);
-		if (newWidth != oldWidth || newHeight != oldHeight) {
-			if (optFbFlip) gta4l_gpu_flip_canvas_reset();
-			releaseSources();
-			for (auto &entry : validated) entry = nullptr;
-			damageResetAll();
-			transferred = false;
-			canvasWidth = newWidth;
-			canvasHeight = newHeight;
-			memcpy(self + kDisplayWidth, &canvasWidth, sizeof(canvasWidth));
-			memcpy(self + kDisplayHeight, &canvasHeight, sizeof(canvasHeight));
-			OSObject *existing = nullptr;
-			memcpy(&existing, self + kDisplayDefaultSurface, sizeof(existing));
-			if (existing) {
-				OSSafeReleaseNULL(existing);
-				memset(self + kDisplayDefaultSurface, 0, sizeof(existing));
-			}
-			create_default_fb_surface();
-			IOLog("gta4l legacy display: canvas %ux%u -> %ux%u\n",
-			    (unsigned)oldWidth, (unsigned)oldHeight, (unsigned)newWidth,
-			    (unsigned)newHeight);
-		}
-	}
-	const uint32_t zero = 0;
-	memcpy(self + kDisplayPendingWidth, &zero, sizeof(zero));
-	memcpy(self + kDisplayPendingHeight, &zero, sizeof(zero));
-	const unsigned char clear = 0;
-	memcpy(self + kDisplayPendingFlag, &clear, 1);
 }
 
 void
@@ -2032,9 +1983,6 @@ void
 {
 	vsyncArmed = false;
 	auto self = reinterpret_cast<unsigned char *>(this);
-	unsigned char pending = 0;
-	memcpy(&pending, self + kDisplayPendingFlag, 1);
-	if (pending == 1) applyPendingCanvas();
 	if (!vsyncTimer) return;
 	if (!vsyncWanted()) return;
 	const uint64_t now = mach_absolute_time();
@@ -2362,7 +2310,9 @@ void
 		                        bootMapping->getLength(),
 		                        bootMapping->getLength())) return;
 		// A blank swap returns the scanning pipe to the GOP framebuffer (and zoom to its original scaler state) before filling it.
-		if (optFbFlip) gta4l_gpu_flip_to_gop();
+		// With asynchronous flips keep the flip pipeline ready so the next nonblank swap after sleep/wake re-arms VIG0.
+		if (optFbFlip && optFlipAsync == 1) gta4l_gpu_flip_suspend();
+		else if (optFbFlip) gta4l_gpu_flip_to_gop();
 		volatile void *destination =
 		    reinterpret_cast<volatile void *>(
 		        bootMapping->getVirtualAddress());
@@ -2392,8 +2342,15 @@ void
 	uint32_t sourceWidth = 0, sourceHeight = 0;
 	if (!gta4lRequestGeometry(bytes, width, height, &sourceWidth,
 	                          &sourceHeight)) return;
-	bool sameCanvas = sourceWidth == width && sourceHeight == height;
-	bool nativePanel = width == physicalWidth && height == physicalHeight;
+	const bool sameCanvas = sourceWidth == width && sourceHeight == height;
+	// Boot-saved Display Zoom arrives as a zoomed source rectangle (e.g. 804x1340) scaled to the
+	// panel-sized swap destination (1200x2000); route it through the same VIG0 QSEED3 flip path as
+	// a boot-argument zoom canvas, with copy-back/damage/audit in source-canvas coordinates.
+	const bool scaledCanvas = !sameCanvas &&
+	    gta4lScaledCanvasSwap(sourceWidth, sourceHeight, width, height);
+	const bool canvasSwap = sameCanvas || scaledCanvas;
+	const bool nativePanel = sourceWidth == physicalWidth && sourceHeight == physicalHeight;
+	const uint32_t canvasW = sourceWidth, canvasH = sourceHeight;
 	uint64_t sourceStride = native_legacy_surface_stride(surface);
 	uint64_t allocation = native_legacy_surface_allocation(surface);
 	if (!memory || !memory->metaCast("IOMemoryDescriptor") ||
@@ -2410,12 +2367,31 @@ void
 	    !gta4lSurfaceBounds(physicalWidth, physicalHeight, video.v_rowBytes,
 	                        bootMapping->getLength(),
 	                        bootMapping->getLength())) return;
+	if (streamCanvasWidth != canvasW || streamCanvasHeight != canvasH) {
+		if (streamCanvasWidth)
+			IOLog("gta4l legacy display: canvas geometry %ux%u -> %ux%u\n",
+			    (unsigned)streamCanvasWidth, (unsigned)streamCanvasHeight,
+			    (unsigned)canvasW, (unsigned)canvasH);
+		releaseSources();
+		damageResetAll();
+		streamCanvasWidth = canvasW;
+		streamCanvasHeight = canvasH;
+	}
 	// gta4l-fb-damage: the copy rectangles of this swap (whole frame unless both swaps carry a rectangle and follow each other).
 	uint32_t backRect[4] = {}, scanRect[4] = {};
 	bool damageZeroSkip = false;
-	const bool backEligible = copyBackWanted(memory, width, height);
-	bool damageCut = sameCanvas && damageRects(request, width, height, backRect, scanRect,
-	    backEligible ? backDesc : nullptr, &damageZeroSkip);
+	const bool backEligible = copyBackWanted(memory, canvasW, canvasH);
+	bool damageCut = false;
+	if (sameCanvas) {
+		damageCut = damageRects(request, canvasW, canvasH, backRect, scanRect,
+		    backEligible ? backDesc : nullptr, &damageZeroSkip);
+	} else if (scaledCanvas) {
+		// Full source-sized copy-back until the dirty-rectangle coordinate space is verified for scaled swaps.
+		damageNowSeq = 0;
+		damageNowValid = damageNowChained = false;
+		for (unsigned i = 0; i < 4; ++i) damageNow[i] = 0;
+		damageZeroSkip = false;
+	}
 	// gta4l-fb-damage-check=1: the check compares outside checkRect (the copy-back's rectangle). gta4l-fb-dmg-dbg=2 (control
 	// arm): the whole frame is copied back and scanned out, while the check still compares outside the rectangle the history
 	// chose, or everywhere for a swap it would not have copied back at all.
@@ -2437,7 +2413,7 @@ void
 	// for neither. The swap stays current until asyncFlipDone reports the surface on screen and the copy-back into the previous
 	// swap's surface submitted, and then retires under this work loop (finishAsyncFlip). A swap it refuses takes the paths
 	// below. The state is set before the call, which may complete on the flip worker before it returns.
-	if (sameCanvas && optFbGpu && optFlipAsync == 1 && !asyncMemory) {
+	if (canvasSwap && optFbGpu && optFlipAsync == 1 && !asyncMemory) {
 		const bool wantBack = !damageZeroSkip && backEligible;
 		const bool wantVerify = (checkOn && wantBack) || gta4lAuditActive(optFrameAudit, gta4lAuditFrames);
 		memory->retain();
@@ -2451,8 +2427,8 @@ void
 		asyncRequest = request;
 		asyncSurface = surface;
 		asyncStride = sourceStride;
-		asyncWidth = width;
-		asyncHeight = height;
+		asyncWidth = canvasW;
+		asyncHeight = canvasH;
 		asyncBackStride = (wantBack && backDesc) ? (uint32_t)backStride : 0u;
 		asyncBack = wantBack;
 		asyncDamageCut = damageCut;
@@ -2460,7 +2436,7 @@ void
 		asyncCheck = checkOn && wantBack;
 		for (unsigned i = 0; i < 4; ++i) asyncBackRect[i] = checkRect[i];
 		transferred = true;
-		if (gta4l_gpu_flip_async(memory, sourceStride, wantBack ? backDesc : nullptr, width, height,
+		if (gta4l_gpu_flip_async(memory, sourceStride, wantBack ? backDesc : nullptr, canvasW, canvasH,
 		    asyncBackStride, physicalWidth, physicalHeight, bootMapping->getPhysicalAddress(), bootMapping->getLength(),
 		    (uint32_t)video.v_rowBytes, &@CONCRETE@::asyncFlipDone, this,
 		    wantVerify ? &@CONCRETE@::asyncFlipVerify : nullptr, wantVerify ? this : nullptr) == 1) return;
@@ -2503,59 +2479,59 @@ void
 		FlushPoC_DcacheRegion((uintptr_t)sourcePixels,
 		                      (size_t)flushBytes);
 	const uint64_t costT2 = mach_absolute_time();
-	if (checkOn && copyBackWanted(memory, width, height))
-		damageCheckRun(sourcePixels, copyBackTarget(memory, width, height), memory, backDesc, sourceStride, backStride, width,
-		    height, checkRect, true);
+	if (checkOn && copyBackWanted(memory, canvasW, canvasH))
+		damageCheckRun(sourcePixels, copyBackTarget(memory, canvasW, canvasH), memory, backDesc, sourceStride, backStride, canvasW,
+		    canvasH, checkRect, true);
 	bool gpuPresented = false, gpuBack = false;
 	if (tryGpu) {
-		IOMemoryDescriptor *gpuBackDesc = (!damageZeroSkip && copyBackWanted(memory, width, height)) ? backDesc : nullptr;
-		gpuPresented = gta4l_gpu_present(memory, sourceStride, gpuBackDesc, width, height,
+		IOMemoryDescriptor *gpuBackDesc = (!damageZeroSkip && copyBackWanted(memory, canvasW, canvasH)) ? backDesc : nullptr;
+		gpuPresented = gta4l_gpu_present(memory, sourceStride, gpuBackDesc, canvasW, canvasH,
 		    gpuBackDesc ? (uint32_t)backStride : 0u, physicalWidth, physicalHeight,
 		    bootMapping->getPhysicalAddress(), bootMapping->getLength(), (uint32_t)video.v_rowBytes) == 1;
 		gpuBack = gpuPresented && gpuBackDesc;
 		if (gpuPresented) {
 			++gta4lCostGpu;
 			if (gta4lGpuPresented++ == 0)
-				IOLog("gta4l legacy display: first frame presented by the gpu %ux%u back=%u\n", (unsigned)width,
-				    (unsigned)height, gpuBack ? 1 : 0);
+				IOLog("gta4l legacy display: first frame presented by the gpu %ux%u back=%u\n", (unsigned)canvasW,
+				    (unsigned)canvasH, gpuBack ? 1 : 0);
 		} else {
 			++gta4lCostFallback;
 			if (!sourceOwned)
 				FlushPoC_DcacheRegion((uintptr_t)sourcePixels, (size_t)flushBytes);
 		}
 	}
-	unsigned char *back = (sameCanvas && !gpuPresented && !damageZeroSkip) ? copyBackTarget(memory, width, height) : nullptr;
+	unsigned char *back = (canvasSwap && !gpuPresented && !damageZeroSkip) ? copyBackTarget(memory, canvasW, canvasH) : nullptr;
 	bool copied;
 	if (gpuPresented) {
 		copied = true;
 	} else if (sameCanvas && nativePanel && damageCut) {
 		copied = gta4lCopyLayout(scanout, bootMapping->getLength(), video.v_rowBytes, sourcePixels, source->getLength(),
-		    sourceStride, width, height);
+		    sourceStride, canvasW, canvasH);
 		if (copied) {
-			gta4lCopyRect(const_cast<void *>(scanout), video.v_rowBytes, sourcePixels, sourceStride, width, height, scanRect,
+			gta4lCopyRect(const_cast<void *>(scanout), video.v_rowBytes, sourcePixels, sourceStride, canvasW, canvasH, scanRect,
 			    optFbWc == 1, nullptr, 0);
 			if (back)
-				gta4lCopyRect(nullptr, 0, sourcePixels, sourceStride, width, height, backRect, false, back, backStride);
+				gta4lCopyRect(nullptr, 0, sourcePixels, sourceStride, canvasW, canvasH, backRect, false, back, backStride);
 		}
 	} else if (sameCanvas && nativePanel && back && optFbWc == 1) {
 		copied = gta4lCopyPixelsNcBack(const_cast<void *>(scanout),
 		    bootMapping->getLength(), video.v_rowBytes, sourcePixels,
-		    source->getLength(), sourceStride, width, height, back, backStride);
+		    source->getLength(), sourceStride, canvasW, canvasH, back, backStride);
 	} else if (sameCanvas && nativePanel) {
 		if (back) {
-			for (uint32_t y = 0; y < height; ++y)
+			for (uint32_t y = 0; y < canvasH; ++y)
 				memcpy(back + (uint64_t)y * backStride,
 				    reinterpret_cast<const unsigned char *>(sourcePixels) + (uint64_t)y * sourceStride,
-				    (size_t)width * 4);
+				    (size_t)canvasW * 4);
 		}
 		copied = optFbWc == 1
 		    ? gta4lCopyPixelsNc(const_cast<void *>(scanout),
 		        bootMapping->getLength(), video.v_rowBytes, sourcePixels,
-		        source->getLength(), sourceStride, width, height)
+		        source->getLength(), sourceStride, canvasW, canvasH)
 		    : gta4lCopyPixels(scanout, bootMapping->getLength(),
 		        video.v_rowBytes, sourcePixels, source->getLength(),
-		        sourceStride, width, height);
-	} else if (sameCanvas) {
+		        sourceStride, canvasW, canvasH);
+	} else if (canvasSwap) {
 		if (optFbFlip) gta4l_gpu_flip_to_gop();
 		copied = gta4lCopyScaled(const_cast<void *>(scanout),
 		    bootMapping->getLength(), video.v_rowBytes, sourcePixels,
@@ -2563,9 +2539,9 @@ void
 		    physicalWidth, physicalHeight);
 		if (copied && back) {
 			if (damageCut)
-				gta4lCopyRect(nullptr, 0, sourcePixels, sourceStride, width, height, backRect, false, back, backStride);
+				gta4lCopyRect(nullptr, 0, sourcePixels, sourceStride, canvasW, canvasH, backRect, false, back, backStride);
 			else
-				gta4lCopyRect(nullptr, 0, sourcePixels, sourceStride, width, height, nullptr, false, back, backStride);
+				gta4lCopyRect(nullptr, 0, sourcePixels, sourceStride, canvasW, canvasH, nullptr, false, back, backStride);
 		}
 	} else {
 		copied = gta4lCopyScaled(const_cast<void *>(scanout),
@@ -2580,12 +2556,12 @@ void
 	__asm__ volatile("dsb sy" ::: "memory");
 	const uint64_t costT3 = mach_absolute_time();
 	uint64_t costT4 = costT3, costT5 = costT3;
-	if (sameCanvas) {
+	if (canvasSwap) {
 		IOMemoryDescriptor *copiedBackDesc = (gpuBack || back) ? backDesc : nullptr;
 		if (copiedBackDesc) copiedBackDesc->retain();
-		gta4lFrameAudit(sourcePixels, sourceStride, width, height, surface, gpuPresented && !sourceOwned);
+		gta4lFrameAudit(sourcePixels, sourceStride, canvasW, canvasH, surface, gpuPresented && !sourceOwned);
 		costT4 = mach_absolute_time();
-		copyBackFinish(memory, back, sourceStride, width, height, gpuBack, damageCut ? backRect : nullptr, damageZeroSkip);
+		copyBackFinish(memory, back, sourceStride, canvasW, canvasH, gpuBack, damageCut ? backRect : nullptr, damageZeroSkip);
 		costT5 = mach_absolute_time();
 		damageCommit(!optFbFlip || !gpuPresented, memory, copiedBackDesc, false);
 		OSSafeReleaseNULL(copiedBackDesc);

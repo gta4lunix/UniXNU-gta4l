@@ -397,9 +397,9 @@ text_fixups = [
 ]
 # The probe rebases by entry PC and finds the 22H390 SCTLR sequence; the
 # panic screen draws through the kernel vinfo and uses the larger zero cave
-# after the entry padding. The cave moves when an xnu patch changes the kernel
-# text before it (the AMP/Edge patches moved it by 0x7000 from
-# 0xfffffff0074ce04c); its 0xfb5-byte zero run is unchanged.
+# after the entry padding. The cave moves when an xnu patch or board archive
+# changes the kernel text before it (the swap-path fixes moved it back from
+# 0xfffffff0074d504c); its 0xfb5-byte zero run is unchanged.
 panic_screen = true
 entry_probe_panic_cave = "0xfffffff0074d904c"
 entry_probe_no_bars = true
