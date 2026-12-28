@@ -399,8 +399,8 @@ def check_docs():
     assert 'Gta4lGpuProbe.c' in audit and 'test-gta4l-gpu.py' in audit
     assert '0x55615000' in audit
     assert 'gta4l-fb-cs=1' in boot
-    assert re.search(r'^\| `gta4l-zoom=70` \|', boot, flags=re.M), \
-        'boot-arguments.md documents gta4l-zoom=70'
+    assert re.search(r'^\| `gta4l-zoom=70` / `gta4l-zoom=67` / `gta4l-zoom=60` \|', boot, flags=re.M), \
+        'boot-arguments.md documents gta4l-zoom=70/67/60'
 
 
 ADAPTER_STUBS = {
@@ -554,9 +554,19 @@ def check_zoom(scratch):
     assert 'PE_parse_boot_argn("gta4l-zoom", &zoom' in display
     assert 'zoom == 70 && physicalWidth == 1200 && physicalHeight == 2000' in display
     assert 'zoom == 67 && physicalWidth == 1200 && physicalHeight == 2000' in display
+    assert 'zoom == 60 && physicalWidth == 1200 && physicalHeight == 2000' in display
     assert 'canvasWidth = 840;' in display and 'canvasHeight = 1400;' in display
     assert 'canvasWidth = 804;' in display and 'canvasHeight = 1340;' in display
+    assert 'canvasWidth = 720;' in display and 'canvasHeight = 1200;' in display
     assert 'IOLog("gta4l legacy display: gta4l-zoom=%u unsupported; native canvas %ux%u\\n"' in display
+    assert "344: ('void', 'applyPendingCanvas', '()')" in display
+    assert 'applyPendingCanvas()' in display and 'gta4l_gpu_flip_canvas_reset();' in display
+    assert 'canvas request %ux%u unsupported; keeping %ux%u' in display
+    assert 'kDisplayPendingWidth = 0x19a8' in display
+    assert 'kDisplayPendingHeight = 0x19ac' in display
+    assert 'kDisplayPendingFlag = 0x19b6' in display
+    assert 'canvasWidth = newWidth;' in display and 'canvasHeight = newHeight;' in display
+    assert 'gta4l legacy display: canvas %ux%u -> %ux%u' in display
     assert display.count('if (optFbFlip) gta4l_gpu_flip_to_gop();') >= 3
     assert 'bool nativePanel = width == physicalWidth && height == physicalHeight;' in display
     assert 'const bool tryGpu = sameCanvas && nativePanel && optFbGpu != 0;' in display
@@ -578,6 +588,9 @@ def check_zoom(scratch):
     assert 'a.backNeedBytes = dst ? needBack : 0;' in native
     assert 'presentWcMap(a.dst, a.backNeedBytes)' in native
     assert 'bool flipZoomWrite(bool original)' in native and 'void flipZoomRestore()' in native
+    assert 'bool flipZoomPrepare(uint32_t srcWidth' in native
+    assert 'void flipCanvasResetLocked()' in native
+    assert 'extern "C" void gta4l_gpu_flip_canvas_reset(void)' in native
     assert 'if (!f.zoom) return true;' in native
     assert 'f.zoomOrig[i] = flipRd(f.sspp, regs[i].off);' in native
     off = native[native.index('void flipOff(uint32_t stage)\n{'):]
@@ -585,7 +598,8 @@ def check_zoom(scratch):
     assert off.index('flipZoomRestore();') < off.index('flipLatch(f.origAddr'), 'restore before GOP latch'
     init = native[native.index('bool flipInit('):]
     init = init[:init.index('\n}\n')]
-    assert 'if (f.zoom) {' in init and 'gPipe.which != 1' in init
+    assert 'flipZoomPrepare(' in init and 'gPipe.which != 1' in init
+    assert 'unsupported scale change' in init
     apply = native[native.index('bool flipZoomApply()'):]
     apply = apply[:apply.index('\n}\n')]
     assert 'if (!f.zoom) return true;' in apply and 'flipZoomWrite(false)' in apply

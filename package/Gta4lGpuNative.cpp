@@ -2617,6 +2617,7 @@ uint32_t flipFault()
     return fsr;
 }
 void flipOff(uint32_t stage);
+bool flipLatch(uint32_t addr, uint32_t stride);
 // Write the saved VIG0 geometry/scaler registers (original = GOP) or the zoom configuration. The writes are staged and only
 // take effect with the CTL FLUSH of the following flipLatch/flipAsyncArm.
 bool flipZoomWrite(bool original)
@@ -2653,17 +2654,62 @@ void flipZoomRestore()
     Flip &f = gFlip;
     if (f.zoomSaved && f.zoomApplied) (void)flipZoomWrite(true);
 }
+// Save the original VIG0 registers and mark the scale this flip will present. The caller already restored the original
+// zoom registers when changing scale, so the saved bank is the GOP/native state.
+bool flipZoomPrepare(uint32_t srcWidth, uint32_t srcHeight, uint32_t dstWidth, uint32_t dstHeight)
+{
+    Flip &f = gFlip;
+    f.zoomSaved = false;
+    f.zoomApplied = false;
+    f.zoomLogged = false;
+    f.zoom = srcWidth != dstWidth || srcHeight != dstHeight;
+    if (!f.zoom) return true;
+    if (gPipe.which != 1) return false;
+    struct Gta4lVigZoomReg regs[GTA4L_ZOOM_REG_COUNT];
+    gta4l_vig_zoom_build(srcWidth, srcHeight, dstWidth, dstHeight, (f.origFormat & 0x100u) != 0, regs);
+    for (uint32_t i = 0; i < GTA4L_ZOOM_REG_COUNT; ++i) f.zoomOrig[i] = flipRd(f.sspp, regs[i].off);
+    f.zoomSaved = true;
+    return true;
+}
+// Runtime Display Zoom canvas change: restore the previous zoom state and show the GOP framebuffer until the next flip
+// reconfigures VIG0 for the new canvas. Keeps the flip path ready (unlike flipOff, which permanently disables it).
+void flipCanvasResetLocked()
+{
+    Flip &f = gFlip;
+    if (!f.ready) return;
+    const bool restoreZoom = f.zoomSaved && f.zoomApplied;
+    const bool latchGop = f.shown >= 0 || restoreZoom;
+    if (restoreZoom) (void)flipZoomWrite(true);
+    if (latchGop) (void)flipLatch(f.origAddr, f.origStride);
+    f.shown = -1;
+    f.zoom = false;
+    f.zoomSaved = false;
+    f.zoomApplied = false;
+    f.zoomLogged = false;
+}
 bool flipInit(uint64_t scanoutPhys, uint64_t scanoutBytes, uint32_t srcWidth, uint32_t srcHeight, uint32_t dstWidth,
               uint32_t dstHeight)
 {
     Flip &f = gFlip;
     if (f.tried) {
-        if (f.ready && (f.srcWidth != srcWidth || f.srcHeight != srcHeight || f.targetWidth != dstWidth ||
-                        f.targetHeight != dstHeight)) {
-            GN_LOG("present flip off: scale changed %ux%u->%ux%u", srcWidth, srcHeight, dstWidth, dstHeight);
+        if (!f.ready) return false;
+        if (f.srcWidth == srcWidth && f.srcHeight == srcHeight && f.targetWidth == dstWidth &&
+            f.targetHeight == dstHeight) return true;
+        if (!gta4l_zoom_scale_supported(srcWidth, srcHeight, dstWidth, dstHeight)) {
+            GN_LOG("present flip off: unsupported scale change %ux%u->%ux%u", srcWidth, srcHeight, dstWidth, dstHeight);
             return false;
         }
-        return f.ready;
+        if (f.shown >= 0 || (f.zoomSaved && f.zoomApplied)) flipCanvasResetLocked();
+        if (!flipZoomPrepare(srcWidth, srcHeight, dstWidth, dstHeight)) {
+            GN_LOG("present flip off: zoom needs VIG0 (%u)", gPipe.which);
+            return false;
+        }
+        f.srcWidth = srcWidth;
+        f.srcHeight = srcHeight;
+        f.targetWidth = dstWidth;
+        f.targetHeight = dstHeight;
+        GN_LOG("present flip scale %ux%u->%ux%u zoom=%u", srcWidth, srcHeight, dstWidth, dstHeight, f.zoom ? 1u : 0u);
+        return true;
     }
     f.tried = true;
     f.shown = -1;
@@ -2752,16 +2798,9 @@ bool flipInit(uint64_t scanoutPhys, uint64_t scanoutBytes, uint32_t srcWidth, ui
     f.srcHeight = srcHeight;
     f.targetWidth = dstWidth;
     f.targetHeight = dstHeight;
-    f.zoom = srcWidth != dstWidth || srcHeight != dstHeight;
-    if (f.zoom) {
-        if (gPipe.which != 1) {
-            GN_LOG("present flip off: zoom needs VIG0 (%u)", gPipe.which);
-            return false;
-        }
-        struct Gta4lVigZoomReg regs[GTA4L_ZOOM_REG_COUNT];
-        gta4l_vig_zoom_build(srcWidth, srcHeight, dstWidth, dstHeight, (f.origFormat & 0x100u) != 0, regs);
-        for (uint32_t i = 0; i < GTA4L_ZOOM_REG_COUNT; ++i) f.zoomOrig[i] = flipRd(f.sspp, regs[i].off);
-        f.zoomSaved = true;
+    if (!flipZoomPrepare(srcWidth, srcHeight, dstWidth, dstHeight)) {
+        GN_LOG("present flip off: zoom needs VIG0 (%u)", gPipe.which);
+        return false;
     }
     f.flushBits = (gPipe.which == 1 ? 1u << 0 : 1u << 11) | (1u << 6) | (1u << 17);
     // Translation on: M, TRE, AFE, CFRE; no CFIE, CFCFG 0.
@@ -4723,6 +4762,18 @@ extern "C" void gta4l_gpu_flip_to_gop(void)
     if (!gPresent.lock) return;
     IOLockLock(gPresent.lock);
     if (gFlip.ready && flipAsyncDrain() && gFlip.ready) flipOff(6);
+    IOLockUnlock(gPresent.lock);
+}
+// The display's runtime canvas change (Display Zoom selector): restore the old zoom state and release the scanning pipe to
+// the GOP framebuffer while leaving the flip path enabled for the new canvas scale.
+extern "C" void gta4l_gpu_flip_canvas_reset(void)
+{
+    if (!gPresent.lock) return;
+    IOLockLock(gPresent.lock);
+    if (gFlip.ready && flipAsyncDrain() && gFlip.ready) {
+        flipCanvasResetLocked();
+        GN_LOG("present canvas reset frames=%u", gFlipFrames);
+    }
     IOLockUnlock(gPresent.lock);
 }
 // The display's verify hook: the time (us) its damage check (which 0) or frame audit (1) took, for `metal flip post` dc=/fa=.

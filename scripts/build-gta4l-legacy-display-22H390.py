@@ -100,6 +100,7 @@ OWNED = {
     307: ('void', 'create_default_fb_surface', '()'),
     309: ('bool', 'getRefreshAttributes', '(uint64_t *words, bool fixed)'),
     332: ('bool', 'isDisplayPowered', '()'),
+    344: ('void', 'applyPendingCanvas', '()'),
     347: ('IOReturn', 'collectCompletionReports',
           '(uint32_t swapID, void *output, uint32_t *count, uint32_t flags)'),
     355: ('bool', 'cancelSwapsAfterTimeout', '()'),
@@ -228,6 +229,10 @@ static constexpr uint32_t kDisplayFixedRefresh = @DISPLAY_FIXED_REFRESH@;
 static constexpr uint32_t kDisplayRequested = @DISPLAY_REQUESTED@;
 static constexpr uint32_t kDisplayPowered = @DISPLAY_POWERED@;
 static constexpr uint32_t kDisplayReady = @DISPLAY_READY@;
+// IOMobileFramebufferLegacy selector 53 stores a requested canvas here and sets the flag; slot 344 applies it.
+static constexpr uint32_t kDisplayPendingWidth = 0x19a8;
+static constexpr uint32_t kDisplayPendingHeight = 0x19ac;
+static constexpr uint32_t kDisplayPendingFlag = 0x19b6;
 static unsigned gta4lSwapAccepted, gta4lSwapRejected, gta4lSwapCopied, gta4lSwapRetired;
 static unsigned gta4lSwapRejectLogs;
 
@@ -276,6 +281,7 @@ extern "C" int gta4l_gpu_flip_async(IOMemoryDescriptor *source, uint64_t stride,
     void (*verify)(void *, const void *, const void *), void *verifyCtx);
 extern "C" void gta4l_gpu_flip_async_superseded(void);
 extern "C" void gta4l_gpu_flip_to_gop(void);
+extern "C" void gta4l_gpu_flip_canvas_reset(void);
 // Gta4lGpuNative.cpp: the verify hook's damage check (which 0) and frame audit (1) times in us (`metal flip post` dc=/fa=), and
 // (gta4l-fb-dmg-dbg) a surface's producer-table generation and whether that write still runs (1 when the table knows it).
 extern "C" void gta4l_gpu_flip_verify_cost(uint32_t which, uint32_t us);
@@ -1719,6 +1725,69 @@ void
 	memcpy(self + kDisplayDefaultSurface, &surface, sizeof(surface));
 }
 
+// Selector 53 (setCanvasSize) records a pending canvas and flag in the original class; the work-loop tick calls slot 344
+// when it sees the flag. Runtime Display Zoom changes arrive here: normalize the 3:5 panel geometry, restore VIG0/GOP and
+// leave the old surface state, then publish the new canvas dimensions and default surface.
+void
+@CONCRETE@::applyPendingCanvas()
+{
+	auto self = reinterpret_cast<unsigned char *>(this);
+	unsigned char pending = 0;
+	memcpy(&pending, self + kDisplayPendingFlag, 1);
+	if (pending != 1) return;
+	if (asyncMemory || transferred) return;
+	uint32_t requestWidth = 0, requestHeight = 0;
+	memcpy(&requestWidth, self + kDisplayPendingWidth, sizeof(requestWidth));
+	memcpy(&requestHeight, self + kDisplayPendingHeight, sizeof(requestHeight));
+	uint32_t newWidth = 0, newHeight = 0;
+	if (requestWidth == 1200) {
+		newWidth = 1200; newHeight = 2000;
+	} else if (requestWidth == 804) {
+		newWidth = 804; newHeight = 1340;
+	} else if (requestWidth == 840) {
+		newWidth = 840; newHeight = 1400;
+	} else if (requestWidth == 720) {
+		newWidth = 720; newHeight = 1200;
+	}
+	const uint32_t oldWidth = canvasWidth, oldHeight = canvasHeight;
+	if (!newWidth) {
+		IOLog("gta4l legacy display: canvas request %ux%u unsupported; keeping %ux%u\n",
+		    (unsigned)requestWidth, (unsigned)requestHeight, (unsigned)oldWidth,
+		    (unsigned)oldHeight);
+	} else {
+		if (requestHeight != newHeight)
+			IOLog("gta4l legacy display: canvas request %ux%u -> %ux%u\n",
+			    (unsigned)requestWidth, (unsigned)requestHeight,
+			    (unsigned)newWidth, (unsigned)newHeight);
+		if (newWidth != oldWidth || newHeight != oldHeight) {
+			if (optFbFlip) gta4l_gpu_flip_canvas_reset();
+			releaseSources();
+			for (auto &entry : validated) entry = nullptr;
+			damageResetAll();
+			transferred = false;
+			canvasWidth = newWidth;
+			canvasHeight = newHeight;
+			memcpy(self + kDisplayWidth, &canvasWidth, sizeof(canvasWidth));
+			memcpy(self + kDisplayHeight, &canvasHeight, sizeof(canvasHeight));
+			OSObject *existing = nullptr;
+			memcpy(&existing, self + kDisplayDefaultSurface, sizeof(existing));
+			if (existing) {
+				OSSafeReleaseNULL(existing);
+				memset(self + kDisplayDefaultSurface, 0, sizeof(existing));
+			}
+			create_default_fb_surface();
+			IOLog("gta4l legacy display: canvas %ux%u -> %ux%u\n",
+			    (unsigned)oldWidth, (unsigned)oldHeight, (unsigned)newWidth,
+			    (unsigned)newHeight);
+		}
+	}
+	const uint32_t zero = 0;
+	memcpy(self + kDisplayPendingWidth, &zero, sizeof(zero));
+	memcpy(self + kDisplayPendingHeight, &zero, sizeof(zero));
+	const unsigned char clear = 0;
+	memcpy(self + kDisplayPendingFlag, &clear, 1);
+}
+
 void
 @CONCRETE@::announcePoweredByFirmware()
 {
@@ -2075,6 +2144,9 @@ bool
 			} else if (zoom == 67 && physicalWidth == 1200 && physicalHeight == 2000) {
 				canvasWidth = 804;
 				canvasHeight = 1340;
+			} else if (zoom == 60 && physicalWidth == 1200 && physicalHeight == 2000) {
+				canvasWidth = 720;
+				canvasHeight = 1200;
 			} else if (zoom != 100) {
 				IOLog("gta4l legacy display: gta4l-zoom=%u unsupported; native canvas %ux%u\n",
 				    zoom, (unsigned)physicalWidth, (unsigned)physicalHeight);
