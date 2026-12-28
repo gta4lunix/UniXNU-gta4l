@@ -3665,3 +3665,63 @@ python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu204fixctl/log.log" --te
 **Gate decision.** The compute copyback is functionally sound on this pair: 7,025 compute jobs completed, fallback counters stayed on geometry (`why=3`), no fault or recovery occurred, and bounded frame auditing stayed clean. It is rejected on the promotion gates. The workload-weighted GPU saving is only −0.980 ms/interval in loops 8-21 and −1.094 ms/interval in 8-29 (0.404-0.444 ms per copy-back job), below the required ≥2 ms. The median-of-loop swipe rate gained +0.929/+1.039 FPS, below the required ≥1.5 FPS; pooled FPS was −0.429/−0.034 and fixed-gesture-weight FPS was −0.352/+0.039, so the gain does not survive gesture normalization or the extended window. Input p95 regressed by +3.1/+4.5 ms, while first response improved and the final commit wall was lower; missed refreshes rose slightly (+15/+12). Keep `gta4l-fb-cs=1` default off with no rendering-default change. 60 FPS remains unresolved even with copy-back at this cost. Next: qualify the A610 UBWC mixed-compute constraint on the host (the frontend pre-scan currently rejects UBWC layout resources in compute batches while shader-readable private render targets can be compute-sampled), then test the opt-in `gta4l-gpu-mhz=950 gta4l-nm-ubwc=1` stack on the best validated baseline.
 
 **UBWC mixed-compute host qualification.** The A610 compute pre-scan now accepts `NM_LAYOUT_UBWC_4` resources only while `nm_a610_ubwc1_enabled()` is set (patch `62775a3b`), keeping the refusal when UBWC1 is off. A610 UBWC 1.0 private render targets exclude `ShaderWrite` (`nm_v2_a610_ubwc_private_rt`), so they cannot be storage images, while sampled bindless descriptors already carry `FLAG` and `TILE_ALL` (the Mesa-derived descriptor goldens in `test_a610_ubwc1_layout_and_descriptors`); compute sampling of a shader-readable private render target therefore no longer refuses an otherwise valid compute-containing batch. `pm4_a740_test` now asserts the `a610_cs_res` refusal (`ci=3`, layout op) with UBWC1 disabled and successful single-segment `NM_IB_SEG_CONTAINS_COMPUTE` emission with UBWC1 enabled (clang++ ASan/UBSan clean); the pinned NativeMetal patch applies cleanly to `7b8620c`. Hardware validation of this change is paired with the opt-in `gta4l-gpu-mhz=950 gta4l-nm-ubwc=1` stack below.
+
+#### gpu205, opt-in 950 MHz + UBWC stack [S][H]
+
+The gpu205 pair tested `gta4l-gpu-mhz=950 gta4l-nm-ubwc=1` on the gpu204 control command line, with `gta4l-nm-pt2=1` removed from both arms to fit the boot-line budget (test configured 721 B, worst-case panel/default 1,015 B, headroom 7 B; control 687/981 B, headroom 41 B). Kernel input `36d266ae`/patched `6ac4f14e`; NativeMetal patch `62775a3b` built in CI on macos-15-intel (the macos-26 matrix job was cancelled) and packaged as bundle CDHash `07e9e29d`, addon `968343dd`, trust `c6c2e459` after receipt check; the host qualification above covers the UBWC compute pre-scan change. Both images passed all 18 preflight gates; BOOT-only flash readback and protected/EFS/vroot checks matched (test BOOT `57731883`, payload `b271ce9e`, p69 `06faa7c2` -> `1b42f765`; control BOOT `fdcb0c6b`, payload `ac1b2f8e`, p69 `1b42f765` -> `4883c00d`).
+
+Test `gpu205` left TWRP at 2 s, enumerated Apple USB at 188 s and returned at 1,019 s. Generation 443 slot 1 retained 4,094 blocks, 4,681,884 bytes with zero missing/torn (raw `78a5584088d3`, decoded `fadc21badb8b`; start seq 419, `start_marker=false`). HIMAX reached stage 11, `NativeHidInput` started at 86.75 s and `IOHIDEventDriver` at 162.12 s. All loops 8-29 ran at 950 MHz (`gfx3d` 949,994-950,006, `msel=950`, `mv=0`), peak `max-dc=523` (52.3 C), `caps=0 bad=0`, zero recovery/fault/VM fault/timeout, 7,383 exact flips (`back_cp 7381/2884/7073us`), UBWC active (`ubwc1 n33 96x175 f80`) with no A610 compute/UBWC refusal, `fa=0/0/0` in loops 6-29, bounded audit 1,280 frames with zero black returns (`flip_frames=119 flip_tiles=217 same_surface=5 copybacks=1278`), damage `checks=0 bad=0`. Final `pt` `c7384 5981/5905/75/16329`.
+
+Control `gpu205ctl2` is the clean repeat of the same flashed control image; the first `gpu205ctl` boot (generation 444) is excluded because a single invalid-reading thermal cap (`gpu=invalid`, `gfx3d 465 MHz`, `caps=2 bad=2`) happened at 881 s after loop 29 and released one second later, outside all measured loops. `gpu205ctl2` left TWRP at 2 s, enumerated USB at 192 s and returned at 1,016 s. Generation 445 slot 1 retained 4,094 blocks, 4,673,486 bytes with zero missing/torn (raw `a1a96749f7c4`, decoded `1741baea0947`; start seq 369, `start_marker=false`). HIMAX st=11, `NativeHidInput` 86.69 s, `IOHIDEventDriver` 160.67 s; loops 8-29 at 745 MHz, peak `max-dc=554` (55.4 C), `caps=0 bad=0`, zero recovery/fault/VM fault/timeout, 7,468 exact flips (`back_cp 7466/2904/7063us`), no `ubwc1` line, `fa=0/0/0` loops 6-29, bounded audit 1,280 frames with zero black returns (`flip_frames=102 flip_tiles=292 same_surface=0 copybacks=1278`), damage `checks=0 bad=0`. Final `pt` `c7399 5997/5928/69/16392`.
+
+| Loops 8-21 | gpu205ctl2 745 control | gpu205 950+UBWC | Delta |
+| --- | ---: | ---: | ---: |
+| Swipe FPS (median of loops) | 41.739 | 41.712 | −0.027 FPS |
+| Pooled swipe FPS | 41.538 | 41.877 | +0.339 FPS |
+| Gesture-normalized FPS (control interval weights) | 41.538 | 41.953 | +0.415 FPS |
+| One-refresh share (median) | 60.977% | 61.017% | +0.040 pp |
+| Flip gap >34 ms (median) | 5.982% | 4.478% | −1.505 pp |
+| Compositor GPU job (median) | 10.892 ms | 9.504 ms | −1.388 ms |
+| Motion WS job (median) | 14.144 ms | 12.784 ms | −1.361 ms |
+| Motion kernel job (median) | 3.954 ms | 4.030 ms | +0.076 ms |
+| CP per WS job (median) | 17.891 ms | 16.645 ms | −1.247 ms |
+| CP ms/interval (pooled) | 19.673 | 18.187 | −1.486 ms |
+| WS ms/interval (pooled) | 15.601 | 13.956 | −1.645 ms |
+| Widgets WS ms/job | 20.400 | 16.903 | −3.497 ms |
+| Widgets FPS (pooled; intervals 94 vs 152) | 35.031 | 39.825 | +4.794 FPS |
+| Input p95 (median) | 241.349 ms | 239.599 ms | −1.750 ms |
+| First response (median) | 197.667 ms | 190.257 ms | −7.410 ms |
+| Home first response (median) | 127.261 ms | 122.941 ms | −4.320 ms |
+| Missed refreshes (all stages) | 392 | 399 | +7 |
+| Missed req/queue/fence/armed | 23/0/367/2 | 31/1/366/1 | +8/+1/−1/−1 |
+
+| Loops 8-29 | gpu205ctl2 745 control | gpu205 950+UBWC | Delta |
+| --- | ---: | ---: | ---: |
+| Swipe FPS (median of loops) | 41.665 | 41.870 | +0.205 FPS |
+| Pooled swipe FPS | 41.497 | 41.852 | +0.355 FPS |
+| Gesture-normalized FPS (control interval weights) | 41.497 | 41.919 | +0.422 FPS |
+| One-refresh share (median) | 60.938% | 61.484% | +0.546 pp |
+| Flip gap >34 ms (median) | 6.155% | 5.017% | −1.139 pp |
+| Compositor GPU job (median) | 10.892 ms | 9.498 ms | −1.393 ms |
+| Motion WS job (median) | 14.286 ms | 12.760 ms | −1.526 ms |
+| Motion kernel job (median) | 3.938 ms | 4.023 ms | +0.085 ms |
+| CP per WS job (median) | 18.027 ms | 16.627 ms | −1.401 ms |
+| CP ms/interval (pooled) | 19.728 | 18.157 | −1.571 ms |
+| WS ms/interval (pooled) | 15.653 | 13.942 | −1.711 ms |
+| Widgets WS ms/job | 20.346 | 16.862 | −3.484 ms |
+| Widgets FPS (pooled; intervals 154 vs 228) | 35.676 | 39.538 | +3.862 FPS |
+| Input p95 (median) | 240.922 ms | 239.599 ms | −1.323 ms |
+| First response (median) | 199.560 ms | 189.961 ms | −9.599 ms |
+| Home first response (median) | 131.405 ms | 118.919 ms | −12.486 ms |
+| Missed refreshes (all stages) | 618 | 627 | +9 |
+| Missed req/queue/fence/armed | 39/0/576/3 | 51/1/571/4 | +12/+1/−5/+1 |
+
+The final commit-wall/pre-handoff was `c7399 5997/5928/69/16392` in the control and `c7384 5981/5905/75/16329` in the test, a small change within boot noise. The Widgets gesture had many more measured intervals in the test (94 vs 152 primary, 154 vs 228 extended), so its pooled FPS rise is mostly gesture mix; the fixed-control-weight normalization gives only +0.415/+0.422 FPS.
+
+Replay:
+
+```sh
+python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu205ctl2/log.log" --test "950:$LOGS/gpu205/log.log" --base-window 8:29 --test-window 8:29
+```
+
+**Gate decision.** Both boots are clean and the stack works on hardware: 950 MHz held all loops with no thermal cap/fault/recovery/timeout, UBWC was active (`ubwc1 n33 96x175 f80`), the compute/UBWC host fix caused no refusals, and the bounded frame audit stayed clean. The stack produces real GPU-work savings: compositor GPU job −1.39 ms, motion WS job −1.36/−1.53 ms, pooled WS ms/interval −1.65/−1.71 ms, CP/interval −1.49/−1.57 ms and Widgets WS/job −3.5 ms; one-refresh slightly improved and input p95/first-response improved. However the aggregate saving stays below the ≥2 ms promotion threshold, and the FPS gain is only +0.339/+0.355 pooled and +0.415/+0.422 gesture-normalized (median-of-loop rates −0.027/+0.205), far below the ≥1.5 FPS gate. Reject promotion: keep 745 MHz default and UBWC opt-in/default off, with no rendering-default change. The remaining ~18 FPS to 60 is not reachable through clock/UBWC toggles alone; further work needs a structural reduction in compositor GPU work/scheduling rather than another micro-optimization.
