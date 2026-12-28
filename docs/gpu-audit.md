@@ -3779,3 +3779,75 @@ python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu205ctl2/log.log" --test
 ```
 
 This close-out changed only host replay tooling and records; no image was built, flashed or booted, and the device remains in TWRP.
+
+#### gpu207, opt-in 70% VIG0 QSEED3 zoom feasibility [S][H]
+
+Host commit `6f94fba` adds the default-off `gta4l-zoom=70` canvas: the legacy display publishes 840×1400 (BGRA8, 128-byte-aligned default stride 3456) while the GOP stays 1200×2000; UIKit/QuartzCore render, damage and copy-back in canvas coordinates, and the single VIG0 pipe (`0x05e05000`, QSEED3 scaler at +0xa00, version 3.0) bilinearly upscales to the panel. The host test checks `gta4l_zoom_canvas`/stride/scale refusal, golden QSEED registers (`op_mode 0xa0014401`, phase steps `0x166666`/`0x166666`, QSEED4 preload `0x02040204`, pixel-extension overrides) and byte-exact restore of all 26 saved registers; trimmed script-extraction copy tests cover canvas bounds, clipped/empty damage, padded stride and guard bytes. Only `gta4l-zoom=0|100` (native) and 70 on a 1200×2000 panel are admitted; unsupported values log and keep native. `scripts/test-gta4l-gpu.py --require` passes 12 tests, and `scripts/test-gta4l-boot-args.py --require` pins the opt-in marker absent from defaults. Kernel input `b4501882` rebuilt and patched to `2c6cd8d6`; existing NativeMetal bundle CDHash `07e9e29d`, addon `968343dd` and trust `c6c2e459` were reused unchanged.
+
+Both `gpu207` and `gpu207ctl` preflights passed all 18 gates (HEAD `6f94fba`); BOOT-only flash readback, tail, protected partitions, EFS, sec_efs, RECOVERY, manifest and both vroots matched (test BOOT `16f468b0`, payload `e813e4ee`, args 701/995/27 B; control BOOT `6b68871e`, payload `b2ffbbd8`, args 687/981/41 B; p69 `06faa7c2`→`1500ed63` test, `1500ed63`→`7dd9874c` control). Test left TWRP at 2 s, enumerated Apple USB at 193 s and returned at 1,016 s; control 3/188/1,017 s. Log generations 446 slot 0 (4,094 blocks, 4,722,439 B) and 447 slot 1 (4,094 blocks, 4,712,037 B) had zero missing/torn blocks.
+
+Both arms had zero recovery/fault/VM-fault/timeout/flip-off/fallback/thermal-cap records, all 30 loops ran at 745 MHz (loops ≥8), peak `max-dc` 492/529 (49.2/52.9 C), HIMAX stage 11 (`NativeHidInput` 86.69/86.70 s, `IOHIDEventDriver` 160.07/169.05 s), bounded 1,280-frame audit with zero black returns and damage `checks=0 bad=0` (the diagnostic damage check was not enabled). Test published the 840×1400 client canvas and logged `present flip on ... zoom=1`, `present zoom 840x1400->1200x2000 op=a0014401 step=00166666/00166666 preload=02040204 src=05780348 dst=07d004b0 alpha=1`; control logged `zoom=0`. Test had 8,285 async flips; control 7,327. Screenshots tags 100/110/170/172/174/176 were clean nonblack canvas content; physical QSEED panel appearance remains unverified from logs.
+
+**Copy-back coverage caveat.** The zoom arm executed only 2,315 copy-backs over 8,285 flips (27.9%): UIKit rotates 840×1400 surfaces with 3456- and 3584-byte rows, and `copyBackWanted` required equal strides. Four initial `copy-back skipped 840x1400 stride 3456/3584` records appeared before `copy-back on, 840x1400 stride 3584 (gpu)`; the damage ledger accumulated mostly full copies (`full=5,890, cut=2,301` at 8,192 swaps), while control ran 7,325 copy-backs over 7,327 flips with `cut=7,164, full=3`. This confound made gpu207 a feasibility probe rather than the final pair.
+
+| Loops 8–21 | gpu207ctl 745 control | gpu207 zoom70 | Delta |
+| --- | ---: | ---: | ---: |
+| Pooled FPS | 41.045 | 52.494 | +11.449 |
+| Fixed-weight / gesture-normalized FPS | 41.045 | 52.485 / 52.485 | +11.440 |
+| GPU job (median) | 10.944 ms | 6.990 ms | −3.954 ms |
+| Pooled WS / CP per job | 14.607 / 18.372 ms | 8.348 / 8.918 ms | −6.259 / −9.453 ms |
+| Pooled WS / CP per interval | 16.039 / 20.173 ms | 8.926 / 9.537 ms | −7.113 / −10.637 ms |
+| One-refresh share (median) | 59.839% | 87.134% | +27.295 pp |
+| Input p95 (median) | 234.755 ms | 239.151 ms | +4.396 ms |
+| First / Home first (median) | 198.413 / 129.657 ms | 191.729 / 118.862 ms | −6.685 / −10.796 ms |
+
+| Loops 8–29 | gpu207ctl 745 control | gpu207 zoom70 | Delta |
+| --- | ---: | ---: | ---: |
+| Pooled FPS | 41.263 | 52.449 | +11.186 |
+| Fixed-weight / gesture-normalized FPS | 41.263 | 52.426 / 52.426 | +11.163 |
+| GPU job (median) | 10.951 ms | 6.996 ms | −3.955 ms |
+| Pooled WS / CP per job | 14.572 / 18.317 ms | 8.365 / 8.937 ms | −6.207 / −9.379 ms |
+| Pooled WS / CP per interval | 15.962 / 20.064 ms | 8.955 / 9.568 ms | −7.007 / −10.496 ms |
+| One-refresh share (median) | 60.000% | 87.134% | +27.134 pp |
+| Input p95 (median) | 238.096 ms | 240.514 ms | +2.418 ms |
+| First / Home first (median) | 195.160 / 127.468 ms | 194.532 / 117.257 ms | −0.627 / −10.211 ms |
+
+**Astra audit and interim decision.** GPT Astra 6.3 High replayed both logs and verified 18/18 gates, stable clocks/thermals, exact fences and zero black-frame returns, but required holding promotion for a mixed-stride re-pair: copy-back covered only 27.9% of zoom flips, `checks=0` means damage correctness was not exercised, and input p95 worsened in 16/22 loops despite input p50 dropping about 9 ms. It also found the pacing Home-dismissal proxy hardcoded at 1,200 kilopixels (above the entire 1176-kpx zoom canvas); commit `cfedfa3` scales the threshold with `--base-canvas`/`--test-canvas` (`840x1400` → 588 kpx) and recovers all Home observations (`home large` 131.082→118.862 ms in 8–21 and 129.657→117.257 ms in 8–29). Treat gpu207 as hardware feasibility evidence only; do not promote from it.
+
+#### gpu208, mixed-stride copy-back and corrected 70% zoom pair [S][H]
+
+Commit `8c44f79` removes the equal-stride copy-back restriction: it passes the previous surface's stride through `gta4l_gpu_flip_async`, validates and maps destination surfaces with their own length, uses separate `src_pitch`/`dst_pitch` in the A2D and compute copy jobs, and honors destination stride in CPU copy-back, cache flush, damage-check comparison and fast NcBack paths. Host mixed-stride damage-rectangle and NcBack tests cover 3456-source/3584-destination bytes and untouched padding/guard regions; 13 GPU host tests pass (including pacing). Kernel input `6071b9bc` rebuilt and patched to `1ce6bd70`; the same bundle/addon/trust were reused. Both `gpu208` and `gpu208ctl` preflights passed 18/18 (HEAD `cfedfa3`); BOOT-only flash/readback and protected/EFS/vroot checks matched (test BOOT `e2d242a5`, payload `1fcf590c`, args 701/995/27 B; control BOOT `af0922d8`, payload `a86b64dd`, args 687/981/41 B; p69 `7dd9874c`→`1f6706fd` test, `1f6706fd`→`621f07b0` control). Test boot left TWRP at 2 s, Apple USB at 192 s and returned at 1,016 s; control 2/192/1,016 s. Log generations 448 slot 0 (4,094 blocks, 4,658,309 B) and 449 slot 1 (4,094 blocks, 4,707,729 B) had zero missing/torn.
+
+Both arms had zero recovery/fault/VM-fault/timeout/flip-off/fallback/thermal-cap records, all 30 loops at 745 MHz (loops ≥8), peak `max-dc` 520/554 (52.0/55.4 C), HIMAX stage 11, `NativeHidInput` 86.70/86.71 s and `IOHIDEventDriver` 160.37/159.61 s, bounded 1,280-frame audit zero black returns, and `fa=0/0/0` on post-loop lines. Test published 840×1400 and logged the same `present zoom ... op=a0014401`; control stayed native. Test ran 7,944 async flips / 7,943 backs (`back_cp=7942/1424/3254us`), logged `copy-back on, 840x1400 stride 3456/3584 (gpu)` and zero skips, and damage sums ended `cut=7,932, full=3, gap=1, copied_pct=50` (zero_skip=0). Control ran 7,372 flips / 7,371 backs (`back_cp=7370/2917/6989us`), copy-back stride 4864/4864, and damage `cut=7,164, full=3, gap=1, copied_pct=54`. Test final FA sum was `flip_frames=60 flip_tiles=202 same_surface=1 copybacks=1278`; control `99/236/2/1278`. Six screenshot tags (100/110/170/172/174/176) were nonblack; tag 170 PSNR vs control 19.7 dB with matching scene/orientation (zoom content differs by the intended 70% canvas). One 287 ms gap in test loop 8 produced the 17 `miss unknown` ticks; no hardware fault accompanied it.
+
+| Loops 8–21 | gpu208ctl 745 control | gpu208 zoom70 | Delta |
+| --- | ---: | ---: | ---: |
+| Pooled FPS | 41.359 | 49.985 | +8.626 |
+| Fixed-weight / gesture-normalized FPS | 41.359 | 50.149 / 50.149 | +8.790 |
+| GPU job (median) | 11.115 ms | 7.165 ms | −3.950 ms |
+| Pooled WS / CP per job | 14.559 / 18.350 ms | 8.702 / 10.526 ms | −5.858 / −7.824 ms |
+| Pooled WS / CP per interval | 15.881 / 20.016 ms | 9.304 / 11.254 ms | −6.578 / −8.762 ms |
+| Copy-back jobs/interval / ms/interval | 2.237 / 6.503 ms | 2.120 / 3.027 ms | −0.117 / −3.476 ms |
+| One-refresh share (median) | 59.384% | 83.022% | +23.638 pp |
+| Input p95 (median) | 240.959 ms | 237.725 ms | −3.234 ms |
+| First / Home first (median) | 190.630 / 125.663 ms | 188.893 / 122.575 ms | −1.737 / −3.088 ms |
+
+| Loops 8–29 | gpu208ctl 745 control | gpu208 zoom70 | Delta |
+| --- | ---: | ---: | ---: |
+| Pooled FPS | 41.489 | 50.263 | +8.774 |
+| Fixed-weight / gesture-normalized FPS | 41.489 | 50.339 / 50.339 | +8.849 |
+| GPU job (median) | 11.107 ms | 7.165 ms | −3.942 ms |
+| Pooled WS / CP per job | 14.531 / 18.293 ms | 8.706 / 10.518 ms | −5.825 / −7.775 ms |
+| Pooled WS / CP per interval | 15.862 / 19.969 ms | 9.328 / 11.269 ms | −6.534 / −8.700 ms |
+| Copy-back jobs/interval / ms/interval | 2.231 / 6.458 ms | 2.120 / 3.019 ms | −0.111 / −3.439 ms |
+| One-refresh share (median) | 59.701% | 83.025% | +23.323 pp |
+| Input p95 (median) | 241.471 ms | 237.762 ms | −3.708 ms |
+| First / Home first (median) | 188.424 / 125.046 ms | 190.577 / 123.423 ms | +2.153 / −1.623 ms |
+
+**Gate decision.** The corrected mixed-stride pair passes the measured zoom-mode gates: both preflights 18/18, BOOT-only readback/protected checks unchanged, zero recovery/fault/timeout/fallback/thermal cap, all measured loops at 745 MHz, zero black frame-audit returns, copy-back on every flipped surface in canvas coordinates with damage cuts restored, QSEED register programming accepted with no fallback, pooled and fixed-weight FPS +8.6–8.8, pooled CP saving −7.8 ms/job and −8.7 ms/interval, input p95 improved (−3.2/−3.7 ms), Home/first response improved or flat, and all gestures improved. `gta4l-zoom=70` is accepted as a **provisional opt-in zoom preset**; native 1200×2000 remains the default, with 745 MHz, mandatory damage-limited copy-back, occlusion on and all prior opt-ins unchanged.
+
+**Remaining validation and path to 60 FPS.** `gta4l-fb-damage-check=1` was not enabled in either gpu208 arm (`checks=0 bad=0` means the damage checker did not run; host guard tests and the bounded frame audit cover the bytes only indirectly). Physical panel QSEED appearance and hardware blank/sleep-wake return-to-GOP restoration still need visual/owner confirmation. Astra's post-pair audit notes 60 FPS is not reachable by scale alone: 52.45 FPS (gpu207) implies even ideal inverse-pixel scaling over a ~67% canvas reaches only ~56–58 FPS, and even eliminating all pre-arm misses in gpu207 gives 58.8 FPS. Next independent experiment: **804×1340 (67%)**, exact 3:5, width divisible by 4 for `gta4l-fb-wide=2`, default stride 3328, equal QSEED phase step `0x1570a3`, expected +0–2 FPS over the corrected 70% baseline; for a decisive headroom test use **768×1280 (64%)** (stride 3072, step `0x147ae1`, 16.4% fewer pixels than 70%). Keep 70% as the provisional quality preset; pair 804×1340/768×1280 against native or 70% at 745 MHz with the same gates. For 60 FPS, instrument request→submission→GPU completion→IRQ→arm→latch against per-vsync deadlines and target Home/Search/Widgets (226/261 native misses in gpu207), then revisit 950 MHz/UBWC only after that profile. Replay:
+
+```sh
+python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu208ctl/log.log" --test "745:$LOGS/gpu208/log.log" --base-window 8:21 --test-window 8:21 --base-canvas 1200x2000 --test-canvas 840x1400
+```
