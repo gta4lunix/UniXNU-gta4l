@@ -159,5 +159,20 @@ input `52eeb7dd…`, AMFI `828bb3a0…`, payload `c9c318a1…` (83,886,080 B,
 jb6 was flashed BOOT-only with full readback (pre full p69
 `88d2e4f9…`/jb5 `4e60e5f3…` -> post full p69 `c4d236ab…`, image region
 `17ce6f42…`, tail `38f3660c…`, protected/EFS/vroots/RECOVERY unchanged,
-battery 90% Charging); the tablet is left in TWRP, not booted. Next: owner
-boot and test Sileo source refresh, package update and install operations.
+battery 90% Charging); the tablet is left in TWRP, not booted.
+
+The owner booted jb6 and got the same update error. Cause: the kernel's
+first-boot marker `/private/var/db/.gta4l-jb-18-v1` already existed from
+jb3/jb4, so `native_gpu_addon_install_v3` skipped every `jb/` and `staged/`
+entry and never installed `.installed_dopamine`; the jb6 addon change never
+reached the device. jb7 bumps `native_jb_addon_marker` to
+`/private/var/db/.gta4l-jb-18-v2` so the next boot re-installs the 1,097
+addon entries (addon `e9043d99…` unchanged, trust `dbe51a4c…` unchanged).
+Kernel input `7057c9d8…`, AMFI `f1506be0…`, payload `f5a35efe…` (83,886,080
+B, 507,904 B FAT free), BOOT `a20790aa…` (85,700,608 B); 21/21 host gates
+passed. jb7 was flashed BOOT-only with full readback (pre full p69
+`c4d236ab…`/jb6 `17ce6f42…` -> post full p69 `c5880d6d…`, image region
+`a20790aa…`, tail `38f3660c…`, protected/EFS/vroots/RECOVERY unchanged,
+battery 83% Charging); the tablet is left in TWRP, not booted. Next: owner
+boot, confirm `GTA4L-JB entries=1097 failed=0`, then test Sileo source
+refresh, package update and install operations.
