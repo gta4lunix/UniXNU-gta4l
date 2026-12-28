@@ -3888,3 +3888,30 @@ All four gestures improved (loops 8–21: Widgets 36.837→51.864, Back 43.913�
 ```sh
 python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu210ctl/log.log" --test "745:$LOGS/gpu210/log.log" --base-window 8:21 --test-window 8:21 --base-canvas 1200x2000 --test-canvas 720x1200
 ```
+
+
+#### gpu212, 804×1340 Balanced target through the kernel argument [S][H]
+
+`gpu212` tested the Balanced 66.77% target at 804×1340 through the kernel argument `gta4l-zoom=67` on source HEAD `b1397dc` (kernel input `e3bf4f29` → patched `4d1d97ad`; BOOT `1b229df8`, payload `f0bf9a73`, 18/18 preflight gates, args 701/995/27 B). BOOT-only flash readback matched p69 image `e5d2c4d5`→`1b229df8` (full `e0712e69`→`7cc85c0d`), with protected/EFS/vroots unchanged; the tablet returned to TWRP at 1,016.5 s (left 1.8 s, Apple USB 193.0 s). Log generation 452 slot 0 (4,094 blocks, 4,719,285 B) had zero missing/torn blocks. Both `gpu212` and the prior `gpu210ctl` baseline (same 30-loop args/command line, kernel 41dd50fb vs current e3bf4f29 differing only in the Display Zoom slot-187/reset additions) ran all 30 loops at 745 MHz with zero hardware recovery-gate violations, peak 52.9 °C versus 55.1 °C, `fa=0/0/0` from loop 6, bounded 1,280-frame audit with zero black returns, and HIMAX stage 11. Test published 804×1340 (`present zoom 804x1340->1200x2000 op=a0014401 step=001570a3/001570a3 preload=02040204`, `copy-back on, 804x1340 stride 3328/3328 (gpu)`, zero skipped copies, damage at 8,192 swaps `cut=8188 full=3 none=0 gap=1 copied_pct=49 checks=0 bad=0`, 8,372 flips / 8,371 backs, `back_cp 8370/1290/2998 us`); six screenshot tags were nonblack (t170 PSNR 19.0 dB vs native). Control native damage was `cut=7164 full=3 copied_pct=44`, 7,296 flips.
+
+| Loops 8–21 | gpu210ctl native | gpu212 804×1340 | Delta |
+| --- | ---: | ---: | ---: |
+| Pooled FPS | 41.038 | 52.517 | +11.479 |
+| Fixed-weight / gesture-normalized FPS | 41.038 | 52.397 / 52.397 | +11.358 |
+| GPU job (median) | 11.282 ms | 6.418 ms | −4.863 ms |
+| Pooled WS / CP per job | 14.322 / 18.006 ms | 7.695 / 9.319 ms | −6.628 / −8.687 ms |
+| Pooled WS / CP per interval | 15.599 / 19.611 ms | 8.243 / 9.983 ms | −7.356 / −9.628 ms |
+| Copy-back jobs/interval / ms/interval | 2.216 / 6.413 ms | 2.127 / 2.777 ms | −0.089 / −3.636 ms |
+| One-refresh share (median) | 60.159% | 86.662% | +26.504 pp |
+| Input p95 (median) | 240.422 ms | 238.973 ms | −1.448 ms |
+| First / Home first (median) | 193.236 / 118.565 ms | 195.322 / 120.347 ms | +2.086 / +1.782 ms |
+
+| Loops 8–29 | gpu210ctl native | gpu212 804×1340 | Delta |
+| --- | ---: | ---: | ---: |
+| Pooled FPS | 41.091 | 51.226 | +10.135 |
+| Fixed-weight / gesture-normalized FPS | 41.091 | 51.135 / 51.135 | +10.045 |
+| GPU job (median) | 11.282 ms | 6.459 ms | −4.823 ms |
+| Pooled WS / CP per job | 14.371 / 18.063 ms | 7.690 / 9.303 ms | −6.681 / −8.760 ms |
+| Input p95 (median) | 240.422 ms | 239.404 ms | −1.018 ms |
+
+All four gestures improved in both windows (loops 8–21: Widgets 36.837→46.154, Back 43.913→57.635, Search 38.895→51.597, Home 42.303→50.847 FPS; loops 8–29: Widgets 36.514→45.467, Back 44.049→55.924, Search 38.895→50.664, Home 42.486→49.353). Loops 25–26 in the test had a transient slowdown (loop 25 only 19 gesture intervals; loop 26 p95 42 ms), which lowered the 8–29 average from the stable 8–21 result. This confirms 804×1340 through the boot argument at 51–53 FPS; the MobileGestalt/Settings Zoomed UI selection and runtime canvas switch of `gpu211bal` remain pending owner validation (the Balanced UI image was restored to BOOT and left in TWRP after this test).
