@@ -3851,3 +3851,40 @@ Both arms had zero recovery/fault/VM-fault/timeout/flip-off/fallback/thermal-cap
 ```sh
 python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu208ctl/log.log" --test "745:$LOGS/gpu208/log.log" --base-window 8:21 --test-window 8:21 --base-canvas 1200x2000 --test-canvas 840x1400
 ```
+#### gpu210, 60% Performance tier and Balanced 804×1340 canvas support [S][H]
+
+Commits `29f8ff0` and `77c49a9` add the 60% canvas (`gta4l-zoom=60`, 720×1200, exact 3:5, width divisible by 16, 128-byte default stride 2944, QSEED3 phase step `0x133333`) and the Balanced Display Zoom path. The 22H390 payload now overrides ADT `artwork-device-subtype` to 569 and patches the `libMobileGestalt` table pair at file offsets `dyld_shared_cache_arm64.09:0x21828a0/0x21828b0` to Standard 1200×2000 and Zoomed 804×1340; the userland `IOMobileFramebuffer` setter at `dyld_shared_cache_arm64.17:0x1439138` derives height from width (`w8 = w9*5/3`, cave at `0x14347e0`/`0x14347f0`). Selector 53 reaches the overridden slot 187, records the pending canvas, and a work-loop action/vsync retry applies it through slot 344: new dimensions are normalized to a supported 3:5 canvas, VIG0/GOP is restored, cached sources/damage/default surface are reset, and the flip pipeline re-saves QSEED state for the new scale. The payload ADT was verified to contain `artwork-device-subtype=569` and all five new fixup strings; the larger prelinked display code moved the 22H390 panic cave to `0xfffffff0074d904c` (0xfb5-byte run, measured in the built kernel). Host `test-gta4l-gpu.py --require` passes 13 tests, including 60% QSEED golden registers/stride and runtime canvas/slot 187 assertions; `test-gta4l-boot-args.py --require` passes. `gpu211bal` replay passed 18/18 preflight gates (HEAD `77c49a9`, kernel input `e3bf4f29` → patched `4d1d97ad`, BOOT `e5d2c4d5`, payload `edd819dd`, configured 646 B/effective 940 B with 82 B headroom; flash readback p69 `0a7ba872`→`e5d2c4d5`, full `d5c9dc80`→`e0712e69`, protected/EFS/vroots unchanged). It was flashed BOOT-only and is not yet booted; the owner's Display Zoom → Zoomed test, runtime selector 53/QSEED switch, Balanced performance and physical panel verification remain open.
+
+For the 60% pair, kernel input `41dd50fb` was rebuilt and patched to `23bf0e1b`; existing NativeMetal bundle `07e9e29d`, addon `968343dd` and trust `c6c2e459` were reused. Both `gpu210` and `gpu210ctl` preflights passed 18/18 gates (HEAD `9b3b2a3`, source changes landed in `29f8ff0`); BOOT-only readback and protected/EFS/vroot checks matched (test BOOT `a4f7b3ce`, payload `d866987b`, args 701/995/27 B; control BOOT `0a7ba872`, payload `af58af6c`, args 687/981/41 B; p69 image `af0922d8`→`a4f7b3ce` test and `a4f7b3ce`→`0a7ba872` control, full `621f07b0`→`25659306`→`d5c9dc80`). Test left TWRP at 2.3 s, Apple USB at 192.5 s and returned at 1,017.4 s; control 2.8/193.1/1,017.7 s. Log generations 450 slot 0 (4,094 blocks, 4,712,647 B) and 451 slot 1 (4,094 blocks, 4,668,583 B) had zero missing/torn blocks.
+
+Both arms had zero hardware recovery-gate violations, all active loops ≥8 at 745 MHz (`msel=745`, `mv=0`), peak `max-dc` 504/551 (50.4/55.1 °C), HIMAX stage 11, `NativeHidInput` 86.66/86.69 s and `IOHIDEventDriver` 161.84/159.42 s, bounded 1,280-frame audit zero black returns, `fa=0/0/0` on post-loop lines, and 30 touch loops. Test published 720×1200 (`MobileGestaltHe sel=8 out=720,1200`), logged `present zoom 720x1200->1200x2000 op=a0014401 step=00133333/00133333 preload=02040204 src=04b002d0 dst=07d004b0 alpha=1`, `copy-back on, 720x1200 stride 2944/3072 (gpu)` with zero skipped copies, 8,652 flips / 8,651 backs (`back_cp 8650/1039/2287 us`) and damage `swaps=8448 cut=8444 full=3 none=0 gap=1 zero_skip=0 copied_pct=61 checks=0 bad=0`. Control stayed native 1200×2000, logged `zoom=0`, `back_cp 7294/2833/7023 us`, 7,296 flips / 7,295 backs and damage `swaps=7168 cut=7164 full=3 none=0 gap=1 zero_skip=0 copied_pct=44 checks=0 bad=0`. Six screenshot tags (100/110/170/172/174/176) were clean nonblack; tag 170 PSNR vs control 17.0 dB with the intended canvas scale difference. The damage checker remained disabled (`checks=0 bad=0`).
+
+| Loops 8–21 | gpu210ctl 745 native | gpu210 60% | Delta |
+| --- | ---: | ---: | ---: |
+| Pooled FPS | 41.038 | 53.978 | +12.939 |
+| Fixed-weight / gesture-normalized FPS | 41.038 | 54.061 / 54.061 | +13.022 |
+| GPU job (median) | 11.282 ms | 5.910 ms | −5.372 ms |
+| Pooled WS / CP per job | 14.322 / 18.006 ms | 6.798 / 8.059 ms | −7.524 / −9.948 ms |
+| Pooled WS / CP per interval | 15.599 / 19.611 ms | 7.311 / 8.667 ms | −8.287 / −10.944 ms |
+| Copy-back jobs/interval / ms/interval | 2.216 / 6.413 ms | 2.103 / 2.264 ms | −0.113 / −4.149 ms |
+| One-refresh share (median) | 60.159% | 88.826% | +28.668 pp |
+| Input p95 (median) | 240.422 ms | 239.696 ms | −0.726 ms |
+| First / Home first (median) | 193.236 / 118.565 ms | 180.683 / 128.147 ms | −12.552 / +9.582 ms |
+
+| Loops 8–29 | gpu210ctl 745 native | gpu210 60% | Delta |
+| --- | ---: | ---: | ---: |
+| Pooled FPS | 41.091 | 54.000 | +12.909 |
+| Fixed-weight / gesture-normalized FPS | 41.091 | 54.094 / 54.094 | +13.003 |
+| GPU job (median) | 11.282 ms | 5.954 ms | −5.328 ms |
+| Pooled WS / CP per job | 14.371 / 18.063 ms | 6.791 / 8.054 ms | −7.580 / −10.009 ms |
+| Pooled WS / CP per interval | 15.657 / 19.680 ms | 7.301 / 8.659 ms | −8.356 / −11.020 ms |
+| Copy-back jobs/interval / ms/interval | 2.246 / 6.428 ms | 2.108 / 2.284 ms | −0.138 / −4.144 ms |
+| One-refresh share (median) | 60.462% | 88.826% | +28.365 pp |
+| Input p95 (median) | 240.422 ms | 239.696 ms | −0.726 ms |
+| First / Home first (median) | 194.767 / 118.565 ms | 180.832 / 128.147 ms | −13.934 / +9.582 ms |
+
+All four gestures improved (loops 8–21: Widgets 36.837→51.864, Back 43.913→59.419, Search 38.895→49.638, Home 42.303→53.429 FPS; loops 8–29 Home 42.486→53.528, Search 38.895→49.735, Back 44.049→59.444, Widgets 36.514→51.707). Pooled deadline sensitivities were 42.979/47.344 native versus 55.789/58.372 at 60% (loops 8–21) and 43.153/47.195 versus 55.916/58.238 (loops 8–29). **Gate decision:** the pair clears the measured gates (≥2 ms workload-weighted saving, ≥1.5 FPS pooled and gesture-normalized in both windows, input p95 improved, no recovery/fault/timeout/fallback/thermal cap) and is recorded as the **Performance 60%** boot-arg tier with the Home first-response median caveat (+9.6 ms while Home FPS +11.1–11.0); physical panel QSEED appearance, hardware blank/sleep-wake GOP restore, runtime `gta4l-fb-damage-check=1` and Balanced Zoomed validation remain open. 60 FPS is still open at 54 FPS; the next work is deadline/scheduling profiling of request→submission→GPU completion→IRQ→arm→latch around Home/Search/Widgets. Replay:
+
+```sh
+python3 scripts/gta4l_gpu_pacing.py --base "745:$LOGS/gpu210ctl/log.log" --test "745:$LOGS/gpu210/log.log" --base-window 8:21 --test-window 8:21 --base-canvas 1200x2000 --test-canvas 720x1200
+```
