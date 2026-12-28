@@ -22,7 +22,13 @@
 #define GTA4L_ZOOM_67 67u
 #define GTA4L_ZOOM_70 70u
 #define GTA4L_ZOOM_VIG_SCALER_OFF 0x0a00u
-#define GTA4L_ZOOM_REG_COUNT 26u
+#define GTA4L_ZOOM_DE_BIT 8u
+#define GTA4L_ZOOM_LUT_CTRL_OFF 0x0a4cu
+#define GTA4L_ZOOM_DIR_WEIGHT_OFF 0x0a60u
+#define GTA4L_ZOOM_LUT_Y_OFF 0x0b00u
+#define GTA4L_ZOOM_LUT_UV_OFF 0x0d00u
+#define GTA4L_ZOOM_LUT_WORDS 33u
+#define GTA4L_ZOOM_REG_COUNT 34u
 
 struct Gta4lVigZoomReg {
 	uint16_t off;
@@ -85,10 +91,24 @@ static inline uint32_t gta4l_zoom_phase_step(uint32_t src, uint32_t dst)
 
 static inline uint32_t gta4l_zoom_op_mode(bool alpha_enable)
 {
-	/* QSEED3 y_rgb_filter_cfg bits [17:16]: enum dpu_hw_filter_yuv BIL = 3 (1 is 2D_CIR). */
-	uint32_t mode = (1u << 0) | (1u << 14) | (3u << 16) | (1u << 31);
+	/* QSEED3 y_rgb_filter_cfg bits [17:16]: DPU_SCALE_1D_SEP = 2 (separable Catmull-Rom LUT); DE bit 8 clear. */
+	uint32_t mode = (1u << 0) | (1u << 14) | (2u << 16) | (1u << 31);
 	if (alpha_enable) mode |= (1u << 10) | (1u << 29);
 	return mode;
+}
+
+/* 33-entry Catmull-Rom separable LUT (4 x signed 8-bit coefficients per word, 33 phases at t=i/64). */
+static inline const uint32_t *gta4l_zoom_lut_words(void)
+{
+	static const uint32_t words[GTA4L_ZOOM_LUT_WORDS] = {
+		0x00000000u, 0xfe000200u, 0xfc000400u, 0xfbfe0700u, 0xf9fd0a00u, 0xf8fc0dffu,
+		0xf6fb10ffu, 0xf5f814ffu, 0xf4f717feu, 0xf3f41bfeu, 0xf2f21ffdu, 0xf1ef23fdu,
+		0xf0ed27fcu, 0xefe92cfcu, 0xefe630fbu, 0xeee235fbu, 0xeede3afau, 0xeeda3ff9u,
+		0xedd644f9u, 0xedd249f8u, 0xedce4ef7u, 0xedc854f7u, 0xedc459f6u, 0xedc05ef5u,
+		0xedba64f5u, 0xedb669f4u, 0xeeb06ff3u, 0xeeab74f3u, 0xeea67af2u, 0xefa07ff2u,
+		0xef9b85f1u, 0xf0958af1u, 0xf09090f0u,
+	};
+	return words;
 }
 
 /* Builds the full ordered save/restore/program register list for the VIG0 scaler transition. */
@@ -112,6 +132,11 @@ static inline uint32_t gta4l_vig_zoom_build(uint32_t src_w, uint32_t src_h, uint
 		{0x100u, 0u}, {0x104u, 0u}, {0x108u, src},
 		{0x110u, 0u}, {0x114u, 0u}, {0x118u, src},
 		{0x120u, 0u}, {0x124u, 0u}, {0x128u, src},
+		/* QSEED detail enhancer vendor defaults (inactive while op mode bit 8 is clear) and dir weight. */
+		{(uint16_t)(s + 0x24u), 0x000c000cu}, {(uint16_t)(s + 0x28u), 0x00f48600u},
+		{(uint16_t)(s + 0x2cu), 0x03ff0000u}, {(uint16_t)(s + 0x30u), 0x02000028u},
+		{(uint16_t)(s + 0x34u), 0x3f800066u}, {(uint16_t)(s + 0x38u), 0x02004000u},
+		{(uint16_t)(s + 0x3cu), 0x3fe00000u}, {GTA4L_ZOOM_DIR_WEIGHT_OFF, 0x20u},
 	};
 	for (uint32_t i = 0; i < GTA4L_ZOOM_REG_COUNT; ++i) out[i] = regs[i];
 	return GTA4L_ZOOM_REG_COUNT;

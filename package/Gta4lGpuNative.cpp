@@ -2633,7 +2633,15 @@ bool flipZoomWrite(bool original)
     } else {
         if (!f.zoomSaved) return false;
         gta4l_vig_zoom_build(f.srcWidth, f.srcHeight, f.targetWidth, f.targetHeight, alpha, regs);
-        for (uint32_t i = 0; i < GTA4L_ZOOM_REG_COUNT; ++i) flipWr(f.sspp, regs[i].off, regs[i].val);
+        for (uint32_t i = 0; i < GTA4L_ZOOM_REG_COUNT; ++i)
+            if (i != 4) flipWr(f.sspp, regs[i].off, regs[i].val);   // op mode (index 4) last
+        const uint32_t *lut = gta4l_zoom_lut_words();
+        for (uint32_t i = 0; i < GTA4L_ZOOM_LUT_WORDS; ++i) {
+            flipWr(f.sspp, GTA4L_ZOOM_LUT_Y_OFF + 4u * i, lut[i]);
+            flipWr(f.sspp, GTA4L_ZOOM_LUT_UV_OFF + 4u * i, lut[i]);
+        }
+        flipWr(f.sspp, GTA4L_ZOOM_LUT_CTRL_OFF, 1u);   // swap in the new LUT bank
+        flipWr(f.sspp, regs[4].off, regs[4].val);
     }
     __asm__ volatile("dsb sy" ::: "memory");
     f.zoomApplied = !original;
@@ -2650,9 +2658,9 @@ bool flipZoomApply()
         f.zoomLogged = true;
         struct Gta4lVigZoomReg regs[GTA4L_ZOOM_REG_COUNT];
         gta4l_vig_zoom_build(f.srcWidth, f.srcHeight, f.targetWidth, f.targetHeight, (f.origFormat & 0x100u) != 0, regs);
-        GN_LOG("present zoom %ux%u->%ux%u op=%08x step=%08x/%08x preload=%08x src=%08x dst=%08x alpha=%u", f.srcWidth, f.srcHeight,
-               f.targetWidth, f.targetHeight, regs[4].val, regs[5].val, regs[6].val, regs[9].val, regs[0].val, regs[2].val,
-               (f.origFormat & 0x100u) ? 1u : 0u);
+        GN_LOG("present zoom %ux%u->%ux%u op=%08x filter=%u de=%u step=%08x/%08x preload=%08x src=%08x dst=%08x alpha=%u", f.srcWidth,
+               f.srcHeight, f.targetWidth, f.targetHeight, regs[4].val, (regs[4].val >> 16) & 3u, (regs[4].val >> GTA4L_ZOOM_DE_BIT) & 1u,
+               regs[5].val, regs[6].val, regs[9].val, regs[0].val, regs[2].val, (f.origFormat & 0x100u) ? 1u : 0u);
     }
     return true;
 }

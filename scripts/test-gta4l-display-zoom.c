@@ -48,8 +48,14 @@ int main(void)
 	CHECK(gta4l_zoom_phase_step(1200, 2000) == 0x133333u);
 	CHECK(gta4l_zoom_phase_step(1200, 1200) == (1u << 21));
 	CHECK(gta4l_zoom_phase_step(0, 1200) == 0u);
-	CHECK(gta4l_zoom_op_mode(true) == 0xa0034401u);
-	CHECK(gta4l_zoom_op_mode(false) == 0x80034001u);
+	CHECK(gta4l_zoom_op_mode(true) == 0xa0024401u);
+	CHECK(gta4l_zoom_op_mode(false) == 0x80024001u);
+	const uint32_t *lut = gta4l_zoom_lut_words();
+	CHECK(lut != NULL);
+	CHECK(lut[0] == 0x00000000u && lut[16] == 0xeede3afau && lut[32] == 0xf09090f0u);
+	for (unsigned i = 0; i < GTA4L_ZOOM_LUT_WORDS; ++i)
+		CHECK((((lut[i] >> 24) & 0xffu) + ((lut[i] >> 16) & 0xffu) + ((lut[i] >> 8) & 0xffu) +
+		       (lut[i] & 0xffu)) % 256u == 0u);
 
 	struct Gta4lVigZoomReg regs[GTA4L_ZOOM_REG_COUNT];
 	CHECK(gta4l_vig_zoom_build(840, 1400, 1200, 2000, true, regs) == GTA4L_ZOOM_REG_COUNT);
@@ -57,11 +63,15 @@ int main(void)
 		0x000, 0x008, 0x00c, 0x010, 0xa04, 0xa10, 0xa14, 0xa18, 0xa1c, 0xa20,
 		0xa40, 0xa44, 0xa48, 0xa90, 0xa94, 0xa98, 0xa9c,
 		0x100, 0x104, 0x108, 0x110, 0x114, 0x118, 0x120, 0x124, 0x128,
+		0xa24, 0xa28, 0xa2c, 0xa30, 0xa34, 0xa38, 0xa3c, 0xa60,
 	};
 	const uint32_t vals[GTA4L_ZOOM_REG_COUNT] = {
-		0x05780348u, 0u, 0x07d004b0u, 0u, 0xa0034401u, 0x00166666u, 0x00166666u, 0x00166666u,
+		0x05780348u, 0u, 0x07d004b0u, 0u, 0xa0024401u, 0x00166666u, 0x00166666u, 0x00166666u,
 		0x00166666u, 0x02040204u, 0x05780348u, 0x05780348u, 0x07d004b0u,
 		0u, 0u, 0u, 0u, 0u, 0u, 0x05780348u, 0u, 0u, 0x05780348u, 0u, 0u, 0x05780348u,
+		0x000c000cu, 0x00f48600u, 0x03ff0000u, 0x02000028u,
+		0x3f800066u, 0x02004000u, 0x3fe00000u, 0x00000020u,
+
 	};
 	for (unsigned i = 0; i < GTA4L_ZOOM_REG_COUNT; ++i) {
 		CHECK(regs[i].off == offs[i]);
@@ -79,9 +89,12 @@ int main(void)
 	struct Gta4lVigZoomReg regs67[GTA4L_ZOOM_REG_COUNT];
 	CHECK(gta4l_vig_zoom_build(804, 1340, 1200, 2000, true, regs67) == GTA4L_ZOOM_REG_COUNT);
 	const uint32_t vals67[GTA4L_ZOOM_REG_COUNT] = {
-		0x053c0324u, 0u, 0x07d004b0u, 0u, 0xa0034401u, 0x001570a3u, 0x001570a3u, 0x001570a3u,
+		0x053c0324u, 0u, 0x07d004b0u, 0u, 0xa0024401u, 0x001570a3u, 0x001570a3u, 0x001570a3u,
 		0x001570a3u, 0x02040204u, 0x053c0324u, 0x053c0324u, 0x07d004b0u,
 		0u, 0u, 0u, 0u, 0u, 0u, 0x053c0324u, 0u, 0u, 0x053c0324u, 0u, 0u, 0x053c0324u,
+		0x000c000cu, 0x00f48600u, 0x03ff0000u, 0x02000028u,
+		0x3f800066u, 0x02004000u, 0x3fe00000u, 0x00000020u,
+
 	};
 	for (unsigned i = 0; i < GTA4L_ZOOM_REG_COUNT; ++i) {
 		CHECK(regs67[i].off == offs[i]);
@@ -90,9 +103,12 @@ int main(void)
 	struct Gta4lVigZoomReg regs60[GTA4L_ZOOM_REG_COUNT];
 	CHECK(gta4l_vig_zoom_build(720, 1200, 1200, 2000, true, regs60) == GTA4L_ZOOM_REG_COUNT);
 	const uint32_t vals60[GTA4L_ZOOM_REG_COUNT] = {
-		0x04b002d0u, 0u, 0x07d004b0u, 0u, 0xa0034401u, 0x00133333u, 0x00133333u, 0x00133333u,
+		0x04b002d0u, 0u, 0x07d004b0u, 0u, 0xa0024401u, 0x00133333u, 0x00133333u, 0x00133333u,
 		0x00133333u, 0x02040204u, 0x04b002d0u, 0x04b002d0u, 0x07d004b0u,
 		0u, 0u, 0u, 0u, 0u, 0u, 0x04b002d0u, 0u, 0u, 0x04b002d0u, 0u, 0u, 0x04b002d0u,
+		0x000c000cu, 0x00f48600u, 0x03ff0000u, 0x02000028u,
+		0x3f800066u, 0x02004000u, 0x3fe00000u, 0x00000020u,
+
 	};
 	for (unsigned i = 0; i < GTA4L_ZOOM_REG_COUNT; ++i) {
 		CHECK(regs60[i].off == offs[i]);
@@ -108,7 +124,8 @@ int main(void)
 	memcpy(original, bank, sizeof bank);
 	for (unsigned i = 0; i < GTA4L_ZOOM_REG_COUNT; ++i) saved[i] = bank[regs[i].off];
 	for (unsigned i = 0; i < GTA4L_ZOOM_REG_COUNT; ++i) bank[regs[i].off] = regs[i].val;
-	CHECK(bank[0x000] == 0x05780348u && bank[0x00c] == 0x07d004b0u && bank[0xa04] == 0xa0034401u);
+	CHECK(bank[0x000] == 0x05780348u && bank[0x00c] == 0x07d004b0u && bank[0xa04] == 0xa0024401u);
+	CHECK(bank[0xa24] == 0x000c000cu && bank[0xa60] == 0x00000020u && bank[0xb00] == original[0xb00]);
 	CHECK(bank[0x030] == 0x000237ffu && bank[0x038] == 0x80006000u && bank[0xa4c] == original[0xa4c]); /* flip/format/LUT preserved */
 	for (unsigned i = 0; i < GTA4L_ZOOM_REG_COUNT; ++i) bank[regs[i].off] = saved[i];
 	CHECK(memcmp(bank, original, sizeof bank) == 0);
@@ -118,7 +135,7 @@ int main(void)
 	CHECK(native[0].val == 0x07d004b0u && native[5].val == (1u << 21) && native[9].val == 0x02040204u);
 	struct Gta4lVigZoomReg alpha0[GTA4L_ZOOM_REG_COUNT];
 	gta4l_vig_zoom_build(840, 1400, 1200, 2000, false, alpha0);
-	CHECK(alpha0[4].val == 0x80034001u);
+	CHECK(alpha0[4].val == 0x80024001u);
 	printf("PASS gta4l display zoom (%u checks)\n", checks);
 	return failures ? 1 : 0;
 }

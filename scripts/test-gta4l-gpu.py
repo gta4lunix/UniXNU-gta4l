@@ -608,6 +608,11 @@ def check_zoom(scratch):
     assert 'extern "C" void gta4l_gpu_flip_canvas_reset(void)' in native
     assert 'if (!f.zoom) return true;' in native
     assert 'f.zoomOrig[i] = flipRd(f.sspp, regs[i].off);' in native
+    assert 'const uint32_t *lut = gta4l_zoom_lut_words();' in native
+    assert 'flipWr(f.sspp, GTA4L_ZOOM_LUT_Y_OFF + 4u * i, lut[i]);' in native
+    assert 'flipWr(f.sspp, GTA4L_ZOOM_LUT_UV_OFF + 4u * i, lut[i]);' in native
+    assert 'flipWr(f.sspp, GTA4L_ZOOM_LUT_CTRL_OFF, 1u);' in native
+    assert 'flipWr(f.sspp, regs[4].off, regs[4].val);' in native
     off = native[native.index('void flipOff(uint32_t stage)\n{'):]
     off = off[:off.index('\n}\n')]
     assert off.index('flipZoomRestore();') < off.index('flipLatch(f.origAddr'), 'restore before GOP latch'
