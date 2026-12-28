@@ -510,11 +510,11 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	char target_buf[513];
 +	memcpy(target_buf, target, (size_t)target_size);
 +	target_buf[target_size] = 0;
-+	struct symlink_args request = {.path = scratch + 0x800, .link = scratch};
++	struct symlink_args request = {.path = scratch, .link = scratch + 0x800};
 +	int32_t result = 0;
-+	int error = copyout(target_buf, request.link, (size_t)target_size + 1);
++	int error = copyout(target_buf, request.path, (size_t)target_size + 1);
 +	if (!error) {
-+		error = copyout(path, request.path, strlen(path) + 1);
++		error = copyout(path, request.link, strlen(path) + 1);
 +	}
 +	if (error) {
 +		return error;
@@ -523,9 +523,9 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	if (error == EEXIST) {
 +		error = native_jb_addon_unlink(p, scratch, path);
 +		if (!error) {
-+			error = copyout(target_buf, request.link, (size_t)target_size + 1);
++			error = copyout(target_buf, request.path, (size_t)target_size + 1);
 +			if (!error) {
-+				error = copyout(path, request.path, strlen(path) + 1);
++				error = copyout(path, request.link, strlen(path) + 1);
 +			}
 +			if (!error) {
 +				error = symlink(p, &request, &result);

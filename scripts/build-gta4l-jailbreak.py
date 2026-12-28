@@ -215,37 +215,9 @@ def add_entry(entries, name, kind, mode, data=b'', uid=0, gid=0,
     }
 
 
-def macho_cdhash(data, label):
-    if len(data) < 4 or data[:4] not in (b'\xcf\xfa\xed\xfe', b'\xce\xfa\xed\xfe', b'\xca\xfe\xba\xbe'):
-        return None
-    if data[:4] != b'\xcf\xfa\xed\xfe':
-        return None
-    if len(data) < 32:
-        raise JailbreakError('truncated Mach-O: ' + label)
-    magic, cpu, subtype, filetype, ncmds, sizeofcmds, flags, reserved = \
-        struct.unpack_from('<8I', data, 0)
-    if cpu != 0x0100000c:
-        return None
-    if 32 + sizeofcmds > len(data):
-        raise JailbreakError('truncated Mach-O load commands: ' + label)
-    at = 32
-    signature = None
-    for _ in range(ncmds):
-        if at + 8 > 32 + sizeofcmds:
-            raise JailbreakError('truncated Mach-O command: ' + label)
-        command, size = struct.unpack_from('<II', data, at)
-        if size < 8 or size % 4 or at + size > 32 + sizeofcmds:
-            raise JailbreakError('invalid Mach-O command size: ' + label)
-        if command == 0x1d:
-            if size < 16:
-                raise JailbreakError('truncated code signature command: ' + label)
-            dataoff, datasize = struct.unpack_from('<II', data, at + 8)
-            if dataoff + datasize > len(data):
-                raise JailbreakError('truncated code signature: ' + label)
-            signature = data[dataoff:dataoff + datasize]
-        at += size
-    if at != 32 + sizeofcmds or signature is None:
-        raise JailbreakError('missing or malformed Mach-O signature: ' + label)
+def signature_cdhash(signature, label):
+    if len(signature) < 12:
+        raise JailbreakError('truncated signature: ' + label)
     smagic, slength, entries = struct.unpack_from('>III', signature, 0)
     if smagic != 0xfade0cc0 or slength > len(signature) or entries > 256:
         raise JailbreakError('unexpected signature superblob: ' + label)
@@ -279,6 +251,40 @@ def macho_cdhash(data, label):
     if best is None:
         raise JailbreakError('no CodeDirectory in signature: ' + label)
     return best[1], best[2]
+
+
+def macho_cdhash(data, label):
+    if len(data) < 4 or data[:4] not in (b'\xcf\xfa\xed\xfe', b'\xce\xfa\xed\xfe', b'\xca\xfe\xba\xbe'):
+        return None
+    if data[:4] != b'\xcf\xfa\xed\xfe':
+        return None
+    if len(data) < 32:
+        raise JailbreakError('truncated Mach-O: ' + label)
+    magic, cpu, subtype, filetype, ncmds, sizeofcmds, flags, reserved = \
+        struct.unpack_from('<8I', data, 0)
+    if cpu != 0x0100000c:
+        return None
+    if 32 + sizeofcmds > len(data):
+        raise JailbreakError('truncated Mach-O load commands: ' + label)
+    at = 32
+    signature = None
+    for _ in range(ncmds):
+        if at + 8 > 32 + sizeofcmds:
+            raise JailbreakError('truncated Mach-O command: ' + label)
+        command, size = struct.unpack_from('<II', data, at)
+        if size < 8 or size % 4 or at + size > 32 + sizeofcmds:
+            raise JailbreakError('invalid Mach-O command size: ' + label)
+        if command == 0x1d:
+            if size < 16:
+                raise JailbreakError('truncated code signature command: ' + label)
+            dataoff, datasize = struct.unpack_from('<II', data, at + 8)
+            if dataoff + datasize > len(data):
+                raise JailbreakError('truncated code signature: ' + label)
+            signature = data[dataoff:dataoff + datasize]
+        at += size
+    if at != 32 + sizeofcmds or signature is None:
+        raise JailbreakError('missing or malformed Mach-O signature: ' + label)
+    return signature_cdhash(signature, label)
 
 
 def patch_macho_page(data, offset, replacement, label):
@@ -607,6 +613,10 @@ def collect_extra_addon(entries, machos, path):
         cd = macho_cdhash(body, name)
         if cd:
             machos[name] = cd
+        elif name.endswith('.sig'):
+            cd = signature_cdhash(body, name)
+            if cd:
+                machos[name[:-4]] = cd
     if at != len(data):
         raise JailbreakError('NGPUADD2 trailing data: ' + str(path))
 

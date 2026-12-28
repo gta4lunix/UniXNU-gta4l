@@ -47,7 +47,7 @@ def main():
             'link_jb_apps', 'collect_extra_addon',
             'parse_addon_v3', 'build_trust', 'MAX_ENTRIES = 8192',
             "'staged/'", 'TYPE_SYMLINK', 'patch_trollstorelite',
-            'patch_macho_page', 'TROLLSTORE_PATCH_OFFSET = 0x4580',
+            'patch_macho_page', 'signature_cdhash', 'TROLLSTORE_PATCH_OFFSET = 0x4580',
             "bytes.fromhex('1f2003d5')"):
         assert needle in builder, needle
     patch = PATCH.read_text()
@@ -57,7 +57,8 @@ def main():
             'native_staged_apps_prefs_apply', 'SBShowNonDefaultSystemApps',
             '/private/var/jb', '/private/var/staged_system_apps',
             'gta4l-jb-18-v1', 'staged/', 'native_gpu_addon_install_v3',
-            'GTA4L-JB:'):
+            'GTA4L-JB:', 'struct symlink_args request = {.path = scratch, .link = scratch + 0x800};',
+            'copyout(target_buf, request.path,', 'copyout(path, request.link,'):
         assert needle in patch, needle
     staged = STAGED.read_text()
     assert 'gta4l-apps-18-ls-v8' in staged

@@ -90,11 +90,24 @@ UniXNU menu with no new log generation (the log window stayed at 460/gpu219).
 The fix accepts both NGPUADD2 and NGPUADD3 in `drivers/DarwinBoot` (local
 commit `de2c117`), rebuilds `SILICIUM_UEFI.fd` (SHA-256 `4db774f8…`,
 BootShim+FD `0c387300…`), and repacks the unchanged payload into jb3 BOOT
-`519eced8…` (85,700,608 B, DTB `dc4c719d…` unchanged); 21/21 host gates passed
-including a boot-chain check. jb3 was flashed BOOT-only with full readback
-(pre full p69 `50a4b911…`/jb2 3e441268 -> post full p69 `d263abce…`, image
-region `519eced8…`, tail `38f3660c…`, protected/EFS/vroots/RECOVERY unchanged);
-the tablet is left in TWRP, not booted. Remaining validation requires the owner boot:
-first-boot install timing, Sileo opening with its bundled libzstd/liblzma,
-TrollStore Lite launch with the patched main binary, and Sileo `giveMeRoot`
-setuid behavior on the Data mount.
+`519eced8…`. jb3 booted through XNU (log generation 461, 598 blocks/182,503 B,
+0 missing/torn) and reached launchd, then panicked at 200 s because the merged
+`xpc/launchd.plist` CDHash `edd27bc4…` was not in the trust bundle; `GTA4L-JB`
+also reported 32/77 symlinks created then 45 failures `err=2` because
+`native_jb_addon_symlink` passed the target and destination in reversed
+`symlink_args` fields.
+
+jb4 fixes both: the builder adds detached `.sig` CodeDirectory CDHashes to the
+trust bundle (`jb-trust.bundle` 77,488 B `dbe51a4c…`), and the kernel patch
+passes the target as `symlink_args.path` and destination as `.link` (kernel
+input `adf2ccb8…`, AMFI kernel `80e1c8b4…`). The addon is unchanged
+(25,017,024 B `bad4e00a…`); payload `c0e549d0…` (83,886,080 B, 507,904 B FAT
+free), BOOT `71fc2ea4…` (85,700,608 B, rebuilt firmware embedded); 21/21 host
+gates passed including the boot-chain check. jb4 was flashed BOOT-only with
+full readback (pre full p69 `d263abce…`/jb3 519eced8 -> post full p69
+`99d74a3c…`, image region `71fc2ea4…`, tail `38f3660c…`,
+protected/EFS/vroots/RECOVERY unchanged); the tablet is left in TWRP, not
+booted. Remaining validation requires the owner boot: first-boot install
+timing, Sileo opening with its bundled libzstd/liblzma, TrollStore Lite launch
+with the patched main binary, and Sileo `giveMeRoot` setuid behavior on the
+Data mount.
