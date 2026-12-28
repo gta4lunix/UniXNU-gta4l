@@ -223,6 +223,32 @@ including `/Applications/AppStore.app` (reported under the root union) and
 cryptex view, `/Applications` union and empty AppPlaceholders bind are mounted
 on every boot.
 
+### 2c. 18.7.12 opt-in GPU diagnostic image
+
+GPU acceleration is an opt-in 22H390 diagnostic path only: the base board
+configuration leaves `gta4l-gpu` off and the default image boots the software
+GOP/CPU renderer. The NativeMetal bundle is built on macOS (or by the
+`native-metal` workflow) with `python3 scripts/build-gta4l-native-metal.py
+out/gta4l/native-metal`, then packed into the NGPUADD2 addon and owner trust
+bundle with:
+
+```sh
+python3 scripts/build-gta4l-gpu-addon.py out/gta4l/gpu-addon \
+  --bundle-dir out/gta4l/native-metal \
+  --trust out/gta4l/original-static-system-trust-22H390/original-static-system.bundle \
+  --clients '*,!cameracaptured' --a610-3d 1
+```
+
+Pass `--gpu-addon out/gta4l/gpu-addon/gpu.gpuaddon` and
+`--owner-trust-cache out/gta4l/gpu-addon/gpu-trust.bundle` to the 18.7.12
+payload build together with the boot arguments `gpu-addon=1
+gta4l-gpu-metal=1 gta4l-gpu=6 no-lc=1` (and the normal diagnostic arguments
+needed for the test). The kernel unpacks the addon under `/private/var/ngpu`
+and unions `/System/Library/Extensions` with the bundle. GPU options, registers,
+hardware evidence and the opt-in/default-off limits are recorded in
+[gpu-audit.md](gpu-audit.md); do not treat the GPU diagnostic image as the
+release/default boot path.
+
 ## 3. Board inputs
 
 The kernel archive builders read these files from the ignored `out/gta4l/`
