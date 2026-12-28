@@ -49,6 +49,7 @@ def main():
             'parse_addon_v3', 'build_trust', 'MAX_ENTRIES = 8192',
             "'staged/'", 'TYPE_SYMLINK', 'patch_trollstorelite',
             'patch_macho_page', 'signature_cdhash', 'TROLLSTORE_PATCH_OFFSET = 0x4580',
+            'jb/.installed_dopamine',
             "bytes.fromhex('1f2003d5')"):
         assert needle in builder, needle
     patch = PATCH.read_text()

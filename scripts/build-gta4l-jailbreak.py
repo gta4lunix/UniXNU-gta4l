@@ -769,6 +769,9 @@ def build(args):
     machos = {}
     add_entry(entries, 'jb', TYPE_DIR, 0o755)
     trimmed = collect_bootstrap(bootstrap, entries, machos)
+    # Sileo identifies the Procursus rootless bootstrap through a jailbreak marker; without it it
+    # falls back to rootful paths (/bin/mkdir etc., absent on iOS 18) and cannot create sileolists.
+    add_entry(entries, 'jb/.installed_dopamine', TYPE_FILE, 0o644, b'')
     # The rootless bootstrap owns /var/jb/var/mobile; keep mobile's ownership.
     if 'jb/var/mobile' in entries:
         entries['jb/var/mobile']['uid'] = 501
