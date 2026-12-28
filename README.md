@@ -18,7 +18,7 @@ booted.
 
 | Area | State |
 | --- | --- |
-| Boot chain | Mu-Silicium UEFI → UniXNU menu → DarwinBoot → XNU from a BOOT-partition image (Android boot v1, 80 MiB payload inside the 100,663,296-byte BOOT partition). 17.7.11 and 18.7.12 are selected by the OS profile; the 18 splash logo argument is explicit on its command line |
+| Boot chain | Mu-Silicium UEFI → UniXNU menu → DarwinBoot → XNU from a BOOT-partition image (Android boot v1, 80 MiB 17.7.11 / 94 MiB 18.7.12 payload inside the 100,663,296-byte BOOT partition). 17.7.11 and 18.7.12 are selected by the OS profile; the 18 splash logo argument is explicit on its command line |
 | CPU | 8 cores (4× A53 + 4× A73), PSCI, GICv3, timer on PPI 3 (INTID 19), SPI-IPI base 536, `qcom,cpufreq-hw` top rows (1804/2016 MHz) |
 | Storage | Native SDHCI v5 eMMC driver. OS and SystemOS are read from userdata through VerifiedRoot-signed windows (~27 MB/s). Persistent Data is opt-in and still slow; the store has a full read-back/audit path and the log window is gated for both profiles |
 | Display | Legacy GOP framebuffer at `0x5c000000`, 1200×2000, with AppleARMBacklight brightness and panel power control. On 18.7.12 GPU mode 6 and the NativeMetal bundle/addon are default-on in code (`gta4l-gpu=0`/`gpu-addon=0` opt out), with the GOP/CPU renderer as fallback; 17.7.11 stays opt-in. 18.7.12 first frame is ~4:10–4:25 in the Gen 137–141 boots (one 307 s outlier) |
@@ -84,7 +84,7 @@ source revisions, the userdata and kernel bootstrap order, the image recipe
 and the host tests.
 
 `scripts/package.sh` is the verbatim UniXNU template. `board.toml` sets an
-80 MiB payload that fits the 100,663,296-byte BOOT partition; the 18.7.12
+80 MiB 17.7.11 payload and a 94 MiB 18.7.12 payload that fit the 100,663,296-byte BOOT partition; the 18.7.12
 profile keeps `gta4l-boot-logo=1` on its explicit command line and compiles
 10 shared system-routing defaults (246 B), while confirmed hardware services
 default on in their drivers and 17.7.11 keeps explicit arguments only. The

@@ -64,15 +64,19 @@ python3 -B scripts/build-gta4l-jailbreak.py \
 ```
 
 Use the generated `jb.addon` as `--gpu-addon` and `jb-trust.bundle` as
-`--owner-trust-cache`. The combined addon is 34,500,832 B (about 33 MiB), so the payload must
-be raised to 94 MiB (`size_mib = 94`; the BOOT partition allows 94.27 MiB at
-the observed boot-image overhead) and the boot image must be rechecked for the
-100,663,296-byte BOOT limit. The existing 80 MiB payload cannot carry it.
+`--owner-trust-cache`. The combined addon is 34,500,832 B, so the 18.7.12
+payload override sets `size_mib = 94`; the BOOT partition allows 94.27 MiB at
+the observed boot-image overhead. The resulting `jb1` boot image is
+100,380,672 B (24,507 blocks), leaving 282,624 B inside the 100,663,296-byte
+BOOT partition. The 17.7.11 profile keeps 80 MiB.
 
 ## Status
 
-Host builder and kernel patch are implemented and host-tested; the image has
-not yet been flashed or booted. Remaining validation items are the first
-boot install timing (~103 MB of files into Data), Sileo opening with its
+The `jb1` image (kernel `4d15ab85…`, AMFI kernel `c3bffa83…`, payload
+`ab239044…` 98,566,144 B, BOOT `887e05ad…` 100,380,672 B) passed 20/20 host
+gates and was written BOOT-only with full readback (`post full p69 a9e1e633…`,
+tail/protected/EFS/vroots/RECOVERY unchanged, staging removed); the tablet was
+left in TWRP without booting it. Remaining validation requires the owner boot:
+first-boot install timing (~103 MB of files into Data), Sileo opening with its
 bundled libzstd/liblzma, TrollStore Lite launch with the patched main binary,
 and Sileo `giveMeRoot` setuid behavior on the Data mount.

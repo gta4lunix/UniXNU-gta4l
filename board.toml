@@ -345,8 +345,9 @@ unique_chip_id = "required"
 # The UniXNU checkout, relative to this repository: scripts/package.sh reads it.
 unixnu = "../UniXNU"
 # BOOT partition size of the captured SM-T505N layout. The diagnostic images and
-# both partition snapshots are exactly this size. The release payload is
-# 80 MiB, so boot.img fits BOOT; see docs/building.md.
+# both partition snapshots are exactly this size. The 17.7.11 payload is 80 MiB
+# and the 18.7.12 payload is 94 MiB (the jailbreak addon), so both boot.img
+# images fit BOOT; see docs/building.md and docs/jailbreak.md.
 boot_partition_bytes = 100663296
 
 [package.defconfig]
@@ -356,6 +357,9 @@ boot_partition_bytes = 100663296
 # 22H390 parity pass: the 17 owner userspace path and CPU services are in;
 # the ABI-bound archives stay out until their 22H390 bindings are measured.
 [os_overrides."ipados-18.7.12-22H390".payload]
+# The rootless jailbreak addon is 34.5 MB; 94 MiB keeps the 18.7.12 payload
+# inside the 100,663,296-byte BOOT partition (17.7.11 keeps 80 MiB).
+size_mib = 94
 # Board-stable system routing lives in configs/gta4l_18_bootargs and is
 # compiled into the kernel; PE_parse_boot_argn falls back to it when a key is
 # absent from the command line (the command line wins, key=0 opts out).
