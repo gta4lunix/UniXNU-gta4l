@@ -138,3 +138,26 @@ unchanged, battery 100%); the tablet is left in TWRP, not booted. Remaining
 validation requires the owner boot: Sileo opening with the `/private/var/jb`
 liblzma/libzstd libraries, Sileo `giveMeRoot` setuid/root behavior, TrollStore
 Lite launch with the patched main binary, and Sileo package operations.
+
+The owner booted jb5: Sileo opened to the Packages tab with installed packages
+and updates, but updating packages failed with `An unknown error occurred. The
+folder "apt.procurs.us_dists_1900_main_binary-iphoneos-arm64_Packages" doesn't
+exist.` Sileo decides the bootstrap from marker files: with `.procursus_strapped`
+but no `.installed_dopamine`/`.installed_fugu15max`, its `Jailbreak.bootstrap`
+falls back to `other_strap`, so `CommandPath.rm`/`mkdir`/`chmod`/`mv`/`cp` use
+`/bin/...` (absent on iPadOS 18) instead of `/var/jb/usr/bin/...`.
+`DependencyResolverAccelerator` therefore never creates
+`/var/jb/var/lib/apt/sileolists`, and its write to
+`sileolists/apt.procurs.us_dists_1900_main_binary-iphoneos-arm64_Packages`
+fails with that folder error.
+
+jb6 makes the builder emit `/var/jb/.installed_dopamine` (0644, root:root) so
+Sileo selects the Procursus rootless bootstrap paths. Addon
+`e9043d99…` (25,017,096 B, 1,097 entries), trust `dbe51a4c…` unchanged, kernel
+input `52eeb7dd…`, AMFI `828bb3a0…`, payload `c9c318a1…` (83,886,080 B,
+507,904 B FAT free), BOOT `17ce6f42…` (85,700,608 B); 21/21 host gates passed.
+jb6 was flashed BOOT-only with full readback (pre full p69
+`88d2e4f9…`/jb5 `4e60e5f3…` -> post full p69 `c4d236ab…`, image region
+`17ce6f42…`, tail `38f3660c…`, protected/EFS/vroots/RECOVERY unchanged,
+battery 90% Charging); the tablet is left in TWRP, not booted. Next: owner
+boot and test Sileo source refresh, package update and install operations.
