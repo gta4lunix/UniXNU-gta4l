@@ -69,7 +69,7 @@ gta4l_present_stage_at(uint64_t prev, uint64_t tick, uint64_t request, uint64_t 
 #define GTA4L_PRESENT_TPL1_A2D_SRC_TEXTURE_INFO 0xb4c0u	/* INFO, SIZE, BASE lo, BASE hi, PITCH */
 /* PM4 type-7 opcodes and A6XX event numbers (Mesa adreno_pm4.xml). */
 #define GTA4L_PRESENT_CP_WAIT_FOR_IDLE 38u
-#define GTA4L_PRESENT_CP_EXEC_CS 33u
+#define GTA4L_PRESENT_CP_EXEC_CS 51u
 #define GTA4L_PRESENT_CP_BLIT 44u
 #define GTA4L_PRESENT_CP_LOAD_STATE6_FRAG 52u
 #define GTA4L_PRESENT_CP_SET_DRAW_STATE 67u

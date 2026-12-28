@@ -201,6 +201,11 @@ main(void)
 	CHECK(reg_at(w, n, GTA4L_PRESENT_RB_CCU_CNTL, 1) > 0 && w[reg_at(w, n, GTA4L_PRESENT_RB_CCU_CNTL, 1)] == 0x01000001u);
 	CHECK(w[0] == gta4l_pm4_type7(GTA4L_CP_EVENT_WRITE, 1u) && w[1] == 0x31u);
 	CHECK(w[n - 1] == gta4l_pm4_type7(GTA4L_CP_WAIT_FOR_IDLE, 0u));
+	// PM4 opcodes are the A6XX values from Mesa's adreno_pm4.xml (CP_EXEC_CS is 0x33, not CP_REG_RMW 0x21).
+	CHECK(GTA4L_PRESENT_CP_WAIT_FOR_IDLE == 0x26u && GTA4L_PRESENT_CP_EXEC_CS == 0x33u &&
+	      GTA4L_PRESENT_CP_BLIT == 0x2cu && GTA4L_PRESENT_CP_LOAD_STATE6_FRAG == 0x34u &&
+	      GTA4L_PRESENT_CP_SET_DRAW_STATE == 0x43u && GTA4L_PRESENT_CP_EVENT_WRITE == 0x46u &&
+	      GTA4L_PRESENT_CP_REG_TO_MEM == 0x3eu && GTA4L_PRESENT_CP_SET_MARKER == 0x65u);
 	// Encoders agree with Gta4lGpuHw.c for every register and opcode width the job uses.
 	for (uint32_t reg = 0; reg < 0x10000u; reg += 7u)
 		for (uint32_t count = 1; count < 8u; ++count) CHECK(gta4l_present_pkt4(reg, count) == gta4l_pm4_type4(reg, count));
