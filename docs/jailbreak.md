@@ -173,6 +173,32 @@ B, 507,904 B FAT free), BOOT `a20790aa…` (85,700,608 B); 21/21 host gates
 passed. jb7 was flashed BOOT-only with full readback (pre full p69
 `c4d236ab…`/jb6 `17ce6f42…` -> post full p69 `c5880d6d…`, image region
 `a20790aa…`, tail `38f3660c…`, protected/EFS/vroots/RECOVERY unchanged,
-battery 83% Charging); the tablet is left in TWRP, not booted. Next: owner
-boot, confirm `GTA4L-JB entries=1097 failed=0`, then test Sileo source
-refresh, package update and install operations.
+battery 83% Charging); the tablet is left in TWRP, not booted.
+
+The owner booted jb7 and got the same Sileo folder error. The jb7 log
+(generation 465, 1,846 blocks/714,144 B, 0 missing/torn) shows `GTA4L-JB
+entries=1086 files=834 dirs=175 links=77 failed=0`, confirming the v2
+reinstall and `.installed_dopamine` install. Read-only TWRP inspection of
+Data and the unified trace then found the real failure: Sileo runs as UID
+501 and requests persona 99 with UID/GID 0 for privileged helpers, but XNU's
+`spawn_validate_persona` rejects zero credentials from non-root callers with
+`EPERM`; Sileo ignores the failed spawns and `/var/jb/var/lib/apt/sileolists`
+is never created. `patches/xnu-11417/gta4l-jailbreak-persona.patch` allows
+the zero UID/GID persona only when the caller also holds
+`com.apple.private.spawn-subsystem-root` (Sileo does).
+
+jb8 also carries the Files/persona subagent's
+`patches/xnu-11417/gta4l-persona-data.patch` (before launchd, idempotently
+creates `PersonaVolumes`, `keybags`, `keybags/backup` 0:0 0755 and repairs
+`mobile/tmp` 501:501 0755, preserving keys/manifests), since the seed lacks
+those provisioning dirs and Files/fileproviderd had no default persona.
+Kernel input `58854896…`, AMFI `9e8ee9a6…`, addon `e9043d99…` and trust
+`dbe51a4c…` unchanged, payload `bd2e2545…` (83,886,080 B, 507,904 B FAT
+free), BOOT `590e9ddc…` (85,700,608 B); 21/21 host gates plus
+`test-gta4l-persona-data.py` passed. jb8 was flashed BOOT-only with full
+readback (pre full p69 `c5880d6d…`/jb7 `a20790aa…` -> post full p69
+`dc436f07…`, image region `590e9ddc…`, tail `38f3660c…`,
+protected/EFS/vroots/RECOVERY unchanged, battery 87% -> 88% Charging); the
+tablet is left in TWRP, not booted. Next: owner boot, check
+`GTA4L-PERSONA-DATA: ok=4 ... failed=0`, then test Sileo package updates and
+Files/picker access.
