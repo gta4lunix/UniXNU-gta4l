@@ -82,9 +82,19 @@ jailbreak addon inside the 80 MiB payload: `jb.addon` is now 25,017,024 B
 (SHA-256 `bad4e00a…`, 1,096 entries), `jb-trust.bundle` 77,464 B
 (`24a16700…`), payload `9c84e300…` (83,886,080 B, 507,904 B FAT free), BOOT
 `3e441268…` (85,700,608 B) with kernel `4d15ab85…`/AMFI `c3bffa83…`; 20/20
-host gates passed. It was flashed BOOT-only with full readback (pre full p69
-a9e1e633/jb1 887e05ad -> post full p69 50a4b911, image region 3e441268, tail
-38f3660c, protected/EFS/vroots/RECOVERY unchanged); the tablet is left in TWRP,
-not booted. Remaining validation requires the owner boot: first-boot install timing, Sileo opening with its bundled
-libzstd/liblzma, TrollStore Lite launch with the patched main binary, and
-Sileo `giveMeRoot` setuid behavior on the Data mount.
+host gates passed. jb2 was flashed BOOT-only, but its boot stopped before XNU:
+DarwinBoot.c accepted only the NGPUADD2 addon magic and returned
+`EFI_COMPROMISED_DATA` for NGPUADD3 after drawing the splash, returning to the
+UniXNU menu with no new log generation (the log window stayed at 460/gpu219).
+
+The fix accepts both NGPUADD2 and NGPUADD3 in `drivers/DarwinBoot` (local
+commit `de2c117`), rebuilds `SILICIUM_UEFI.fd` (SHA-256 `4db774f8…`,
+BootShim+FD `0c387300…`), and repacks the unchanged payload into jb3 BOOT
+`519eced8…` (85,700,608 B, DTB `dc4c719d…` unchanged); 21/21 host gates passed
+including a boot-chain check. jb3 was flashed BOOT-only with full readback
+(pre full p69 `50a4b911…`/jb2 3e441268 -> post full p69 `d263abce…`, image
+region `519eced8…`, tail `38f3660c…`, protected/EFS/vroots/RECOVERY unchanged);
+the tablet is left in TWRP, not booted. Remaining validation requires the owner boot:
+first-boot install timing, Sileo opening with its bundled libzstd/liblzma,
+TrollStore Lite launch with the patched main binary, and Sileo `giveMeRoot`
+setuid behavior on the Data mount.
