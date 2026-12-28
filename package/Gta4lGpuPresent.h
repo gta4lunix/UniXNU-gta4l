@@ -69,10 +69,14 @@ gta4l_present_stage_at(uint64_t prev, uint64_t tick, uint64_t request, uint64_t 
 #define GTA4L_PRESENT_TPL1_A2D_SRC_TEXTURE_INFO 0xb4c0u	/* INFO, SIZE, BASE lo, BASE hi, PITCH */
 /* PM4 type-7 opcodes and A6XX event numbers (Mesa adreno_pm4.xml). */
 #define GTA4L_PRESENT_CP_WAIT_FOR_IDLE 38u
+#define GTA4L_PRESENT_CP_EXEC_CS 33u
 #define GTA4L_PRESENT_CP_BLIT 44u
+#define GTA4L_PRESENT_CP_LOAD_STATE6_FRAG 52u
+#define GTA4L_PRESENT_CP_SET_DRAW_STATE 67u
 #define GTA4L_PRESENT_CP_EVENT_WRITE 70u
 #define GTA4L_PRESENT_CP_REG_TO_MEM 62u
 #define GTA4L_PRESENT_CP_SET_MARKER 101u
+#define GTA4L_PRESENT_RM6_COMPUTE 8u
 #define GTA4L_PRESENT_BLIT_OP_SCALE 3u
 #define GTA4L_PRESENT_RM6_BLIT2DSCALE 12u
 #define GTA4L_PRESENT_PC_CCU_INVALIDATE_DEPTH 24u
@@ -80,6 +84,7 @@ gta4l_present_stage_at(uint64_t prev, uint64_t tick, uint64_t request, uint64_t 
 #define GTA4L_PRESENT_PC_CCU_FLUSH_DEPTH_TS 28u
 #define GTA4L_PRESENT_PC_CCU_FLUSH_COLOR_TS 29u
 #define GTA4L_PRESENT_CACHE_INVALIDATE 49u	/* 0x31, the A6XX variant */
+#define GTA4L_PRESENT_CACHE_FLUSH_TS 4u	/* UCHE clean with timestamp, Mesa FD_CACHE_CLEAN on A6XX */
 #define GTA4L_PRESENT_CP_ALWAYS_ON_COUNTER 0x0980u	/* 64-bit, readable from an IB (outside msm's a6xx CP_PROTECT ranges) */
 /* BGRA8 UNORM, linear, colour swap WXYZ on both sides, write mask 0xf, R2D_UNORM8 (Mesa's words for this format). */
 #define GTA4L_PRESENT_SRC_INFO_BGRA8 0x00500430u	/* FMT6_8_8_8_8_UNORM | WXYZ << 10 | UNK20 | UNK22 */
@@ -192,7 +197,8 @@ gta4l_present_reg(struct gta4l_present_writer *w, uint32_t reg, const uint32_t *
 static inline void
 gta4l_present_event(struct gta4l_present_writer *w, uint32_t event, uint64_t ts)
 {
-	const int stamped = event == GTA4L_PRESENT_PC_CCU_FLUSH_COLOR_TS || event == GTA4L_PRESENT_PC_CCU_FLUSH_DEPTH_TS;
+	const int stamped = event == GTA4L_PRESENT_PC_CCU_FLUSH_COLOR_TS || event == GTA4L_PRESENT_PC_CCU_FLUSH_DEPTH_TS ||
+	    event == GTA4L_PRESENT_CACHE_FLUSH_TS;
 	gta4l_present_put(w, gta4l_present_pkt7(GTA4L_PRESENT_CP_EVENT_WRITE, stamped ? 4u : 1u));
 	gta4l_present_put(w, event & 0xffu);
 	if (stamped) {

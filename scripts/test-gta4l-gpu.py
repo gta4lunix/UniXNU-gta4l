@@ -40,6 +40,7 @@ VENDOR = ROOT / 'package' / 'Gta4lTouchVendor.c'
 HW_TEST = ROOT / 'scripts' / 'test-gta4l-gpu-hw.c'
 BRINGUP_TEST = ROOT / 'scripts' / 'test-gta4l-gpu-bringup.c'
 PRESENT_HEADER = ROOT / 'package' / 'Gta4lGpuPresent.h'
+CS_HEADER = ROOT / 'package' / 'Gta4lGpuCs.h'
 PRESENT_TEST = ROOT / 'scripts' / 'test-gta4l-gpu-present.c'
 WORK_HEADER = ROOT / 'package' / 'Gta4lGpuWork.h'
 WORK_TEST = ROOT / 'scripts' / 'test-gta4l-gpu-work.c'
@@ -233,7 +234,7 @@ def check_clock_policy():
 
 def check_present_static():
     native = NATIVE.read_text()
-    assert '#include "Gta4lGpuPresent.h"' in native
+    assert '#include "Gta4lGpuPresent.h"' in native and '#include "Gta4lGpuCs.h"' in native
     assert 'extern "C" int gta4l_gpu_present(' in native
     assert 'PE_parse_boot_argn("gta4l-fb-gpu", &gFbGpu' in native
     assert re.search(r'^uint32_t gFbGpu, gFbGpuTimeoutUs = 50000, gFbGpuAsync;$', native,
@@ -333,7 +334,7 @@ def check_present_static():
     back_submit = back_submit[:back_submit.index('\n}\n')]
     assert back_submit.index('gBackWatchRec = recoveries;') < back_submit.index('&gBackWatchFence, reply.fence')
     retire_one = native[native.index('uint32_t presentRetireOne(uint64_t fence, uint32_t recoveries, bool scanJob, '
-                                     'bool backStamped, bool settled)\n{'):]
+                                     'bool backStamped, bool settled, bool csBack)\n{'):]
     retire_one = retire_one[:retire_one.index('\n}\n')]
     foreign = retire_one[retire_one.index('!= recoveries && settled'):retire_one.index('} else if (native_adreno_recovery')]
     assert 'p.dead' not in foreign and 'return' not in foreign and 'gBackForeign = true;' in foreign
@@ -359,8 +360,32 @@ def check_present_static():
     for path in ROOT.glob('configs/*'):
         text = path.read_text()
         for arg in ('gta4l-fb-flip-back-wait', 'gta4l-fb-flip-exact-fence',
-                    'gta4l-fb-damage-hist', 'gta4l-fb-event-log', 'gta4l-fb-dmg-dbg'):
+                    'gta4l-fb-damage-hist', 'gta4l-fb-event-log', 'gta4l-fb-dmg-dbg',
+                    'gta4l-fb-cs'):
             assert arg not in text, f'{arg} in {path.name}'
+    # gpu204: gta4l-fb-cs=1 is default-off; the shader BO is optional (allocation or upload failure keeps A2D), the compute
+    # job shares the flip copy-back submission/fence/retirement path, and every unsupported copy falls back to A2D.
+    assert re.search(r'^uint32_t gFbCs;', native, flags=re.M)
+    assert 'PE_parse_boot_argn("gta4l-fb-cs", &gFbCs' in native
+    assert 'if (gFbCs > 1) gFbCs = 0;' in native
+    cs_header = CS_HEADER.read_text()
+    for needle in ('gta4l_cs_eligible(', 'gta4l_cs_job(', 'GTA4L_CS_MIN_BYTES', 'GTA4L_CS_IB_MAX_WORDS',
+                   'static const uint32_t gta4l_cs_bin[64]'):
+        assert needle in cs_header, needle
+    assert 'kPresentCsIova = GpuClientVaStart + 0x101000' in native
+    assert 'gta4l_cs_job(gPresentWords, GTA4L_CS_IB_MAX_WORDS, copy, kPresentCsIova, &csOpts)' in native
+    assert 'gta4l_cs_eligible(copy)' in native
+    assert 'gPresentCsFallback = gPresentCsFallback + 1;' in native
+    assert 'p.csHandle' in native and 'present cs unavailable status=0x%x fallback=a2d' in native
+    assert 'GTA4L_CS_SIZEDWORDS' in native and 'gta4l_cs_bin[i]' in native
+    assert 'pendingFlipCs' in native and 'const bool csBack = p.pendingFlipCs;' in native
+    assert 'gPresentCsCpJobs = gPresentCsCpJobs + 1;' in native
+    assert 'gPresentCsBytes = gPresentCsBytes + uint64_t(copy->width) * copy->height * 4u;' in native
+    assert 'GN_LOG("metal cs t=%u %s", tick, cs)' in native
+    assert 'pendingFlipCs = false;' in native
+    assert back_submit.index('gta4l_cs_job(') < back_submit.index('gPresentWords[i]')
+    assert 'submit.reserved = NativeAdrenoSubmitScopedImports | 2u;' in back_submit
+    assert 'gta4l_present_job(gPresentWords, GTA4L_PRESENT_IB_MAX_WORDS, copy, 1u, &backOpts)' in back_submit
 
 
 def check_docs():
@@ -370,6 +395,7 @@ def check_docs():
     audit = AUDIT.read_text()
     assert 'Gta4lGpuProbe.c' in audit and 'test-gta4l-gpu.py' in audit
     assert '0x55615000' in audit
+    assert 'gta4l-fb-cs=1' in boot
 
 
 ADAPTER_STUBS = {
@@ -576,7 +602,7 @@ def main():
     args = parser.parse_args()
     inputs = [HEADER, CORE, PROBE, WIFI_CORE, WIFI_HEADER, TEST_C,
               ADAPTER_TEST, HW_HEADER, HW, BRINGUP, VENDOR, HW_TEST,
-              BRINGUP_TEST, PRESENT_HEADER, PRESENT_TEST, WORK_HEADER, WORK_TEST,
+              BRINGUP_TEST, PRESENT_HEADER, CS_HEADER, PRESENT_TEST, WORK_HEADER, WORK_TEST,
               PACING_TEST, NATIVE, DISPLAY,
               BUILD, PATCH, AUDIT, BOOT_ARGS, BOARD,
               PAYLOAD_CHECK, DEFAULTS, *DEFCONFIGS, *SERIES]

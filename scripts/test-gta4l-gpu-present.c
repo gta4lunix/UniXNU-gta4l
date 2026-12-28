@@ -9,6 +9,7 @@
 
 #include "Gta4lGpuHw.h"
 #include "Gta4lGpuPresent.h"
+#include "Gta4lGpuCs.h"
 #include "frame-pulse.h"
 
 static unsigned checks, failures;
@@ -553,6 +554,185 @@ main(void)
 			}
 		}
 		CHECK(1);
+	}
+
+
+	// gpu204: gta4l-fb-cs A610 compute copyback job, addressing, guard regions and refusals.
+	{
+		const uint64_t cs_shader = 0x100101000ull, cs_ts = TS, cs_stamps = BACK_STAMPS;
+		const struct gta4l_cs_opts cs_plain = {cs_ts, 0u}, cs_stamped = {cs_ts, cs_stamps};
+		uint32_t cw[GTA4L_CS_IB_MAX_WORDS + 8u];
+		memset(cw, 0xa5, sizeof cw);
+		CHECK(GTA4L_CS_SIZE == 256u && GTA4L_CS_SIZEDWORDS == 64u && GTA4L_CS_INSTRLEN == 2u &&
+		      GTA4L_CS_CONSTLEN == 4u && GTA4L_CS_LOCAL_SIZE == 64u);
+		CHECK(gta4l_cs_bin[0] == 0x200600c0u && gta4l_cs_bin[63] == 0u);
+		const struct gta4l_present_copy csfull = back;
+		struct gta4l_present_copy cscut;
+		CHECK(gta4l_present_copy_rect(&csfull, 37u, 200u, 300u, 400u, &cscut));
+		CHECK(cscut.width == 320u && cscut.height == 400u);
+		CHECK(gta4l_cs_eligible(&csfull) && gta4l_cs_eligible(&cscut));
+		uint32_t csn = gta4l_cs_job(cw, GTA4L_CS_IB_MAX_WORDS, &csfull, cs_shader, &cs_stamped);
+		CHECK(csn == 216u && csn <= GTA4L_CS_IB_MAX_WORDS && cw[csn] == 0xa5a5a5a5u);
+		unsigned csblits = 1u, csevents = 0u, cswfis = 0u;
+		CHECK(walk(cw, csn, &csblits, &csevents, &cswfis) && csblits == 0u && cswfis >= 3u);
+		const int csbase = reg_at(cw, csn, 0x0a9b4u, 0);
+		const int csreg = reg_at(cw, csn, 0x0a9b0u, 0), csconf = reg_at(cw, csn, 0xb997u, 0);
+		CHECK(csbase > 0 && csreg > 0 && csconf > 0);
+		if (csbase > 0 && csreg > 0 && csconf > 0) {
+			CHECK(cw[csbase] == (uint32_t)cs_shader && cw[csbase + 1] == (uint32_t)(cs_shader >> 32));
+			CHECK(cw[csreg] == 0x80104180u && cw[csconf] == 0x00fcfcc0u);
+		}
+		const int cspre = op_at(cw, csn, GTA4L_PRESENT_CP_LOAD_STATE6_FRAG, 0);
+		const int cscon = op_at(cw, csn, GTA4L_PRESENT_CP_LOAD_STATE6_FRAG, 1);
+		CHECK(cspre > 0 && cscon > 0 && op_at(cw, csn, GTA4L_PRESENT_CP_LOAD_STATE6_FRAG, 2) < 0);
+		if (cspre > 0 && cscon > 0) {
+			CHECK(cw[cspre] == gta4l_present_pkt7(GTA4L_PRESENT_CP_LOAD_STATE6_FRAG, 3u));
+			CHECK(cw[cspre + 1] == 0x00b60000u);
+			CHECK(cw[cspre + 2] == (uint32_t)cs_shader && cw[cspre + 3] == (uint32_t)(cs_shader >> 32));
+			CHECK(cw[cscon] == gta4l_present_pkt7(GTA4L_PRESENT_CP_LOAD_STATE6_FRAG, 19u));
+			CHECK(cw[cscon + 1] == 0x01344000u && cw[cscon + 2] == 0u && cw[cscon + 3] == 0u);
+			CHECK(cw[cscon + 4] == (uint32_t)csfull.src && cw[cscon + 5] == (uint32_t)(csfull.src >> 32));
+			CHECK(cw[cscon + 6] == (uint32_t)csfull.dst && cw[cscon + 7] == (uint32_t)(csfull.dst >> 32));
+			CHECK(cw[cscon + 8] == csfull.src_pitch / 4u && cw[cscon + 9] == csfull.dst_pitch / 4u);
+			CHECK(cw[cscon + 10] == csfull.width / 4u);
+			for (unsigned k = 11u; k < 20u; ++k) CHECK(cw[cscon + k] == 0u);
+		}
+		const int csmk = op_at(cw, csn, GTA4L_PRESENT_CP_SET_MARKER, 0);
+		const int csnd = reg_at(cw, csn, 0x0b990u, 0);
+		const int csex = op_at(cw, csn, GTA4L_PRESENT_CP_EXEC_CS, 0);
+		CHECK(csmk > 0 && csnd > 0 && csex > 0);
+		if (csmk > 0 && csnd > 0 && csex > 0) {
+			CHECK(cw[csmk + 1] == GTA4L_PRESENT_RM6_COMPUTE);
+			CHECK(cw[csnd] == 0x000000ffu && cw[csnd + 1] == 320u && cw[csnd + 2] == 0u);
+			CHECK(cw[csnd + 3] == 2000u && cw[csnd + 4] == 0u && cw[csnd + 5] == 1u && cw[csnd + 6] == 0u);
+			CHECK(cw[csex] == gta4l_present_pkt7(GTA4L_PRESENT_CP_EXEC_CS, 4u));
+			CHECK(cw[csex + 1] == 0u && cw[csex + 2] == 5u && cw[csex + 3] == 2000u && cw[csex + 4] == 1u);
+		}
+		const int css0 = op_at(cw, csn, GTA4L_PRESENT_CP_REG_TO_MEM, 0);
+		const int css1 = op_at(cw, csn, GTA4L_PRESENT_CP_REG_TO_MEM, 1);
+		const int css2 = op_at(cw, csn, GTA4L_PRESENT_CP_REG_TO_MEM, 2);
+		CHECK(css0 > 0 && css1 > css0 && css2 > css1 && op_at(cw, csn, GTA4L_PRESENT_CP_REG_TO_MEM, 3) < 0);
+		if (css0 > 0 && css1 > 0 && css2 > 0 && csex > 0) {
+			const int cat[3] = {css0, css1, css2};
+			for (unsigned k = 0; k < 3u; ++k) {
+				CHECK(cw[cat[k]] == gta4l_present_pkt7(GTA4L_PRESENT_CP_REG_TO_MEM, 3u));
+				CHECK(cw[cat[k] + 1] == (0x0980u | (2u << 18) | (1u << 30)));
+				CHECK(cw[cat[k] + 2] == (uint32_t)(cs_stamps + 8u * k));
+				CHECK(cw[cat[k] + 3] == (uint32_t)((cs_stamps + 8u * k) >> 32));
+			}
+			CHECK(css0 < csex && csex < css1 && css1 < css2);
+		}
+		memset(cw, 0xa5, sizeof cw);
+		CHECK(gta4l_cs_job(cw, GTA4L_CS_IB_MAX_WORDS, &csfull, cs_shader, &cs_plain) == 203u);
+		csn = gta4l_cs_job(cw, GTA4L_CS_IB_MAX_WORDS, &cscut, cs_shader, &cs_stamped);
+		CHECK(csn == 216u);
+		{
+			const int c2 = op_at(cw, csn, GTA4L_PRESENT_CP_LOAD_STATE6_FRAG, 1);
+			const int n2 = reg_at(cw, csn, 0x0b990u, 0);
+			const int x2 = op_at(cw, csn, GTA4L_PRESENT_CP_EXEC_CS, 0);
+			CHECK(c2 > 0 && n2 > 0 && x2 > 0);
+			if (c2 > 0 && n2 > 0 && x2 > 0) {
+				CHECK(cw[c2 + 4] == (uint32_t)cscut.src && cw[c2 + 5] == (uint32_t)(cscut.src >> 32));
+				CHECK(cw[c2 + 6] == (uint32_t)cscut.dst && cw[c2 + 7] == (uint32_t)(cscut.dst >> 32));
+				CHECK(cw[c2 + 8] == cscut.src_pitch / 4u && cw[c2 + 9] == cscut.dst_pitch / 4u);
+				CHECK(cw[c2 + 10] == cscut.width / 4u);
+				CHECK(cw[n2 + 1] == 128u && cw[n2 + 3] == 400u && cw[n2 + 5] == 1u);
+				CHECK(cw[x2 + 2] == 2u && cw[x2 + 3] == 400u && cw[x2 + 4] == 1u);
+			}
+		}
+		// Refusals: small, unaligned width, overlapping spans, preconditions and options.
+		struct gta4l_present_copy csbad = csfull;
+		csbad.width = 64u; csbad.height = 16u; CHECK(!gta4l_cs_eligible(&csbad));
+		csbad = csfull; csbad.width = 1201u; CHECK(!gta4l_cs_eligible(&csbad));
+		csbad = csfull; csbad.dst = csfull.src + 64u; CHECK(!gta4l_cs_eligible(&csbad));
+		csbad = csfull; csbad.src &= ~63ull;
+		csbad = csfull; csbad.src += 16u; CHECK(!gta4l_cs_eligible(&csbad));
+		csbad = csfull; csbad.width = 0u; CHECK(!gta4l_cs_eligible(&csbad));
+		csbad = csfull; csbad.src_pitch = 4864u + 4u; CHECK(!gta4l_cs_eligible(&csbad));
+		CHECK(!gta4l_cs_job(cw, GTA4L_CS_IB_MAX_WORDS, &csfull, cs_shader + 64u, &cs_stamped));
+		CHECK(!gta4l_cs_job(cw, GTA4L_CS_IB_MAX_WORDS, &csfull, 0u, &cs_stamped));
+		const struct gta4l_cs_opts cs_nots = {0u, 0u}, cs_odd = {cs_ts, cs_stamps + 4u};
+		CHECK(!gta4l_cs_job(cw, GTA4L_CS_IB_MAX_WORDS, &csfull, cs_shader, &cs_nots));
+		CHECK(!gta4l_cs_job(cw, GTA4L_CS_IB_MAX_WORDS, &csfull, cs_shader, &cs_odd));
+		CHECK(!gta4l_cs_job(NULL, GTA4L_CS_IB_MAX_WORDS, &csfull, cs_shader, &cs_stamped));
+		CHECK(!gta4l_cs_job(cw, GTA4L_CS_IB_MAX_WORDS, NULL, cs_shader, &cs_stamped));
+		CHECK(!gta4l_cs_job(cw, GTA4L_CS_IB_MAX_WORDS, &csfull, cs_shader, NULL));
+		memset(cw, 0xa5, sizeof cw);
+		CHECK(!gta4l_cs_job(cw, 215u, &csfull, cs_shader, &cs_stamped) && cw[215] == 0xa5a5a5a5u);
+		CHECK(gta4l_cs_job(cw, 216u, &csfull, cs_shader, &cs_stamped) == 216u);
+	}
+	// Differential shader addressing: parse the emitted constants and dispatch grid, run the shader's thread grid on CPU,
+	// and check every 16-byte vector is copied exactly once from the right address with all guard/padding bytes untouched.
+	{
+		static _Alignas(64) uint8_t csrc[65536], cdst[65536];
+		struct cs_geom {uint32_t w, h, sp, dp;};
+		static const struct cs_geom geoms[] = {
+			{1200u, 4u, 4864u, 4864u}, {64u, 64u, 256u, 320u}, {16u, 256u, 64u, 128u},
+			{68u, 64u, 320u, 384u}, {316u, 16u, 1344u, 1408u}, {100u, 48u, 448u, 512u},
+			{200u, 24u, 832u, 896u}, {4u, 1024u, 64u, 64u}, {1200u, 4u, 4800u, 4864u},
+		};
+		for (unsigned gi = 0; gi < sizeof geoms / sizeof geoms[0]; ++gi) {
+			const struct cs_geom g = geoms[gi];
+			for (unsigned i = 0; i < sizeof csrc; ++i) csrc[i] = (uint8_t)(i * 131u + gi * 17u);
+			memset(cdst, 0xa5, sizeof cdst);
+			struct gta4l_present_copy gc = {(uint64_t)(uintptr_t)(csrc + 64u), (uint64_t)(uintptr_t)(cdst + 128u),
+			                                g.sp, g.dp, g.w, g.h, 0u};
+			CHECK(gta4l_cs_eligible(&gc));
+			uint32_t gw[GTA4L_CS_IB_MAX_WORDS];
+			const struct gta4l_cs_opts go = {TS, 0u};
+			const uint32_t gwords = gta4l_cs_job(gw, GTA4L_CS_IB_MAX_WORDS, &gc, 0x100101000ull, &go);
+			CHECK(gwords > 0u);
+			unsigned gbl = 0, gev = 0, gwf = 0;
+			CHECK(walk(gw, gwords, &gbl, &gev, &gwf));
+			const int cp = op_at(gw, gwords, GTA4L_PRESENT_CP_LOAD_STATE6_FRAG, 1);
+			const int nr = reg_at(gw, gwords, 0x0b990u, 0);
+			const int ex = op_at(gw, gwords, GTA4L_PRESENT_CP_EXEC_CS, 0);
+			CHECK(cp > 0 && nr > 0 && ex > 0);
+			if (cp <= 0 || nr <= 0 || ex <= 0) continue;
+			CHECK(gw[cp + 1] == 0x01344000u);
+			const uint32_t s_lo = gw[cp + 4], s_hi = gw[cp + 5], d_lo = gw[cp + 6], d_hi = gw[cp + 7];
+			const uint32_t sp_dw = gw[cp + 8], dp_dw = gw[cp + 9], w_vec = gw[cp + 10];
+			CHECK(w_vec == g.w / 4u && sp_dw == g.sp / 4u && dp_dw == g.dp / 4u);
+			CHECK(s_lo == (uint32_t)(uintptr_t)(csrc + 64u) && s_hi == (uint32_t)(((uint64_t)(uintptr_t)(csrc + 64u)) >> 32));
+			CHECK(d_lo == (uint32_t)(uintptr_t)(cdst + 128u) && d_hi == (uint32_t)(((uint64_t)(uintptr_t)(cdst + 128u)) >> 32));
+			const uint32_t local_x = ((gw[nr] >> 2) & 0x3fu) + 1u;
+			const uint32_t gsx = gw[nr + 1], gsy = gw[nr + 3], gsz = gw[nr + 5];
+			const uint32_t gx = gw[ex + 2], gy = gw[ex + 3], gz = gw[ex + 4];
+			CHECK(local_x == 64u && gsz == 1u && gz == 1u && gsx == gx * local_x && gsy == gy);
+			CHECK(gx == (w_vec + 63u) / 64u && gy == g.h);
+			const uint64_t sbase = ((uint64_t)s_hi << 32) | s_lo, dbase = ((uint64_t)d_hi << 32) | d_lo;
+			unsigned writes = 0;
+			for (uint32_t wy = 0; wy < gy; ++wy)
+				for (uint32_t wx = 0; wx < gx; ++wx)
+					for (uint32_t lid = 0; lid < local_x; ++lid) {
+						const uint32_t vec = wx * local_x + lid;
+						if (vec >= w_vec) continue;
+						const uint64_t so = 4u * ((uint64_t)wy * sp_dw + (uint64_t)vec * 4u);
+						const uint64_t doff = 4u * ((uint64_t)wy * dp_dw + (uint64_t)vec * 4u);
+						uint8_t *sp = (uint8_t *)(uintptr_t)(sbase + so);
+						uint8_t *dp = (uint8_t *)(uintptr_t)(dbase + doff);
+						memcpy(dp, sp, 16u);
+						writes += 16u;
+					}
+			CHECK(writes == g.w * g.h * 4u);
+			unsigned bad_bytes = 0, guard_writes = 0;
+			for (uint32_t i = 0; i < sizeof cdst; ++i) {
+				unsigned inside = 0;
+				uint32_t row = 0, off = 0;
+				if (i >= 128u) {
+					const uint32_t rel = i - 128u;
+					row = rel / g.dp;
+					off = rel % g.dp;
+					inside = row < g.h && off < g.w * 4u;
+				}
+				if (inside) {
+					if (cdst[i] != csrc[64u + row * g.sp + off]) ++bad_bytes;
+				} else if (cdst[i] != 0xa5u) {
+					++guard_writes;
+				}
+			}
+			CHECK(bad_bytes == 0u && guard_writes == 0u);
+		}
 	}
 
 	if (failures) {

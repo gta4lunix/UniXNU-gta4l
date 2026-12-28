@@ -47,6 +47,7 @@
 #include "AdrenoPM4.h"
 #include "Gta4lGpuNative.h"
 #include "Gta4lGpuPresent.h"
+#include "Gta4lGpuCs.h"
 #include "Gta4lGpuWork.h"
 extern "C" {
 #include "Gta4lGpuCore.h"
@@ -1533,6 +1534,8 @@ extern "C" int gta4l_gpu_swap_defer(void (*kick)(void *), void *ctx)
 // anything else touches the slots; a failure there turns the path off as before, and that frame goes to the CPU.
 namespace {
 constexpr uint64_t kPresentIbIova = GpuClientVaStart + 0x100000;       // the IB BO (4 KiB, GPU read-only)
+constexpr uint64_t kPresentCsIova = GpuClientVaStart + 0x101000;       // gta4l-fb-cs: the fixed A610 compute shader (4 KiB)
+static_assert((kPresentCsIova & 0x7fu) == 0, "the compute shader address is 128-byte aligned");
 constexpr uint64_t kPresentScanoutIova = GpuClientVaStart + 0x1000000;  // the GOP framebuffer, up to 48 MiB
 constexpr uint64_t kPresentSurfaceIova = GpuClientVaStart + 0x4000000;  // slot i at + i * kPresentSlotBytes
 constexpr uint64_t kPresentSlotBytes = 0x4000000;
@@ -1557,6 +1560,9 @@ struct Present {
     IOMemoryDescriptor *ibDesc;
     IOMemoryMap *ibMap;
     volatile uint32_t *ib;
+    uint64_t csHandle;             // gta4l-fb-cs: shader BO at kPresentCsIova; 0 means fall back to the A2D copy
+    IOMemoryDescriptor *csDesc;
+    IOMemoryMap *csMap;
     IOMemoryDescriptor *scanoutDesc;
     uint64_t scanoutHandle, scanoutPhys, scanoutBytes;
     PresentSurface surf[kPresentSlots];
@@ -1565,6 +1571,7 @@ struct Present {
     uint32_t pendingRecoveries;
     bool pendingBackStamped;      // pendingFence carries copy-back CP stamps at kPresentBackStampIova
     bool pendingFlipBack;         // pendingFence is a flip copy-back alone (flipBackSubmit), no scanout copy or scan stamps
+    bool pendingFlipCs;           // the pending flip copy-back ran on the compute backend (for the cp counters)
     // gta4l-fb-present-thread: the scanout copy, built and queued by the swap and submitted by presentWorker in the scan
     // window (scanQueued), then retired like the copy-back job (pendingFenceB).
     bool scanQueued, scanStamped;
@@ -1587,6 +1594,7 @@ NativeAdrenoAbiSubmit gPresentSubmitB;  // the queued scanout copy's submission 
 constexpr uint32_t kPresentIbBWords = 512;   // its IB: the second half of the IB BO (the copy-back job uses the first)
 uint32_t gPresentWords[GTA4L_PRESENT_IB_MAX_WORDS];   // the job as built, likewise (1.5 KiB with the bands)
 static_assert(sizeof gPresentWords <= 4096, "the job fits the 4 KiB IB BO");
+static_assert(GTA4L_CS_IB_MAX_WORDS <= GTA4L_PRESENT_IB_MAX_WORDS, "the compute job fits the present job buffer");
 uint32_t gFbGpu, gFbGpuTimeoutUs = 50000, gFbGpuAsync;
 volatile uint32_t gFrameGapHist[6], gPresentSubmitMaxUs;   // frame pacing (gta4l_gpu_present, touch mode 5)
 volatile uint64_t gFrameLastUs, gPresentSubmitUs, gPresentSubmits;
@@ -1594,6 +1602,7 @@ uint32_t gFbPresentThread;   // gta4l-fb-present-thread (presentWorker below)
 bool gPresentWorkerStarted;
 uint32_t gFbVsync, gFbVsyncBands = 16, gFbVsyncFlip = 2;   // gta4l-fb-vsync, -bands, -flip (scanWait below; 2: the pipe's)
 uint32_t gFbWide;   // gta4l-fb-wide: the copies as 8- (1) or 16-byte (2) integer texels (Gta4lGpuPresent.h gta4l_present_formats)
+uint32_t gFbCs;     // gta4l-fb-cs=1: compute copy-back in flipBackSubmit (default 0; unsupported copies use A2D)
 uint32_t gFbScanTrace;                   // gta4l-fb-scan-trace (scanFinish below)
 uint32_t gFbFlip;                        // gta4l-fb-flip (flipInit below)
 uint32_t gFbFlipAsync;                   // gta4l-fb-flip-async (flipAsync below)
@@ -1601,6 +1610,8 @@ uint32_t gFbFlipBackWait;                // gta4l-fb-flip-back-wait: wait for co
 uint32_t gFbFlipExactFence;              // gta4l-fb-flip-exact-fence: use Adreno740 per-surface producer fence
 volatile uint32_t gFlipBackCpJobs, gFlipBackCpMaxUs;
 volatile uint64_t gFlipBackCpUs;
+volatile uint32_t gPresentCsJobs, gPresentCsFallback, gPresentCsFallbackWhy, gPresentCsCpJobs, gPresentCsCpMaxUs;
+volatile uint64_t gPresentCsBytes, gPresentCsCpUs;
 volatile uint32_t gBackStillRunningOnReuse;
 volatile uint32_t gAsyncExactHits, gAsyncExactMisses;
 // The asynchronous flip's post-latch path, per frame (us; the monitor's `metal flip post` line and, for touch mode 5's motion
@@ -1701,7 +1712,8 @@ void scanFinish(bool done);   // gta4l-fb-scan-trace: the finished job's stamps 
 // Waits for the job a gta4l-fb-gpu-async call left running, with the synchronous path's deadline, late wait and recovery check.
 // 0 when it finished cleanly or there is none; otherwise the refusal stage, with the path off for good where the synchronous
 // path turns it off.
-uint32_t presentRetireOne(uint64_t fence, uint32_t recoveries, bool scanJob, bool backStamped, bool settled = false);
+uint32_t presentRetireOne(uint64_t fence, uint32_t recoveries, bool scanJob, bool backStamped, bool settled = false,
+                          bool csBack = false);
 // Whether the pending flip copy-back (fence) retired on ring 0 before any GPU recovery (presentBackSettle saw it).
 bool presentBackSettled(uint64_t fence)
 {
@@ -1713,21 +1725,23 @@ uint32_t presentRetire()
     const uint64_t a = p.pendingFence, b = p.pendingFenceB;
     const uint32_t ra = p.pendingRecoveries, rb = p.pendingRecoveriesB;
     const bool backStamped = p.pendingBackStamped;
+    const bool csBack = p.pendingFlipCs;
     const bool settled = !b && presentBackSettled(a);
     p.pendingFence = 0;
     p.pendingFenceB = 0;
     p.pendingBackStamped = false;
     p.pendingFlipBack = false;
+    p.pendingFlipCs = false;
     // With gta4l-fb-present-thread the copy-back (a) carries no stamps and the scanout copy (b) does; with flipBackSubmit
     // (backStamped) the copy-back carries kPresentBackStampIova; otherwise one job (a).
-    const uint32_t stage = a ? presentRetireOne(a, ra, !b && !backStamped, backStamped, settled) : 0;
+    const uint32_t stage = a ? presentRetireOne(a, ra, !b && !backStamped, backStamped, settled, csBack) : 0;
     if (a) {
         for (auto &s : p.surf) if (s.writeFence == a) s.writeFence = 0;
     }
     if (stage) return stage;
     return b ? presentRetireOne(b, rb, true, false) : 0;
 }
-uint32_t presentRetireOne(uint64_t fence, uint32_t recoveries, bool scanJob, bool backStamped, bool settled)
+uint32_t presentRetireOne(uint64_t fence, uint32_t recoveries, bool scanJob, bool backStamped, bool settled, bool csBack)
 {
     Present &p = gPresent;
     const uint64_t start = naNow(nullptr);
@@ -1774,6 +1788,11 @@ uint32_t presentRetireOne(uint64_t fence, uint32_t recoveries, bool scanJob, boo
                 gFlipBackCpJobs = gFlipBackCpJobs + 1;
                 gFlipBackCpUs = gFlipBackCpUs + us;
                 if (us > gFlipBackCpMaxUs) gFlipBackCpMaxUs = uint32_t(us);
+                if (csBack) {
+                    gPresentCsCpJobs = gPresentCsCpJobs + 1;
+                    gPresentCsCpUs = gPresentCsCpUs + us;
+                    if (us > gPresentCsCpMaxUs) gPresentCsCpMaxUs = uint32_t(us);
+                }
             }
         }
     }
@@ -1872,12 +1891,14 @@ uint32_t presentRetireUnlocked()
     const uint64_t fence = p.pendingFence;
     const uint32_t recoveries = p.pendingRecoveries;
     const bool stamped = p.pendingBackStamped;
+    const bool csBack = p.pendingFlipCs;
     const bool settled = presentBackSettled(fence);
     p.pendingFence = 0;
     p.pendingBackStamped = false;
     p.pendingFlipBack = false;
+    p.pendingFlipCs = false;
     IOLockUnlock(p.lock);
-    const uint32_t stage = presentRetireOne(fence, recoveries, false, stamped, settled);
+    const uint32_t stage = presentRetireOne(fence, recoveries, false, stamped, settled, csBack);
     IOLockLock(p.lock);
     for (auto &s : p.surf) if (s.writeFence == fence) s.writeFence = 0;
     return stage;
@@ -1950,6 +1971,8 @@ void presentOpen()
     PE_parse_boot_argn("gta4l-fb-vsync-bands", &gFbVsyncBands, sizeof gFbVsyncBands);
     PE_parse_boot_argn("gta4l-fb-wide", &gFbWide, sizeof gFbWide);
     if (gFbWide > 2) gFbWide = 0;
+    PE_parse_boot_argn("gta4l-fb-cs", &gFbCs, sizeof gFbCs);
+    if (gFbCs > 1) gFbCs = 0;
     PE_parse_boot_argn("gta4l-fb-vsync-flip", &gFbVsyncFlip, sizeof gFbVsyncFlip);
     PE_parse_boot_argn("gta4l-fb-scan-trace", &gFbScanTrace, sizeof gFbScanTrace);
     PE_parse_boot_argn("gta4l-fb-flip", &gFbFlip, sizeof gFbFlip);
@@ -1994,6 +2017,50 @@ void presentOpen()
         p.dead = true;
         GN_LOG("present open failed status=0x%x uc=%d ib=%d", status, p.uc != nullptr, p.ib != nullptr);
         return;
+    }
+    if (gFbCs) {
+        // The fixed shader is uploaded once into its own 4 KiB BO; any failure leaves csHandle 0 and flipBackSubmit falls
+        // back to the A2D copy for the boot.
+        IOReturn csStatus = kIOReturnNotReady;
+        NativeAdrenoAbiBoAlloc csAlloc{4096, 12, 0};
+        NativeAdrenoAbiBoAllocReply csReply{};
+        if (p.uc) csStatus = ucCall(p.uc, NativeAdrenoMethodBoAlloc, &csAlloc, &csReply);
+        uint64_t csHandle = 0;
+        if (!csStatus && csReply.handle) csHandle = csReply.handle;
+        if (!csStatus && csHandle) {
+            NativeAdrenoAbiBoMap map{csHandle, kPresentCsIova, 1, 0, 2, 0};
+            NativeAdrenoAbiBoMapReply mapReply{};
+            csStatus = ucCall(p.uc, NativeAdrenoMethodBoMap, &map, &mapReply);
+        }
+        NativeAdrenoAbiBoCpuMap csCpu{csHandle};
+        NativeAdrenoAbiBoCpuMapReply csView{};
+        if (!csStatus && csHandle) csStatus = ucCall(p.uc, NativeAdrenoMethodBoCpuMap, &csCpu, &csView);
+        IOMemoryDescriptor *csDesc = nullptr;
+        IOOptionBits csOptions = 0;
+        if (!csStatus && csHandle) csStatus = p.uc->clientMemoryForType(csView.token, &csOptions, &csDesc);
+        IOMemoryMap *csMap = nullptr;
+        if (!csStatus && csDesc) csMap = csDesc->createMappingInTask(kernel_task, 0, csOptions);
+        if (!csStatus && csMap) {
+            volatile uint32_t *cs = reinterpret_cast<volatile uint32_t *>(csMap->getVirtualAddress());
+            if (!cs) csStatus = kIOReturnNoMemory;
+            else {
+                for (uint32_t i = 0; i < GTA4L_CS_SIZEDWORDS; ++i) cs[i] = gta4l_cs_bin[i];
+                __asm__ volatile("dsb sy" ::: "memory");
+                for (uint32_t i = 0; i < GTA4L_CS_SIZEDWORDS; ++i)
+                    if (cs[i] != gta4l_cs_bin[i]) { csStatus = kIOReturnIOError; break; }
+            }
+        }
+        if (csStatus || !csMap) {
+            GN_LOG("present cs unavailable status=0x%x fallback=a2d", csStatus);
+            if (csMap) csMap->release();
+            if (csDesc) csDesc->release();
+            if (csHandle) presentFree(csHandle);
+        } else {
+            p.csHandle = csHandle;
+            p.csDesc = csDesc;
+            p.csMap = csMap;
+            GN_LOG("present cs shader iova=%llx words=%u", (unsigned long long)kPresentCsIova, GTA4L_CS_SIZEDWORDS);
+        }
     }
     GN_LOG("present open mode=%u timeout=%uus async=%u thread=%u ib=%llx", gFbGpu, gFbGpuTimeoutUs, gFbGpuAsync, gFbPresentThread,
            (unsigned long long)kPresentIbIova);
@@ -2769,8 +2836,29 @@ bool flipBackSubmit(PresentSurface *src, PresentSurface *dst, const gta4l_presen
         for (unsigned i = 0; i < GTA4L_PRESENT_STAMPS; ++i) st[i] = 0;
         __asm__ volatile("dsb sy" ::: "memory");
     }
-    const gta4l_present_opts backOpts{kPresentTsIova, stampBack ? kPresentBackStampIova : 0, 1u, 0};
-    const uint32_t n = gta4l_present_job(gPresentWords, GTA4L_PRESENT_IB_MAX_WORDS, copy, 1u, &backOpts);
+    bool cs = false;
+    uint32_t n = 0;
+    if (gFbCs) {
+        if (!p.csHandle) {
+            gPresentCsFallback = gPresentCsFallback + 1;
+            gPresentCsFallbackWhy = 2;
+        } else if (!gta4l_cs_eligible(copy)) {
+            gPresentCsFallback = gPresentCsFallback + 1;
+            gPresentCsFallbackWhy = 3;
+        } else {
+            const gta4l_cs_opts csOpts{kPresentTsIova, stampBack ? kPresentBackStampIova : 0};
+            n = gta4l_cs_job(gPresentWords, GTA4L_CS_IB_MAX_WORDS, copy, kPresentCsIova, &csOpts);
+            if (n) cs = true;
+            else {
+                gPresentCsFallback = gPresentCsFallback + 1;
+                gPresentCsFallbackWhy = 4;
+            }
+        }
+    }
+    if (!cs) {
+        const gta4l_present_opts backOpts{kPresentTsIova, stampBack ? kPresentBackStampIova : 0, 1u, 0};
+        n = gta4l_present_job(gPresentWords, GTA4L_PRESENT_IB_MAX_WORDS, copy, 1u, &backOpts);
+    }
     if (!n) {presentRefuse(kStageIb, kIOReturnBadArgument); return false;}
     for (uint32_t i = 0; i < n; ++i) p.ib[i] = gPresentWords[i];
     __asm__ volatile("dsb sy" ::: "memory");
@@ -2798,6 +2886,11 @@ bool flipBackSubmit(PresentSurface *src, PresentSurface *dst, const gta4l_presen
     p.pendingRecoveries = recoveries;
     p.pendingBackStamped = stampBack;
     p.pendingFlipBack = true;
+    p.pendingFlipCs = cs;
+    if (cs) {
+        gPresentCsJobs = gPresentCsJobs + 1;
+        gPresentCsBytes = gPresentCsBytes + uint64_t(copy->width) * copy->height * 4u;
+    }
     dst->writeFence = reply.fence;
     // presentBackSettle pairs the count with the fence: the count first, the fence released after it.
     gBackWatchRec = recoveries;
@@ -4292,6 +4385,7 @@ int presentLocked(IOMemoryDescriptor *source, uint64_t stride, IOMemoryDescripto
             p.pendingFence = reply.fence;
             p.pendingRecoveries = recoveries;
             p.pendingBackStamped = false;
+            p.pendingFlipCs = false;
         }
         const gta4l_present_opts scanOpts{kPresentTsIova, stamped ? kPresentStampIova : 0, strips, bottomUp};
         const uint32_t n = gta4l_present_job(gPresentWords, GTA4L_PRESENT_IB_MAX_WORDS, &copies[0], 1u, &scanOpts);
@@ -4370,6 +4464,7 @@ int presentLocked(IOMemoryDescriptor *source, uint64_t stride, IOMemoryDescripto
         p.pendingFence = reply.fence;
         p.pendingRecoveries = recoveries;
         p.pendingBackStamped = false;
+        p.pendingFlipCs = false;
         gPresentFrames = gPresentFrames + 1;
         if (dst) gPresentBacks = gPresentBacks + 1;
         if (gPresentFrames == 1)
@@ -5534,7 +5629,7 @@ void submitWatch(void *, wait_result_t)
 
 // Every 15 s for ten minutes after the accelerator is registered, then every minute: the counters, the plugin's progress markers and lines, who
 // asked for MetalPluginName, each client's opens/refusals and last text line, and the frontend's own rows, each when changed.
-char gSeen[88][256];   // 0-47 frontend rows, 48-63 the monitor's own lines, 64-79 clients, 80+ extra kprof
+char gSeen[96][256];   // 0-47 frontend rows, 48-63 the monitor's own lines, 64-79 clients, 80+ extra kprof
 bool changed(unsigned slot, const char *text)
 {
     if (!strncmp(gSeen[slot], text, sizeof gSeen[slot])) return false;
@@ -5858,6 +5953,17 @@ void metalMonitor(void *, wait_result_t)
             snprintf(post + used, sizeof post - used, " bw=%u early=%u late=%u why=%u ordered=%u fr=%u", gFbFlipBackWait,
                      gBackEarly, gBackLate, gBackLateWhy, gBackOrdered, gBackForeignRec);
             if (changed(87, post)) GN_LOG("metal flip post t=%u %s", tick, post);
+        }
+        // gta4l-fb-cs (gpu204): the A610 compute copy-back backend, fallbacks to the A2D job and their last reason, bytes
+        // copied and the compute copy-back's CP duration from the same stamps as back_cp.
+        if (gFbCs) {
+            char cs[192];
+            const uint32_t cj = gPresentCsCpJobs;
+            snprintf(cs, sizeof cs, "arg=%u jobs=%u fallbacks=%u why=%u bytes=%llu cp=%u/%llu/%uus", gFbCs,
+                     gPresentCsJobs, gPresentCsFallback, gPresentCsFallbackWhy,
+                     (unsigned long long)gPresentCsBytes, cj,
+                     (unsigned long long)(cj ? gPresentCsCpUs / cj : 0), gPresentCsCpMaxUs);
+            if (changed(88, cs)) GN_LOG("metal cs t=%u %s", tick, cs);
         }
         // gta4l-fb-scan-trace: jobs traced and refused stamps, the always-on rate, per job (us) the submission call, the lag
         // from the sample before it to the copy's start (mean/max), the scanout copy (mean/min/max) and the copy-back. Then the
