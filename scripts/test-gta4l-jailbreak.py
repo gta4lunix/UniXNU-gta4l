@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BUILDER = ROOT / 'scripts' / 'build-gta4l-jailbreak.py'
 PATCH = ROOT / 'patches' / 'xnu-11417' / 'gta4l-jailbreak-addon.patch'
 SANDBOX = ROOT / 'patches' / 'xnu-11417' / 'gta4l-jailbreak-sandbox.patch'
+PERSONA = ROOT / 'patches' / 'xnu-11417' / 'gta4l-jailbreak-persona.patch'
 STAGED = ROOT / 'patches' / 'xnu-11417' / 'gta4l-staged-apps.patch'
 SERIES18 = [ROOT / 'patches' / 'xnu' / 'series-18',
             ROOT / 'patches' / 'xnu' / 'series-18-core']
@@ -27,7 +28,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--require', action='store_true')
     args = parser.parse_args()
-    paths = [BUILDER, PATCH, SANDBOX, STAGED, *SERIES18, SERIES17]
+    paths = [BUILDER, PATCH, SANDBOX, PERSONA, STAGED, *SERIES18, SERIES17]
     for path in paths:
         if not path.is_file():
             if args.require:
@@ -69,6 +70,11 @@ def main():
             'exec_suid_on_data_allowed', '/private/var/staged_system_apps',
             'MNT_NOSUID', 'com.apple.sandbox.executable'):
         assert needle in sandbox, needle
+    persona = PERSONA.read_text()
+    for needle in (
+            'px_persona->pspi_uid == 0', 'SPAWN_SUBSYSTEM_ROOT_ENTITLEMENT',
+            'IOCurrentTaskHasEntitlement(SPAWN_SUBSYSTEM_ROOT_ENTITLEMENT)'):
+        assert needle in persona, needle
     staged = STAGED.read_text()
     assert 'gta4l-apps-18-ls-v8' in staged
     for series in SERIES18:
@@ -76,12 +82,15 @@ def main():
                  if line.strip() and not line.lstrip().startswith('#')]
         entry = 'device:patches/xnu-11417/gta4l-jailbreak-addon.patch'
         sandbox_entry = 'device:patches/xnu-11417/gta4l-jailbreak-sandbox.patch'
+        persona_entry = 'device:patches/xnu-11417/gta4l-jailbreak-persona.patch'
         assert lines.count(entry) == 1, series.name
         assert lines.count(sandbox_entry) == 1, series.name
-        assert lines.index(entry) < lines.index(sandbox_entry) < lines.index('device:patches/xnu/gta4l-usb.patch')
+        assert lines.count(persona_entry) == 1, series.name
+        assert lines.index(entry) < lines.index(sandbox_entry) < lines.index(persona_entry) < lines.index('device:patches/xnu/gta4l-usb.patch')
         assert lines.index('device:patches/xnu-11417/gta4l-staged-apps.patch') < lines.index(entry)
     assert 'gta4l-jailbreak-addon.patch' not in SERIES17.read_text()
     assert 'gta4l-jailbreak-sandbox.patch' not in SERIES17.read_text()
+    assert 'gta4l-jailbreak-persona.patch' not in SERIES17.read_text()
     result = subprocess.run([sys.executable, '-B', str(BUILDER), '--self-test'],
                             capture_output=True, text=True)
     if result.returncode:
