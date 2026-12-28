@@ -2574,7 +2574,7 @@ struct Flip {
     uint32_t sctlr0, flushBits, origAddr, origStride, cbStreams;
     uint32_t srcWidth, srcHeight, targetWidth, targetHeight, origFormat;
     uint32_t zoomOrig[GTA4L_ZOOM_REG_COUNT];
-    bool zoom, zoomSaved, zoomApplied, zoomLogged;
+    bool zoom, zoomSaved, zoomApplied, zoomLogged, zoomVerified;
     FlipSlot slot[kFlipSlots];
     uint64_t clock;
     int shown;   // the slot on screen, -1 the GOP framebuffer
@@ -2636,10 +2636,8 @@ bool flipZoomWrite(bool original)
         for (uint32_t i = 0; i < GTA4L_ZOOM_REG_COUNT; ++i)
             if (i != 4) flipWr(f.sspp, regs[i].off, regs[i].val);   // op mode (index 4) last
         const uint32_t *lut = gta4l_zoom_lut_words();
-        for (uint32_t i = 0; i < GTA4L_ZOOM_LUT_WORDS; ++i) {
-            flipWr(f.sspp, GTA4L_ZOOM_LUT_Y_OFF + 4u * i, lut[i]);
-            flipWr(f.sspp, GTA4L_ZOOM_LUT_UV_OFF + 4u * i, lut[i]);
-        }
+        for (uint32_t i = 0; i < GTA4L_ZOOM_LUT_WORDS; ++i) flipWr(f.sspp, GTA4L_ZOOM_LUT_Y_OFF + 4u * i, lut[i]);
+        for (uint32_t i = 0; i < GTA4L_ZOOM_LUT_WORDS; ++i) flipWr(f.sspp, GTA4L_ZOOM_LUT_UV_OFF + 4u * i, lut[i]);
         flipWr(f.sspp, GTA4L_ZOOM_LUT_CTRL_OFF, 1u);   // swap in the new LUT bank
         flipWr(f.sspp, regs[4].off, regs[4].val);
     }
@@ -2677,6 +2675,7 @@ bool flipZoomPrepare(uint32_t srcWidth, uint32_t srcHeight, uint32_t dstWidth, u
     f.zoomSaved = false;
     f.zoomApplied = false;
     f.zoomLogged = false;
+    f.zoomVerified = false;
     f.zoom = srcWidth != dstWidth || srcHeight != dstHeight;
     if (!f.zoom) return true;
     if (gPipe.which != 1) return false;
@@ -2712,6 +2711,7 @@ void flipSuspendLocked()
     if (!f.ready) return;
     (void)flipLatch(f.origAddr, f.origStride);
     f.shown = -1;
+    f.zoomVerified = false;
 }
 bool flipInit(uint64_t scanoutPhys, uint64_t scanoutBytes, uint32_t srcWidth, uint32_t srcHeight, uint32_t dstWidth,
               uint32_t dstHeight)
@@ -3894,6 +3894,16 @@ void flipAsyncFinish()
     }
     int doneOk = ok ? 1 : 0;
     if (ok) {
+        if (gFlip.zoom && gFlip.zoomSaved && gFlip.zoomApplied && !gFlip.zoomVerified) {
+            gFlip.zoomVerified = true;
+            const vm_offset_t s = gFlip.sspp;
+            GN_LOG("present zoom check ver=%08x a04=%08x a08=%08x a24=%08x a28=%08x a2c=%08x a30=%08x a34=%08x a38=%08x a3c=%08x a4c=%08x a60=%08x b00=%08x b40=%08x b80=%08x d00=%08x",
+                   flipRd(s, 0xa00), flipRd(s, 0xa04), flipRd(s, 0xa08), flipRd(s, 0xa24), flipRd(s, 0xa28),
+                   flipRd(s, 0xa2c), flipRd(s, 0xa30), flipRd(s, 0xa34), flipRd(s, 0xa38), flipRd(s, 0xa3c),
+                   flipRd(s, 0xa4c), flipRd(s, 0xa60), flipRd(s, GTA4L_ZOOM_LUT_Y_OFF),
+                   flipRd(s, GTA4L_ZOOM_LUT_Y_OFF + 4u * 16u), flipRd(s, GTA4L_ZOOM_LUT_Y_OFF + 4u * 32u),
+                   flipRd(s, GTA4L_ZOOM_LUT_UV_OFF));
+        }
         gFlip.shown = a.slot;
         gFlipFrames = gFlipFrames + 1;
         const uint64_t latch = a.latchUs - a.armUs;   // `metal flip` latch=: from the flush to the vsync that applied it

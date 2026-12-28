@@ -609,10 +609,12 @@ def check_zoom(scratch):
     assert 'if (!f.zoom) return true;' in native
     assert 'f.zoomOrig[i] = flipRd(f.sspp, regs[i].off);' in native
     assert 'const uint32_t *lut = gta4l_zoom_lut_words();' in native
-    assert 'flipWr(f.sspp, GTA4L_ZOOM_LUT_Y_OFF + 4u * i, lut[i]);' in native
-    assert 'flipWr(f.sspp, GTA4L_ZOOM_LUT_UV_OFF + 4u * i, lut[i]);' in native
+    assert native.count('flipWr(f.sspp, GTA4L_ZOOM_LUT_Y_OFF + 4u * i, lut[i]);') == 1
+    assert native.count('flipWr(f.sspp, GTA4L_ZOOM_LUT_UV_OFF + 4u * i, lut[i]);') == 1
     assert 'flipWr(f.sspp, GTA4L_ZOOM_LUT_CTRL_OFF, 1u);' in native
     assert 'flipWr(f.sspp, regs[4].off, regs[4].val);' in native
+    assert 'present zoom check ver=%08x a04=%08x a08=%08x' in native
+    assert 'f.zoomVerified = false;' in native
     off = native[native.index('void flipOff(uint32_t stage)\n{'):]
     off = off[:off.index('\n}\n')]
     assert off.index('flipZoomRestore();') < off.index('flipLatch(f.origAddr'), 'restore before GOP latch'
