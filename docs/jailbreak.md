@@ -82,7 +82,9 @@ jailbreak addon inside the 80 MiB payload: `jb.addon` is now 25,017,024 B
 (SHA-256 `bad4e00a…`, 1,096 entries), `jb-trust.bundle` 77,464 B
 (`24a16700…`), payload `9c84e300…` (83,886,080 B, 507,904 B FAT free), BOOT
 `3e441268…` (85,700,608 B) with kernel `4d15ab85…`/AMFI `c3bffa83…`; 20/20
-host gates passed. It has not been flashed yet. Remaining validation requires
-the owner boot: first-boot install timing, Sileo opening with its bundled
+host gates passed. It was flashed BOOT-only with full readback (pre full p69
+a9e1e633/jb1 887e05ad -> post full p69 50a4b911, image region 3e441268, tail
+38f3660c, protected/EFS/vroots/RECOVERY unchanged); the tablet is left in TWRP,
+not booted. Remaining validation requires the owner boot: first-boot install timing, Sileo opening with its bundled
 libzstd/liblzma, TrollStore Lite launch with the patched main binary, and
 Sileo `giveMeRoot` setuid behavior on the Data mount.
