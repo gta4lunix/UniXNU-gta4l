@@ -4,7 +4,7 @@
 
 import unittest
 
-from gta4l_gpu_pacing import fixed_weight_fps, gesture_weights, hardware_violations, parse_window, summarize
+from gta4l_gpu_pacing import fixed_weight_fps, gesture_weights, hardware_violations, parse_canvas, parse_window, summarize
 
 
 LOOP = """touch active loop 8 gaps=20 over34=3 p95=40000 mhz=465 gfx3d=465001 msel=465 mv=0
@@ -172,6 +172,20 @@ class TestPacing(unittest.TestCase):
         for bad in ("8", "a:9", "-1:5", "9:8"):
             with self.assertRaises(ValueError):
                 parse_window(bad)
+
+    def test_home_threshold_scales_with_canvas(self):
+        frames = HOME.replace("a=1/1/2400", "a=1/1/600")
+        self.assertNotIn("home large ms", sample(LOOP + frames))
+        zoom = summarize((LOOP + frames).splitlines(), 465, [8], canvas_pixels=parse_canvas("840x1400"))
+        self.assertEqual(zoom["home observed"], 1)
+        self.assertEqual(zoom["home large ms"], 138)
+        small = frames.replace("a=1/1/600", "a=1/1/500")
+        self.assertEqual(summarize((LOOP + small).splitlines(), 465, [8],
+                                   canvas_pixels=840 * 1400).get("home observed", 0), 0)
+        self.assertEqual(parse_canvas("840x1400"), 1_176_000)
+        for bad in ("840", "0x1400", "840X", "a x b"):
+            with self.assertRaises(ValueError):
+                parse_canvas(bad)
 
     def test_invalid_data_cannot_shrink_window(self):
         for old, new in (("msel=465", ""), ("mv=0", "mv=1"), ("gfx3d=465001", "gfx3d=19200"),

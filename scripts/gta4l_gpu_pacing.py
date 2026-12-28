@@ -65,11 +65,22 @@ def read_loops(lines, window):
     return loops
 
 
-def home_frame(fields):
+def parse_canvas(text):
+    """Parse WIDTHxHEIGHT into canvas pixel count."""
+    try:
+        width, height = (int(part) for part in text.lower().split("x", 1))
+    except ValueError:
+        raise ValueError("canvas must be WIDTHxHEIGHT") from None
+    if width <= 0 or height <= 0:
+        raise ValueError("canvas must be WIDTHxHEIGHT")
+    return width * height
+
+
+def home_frame(fields, canvas_pixels=1200 * 2000):
     """Find the first large post-touch redraw in the three logged flips.
 
     Search can redraw its cursor more than once. A rectangle covering at
-    least half the 1200x2000 panel is a proxy for dismissal. Zero area is
+    least half the logical canvas is a proxy for dismissal. Zero area is
     ambiguous, and a missing timestamp cannot establish touch attribution.
     """
     requests, latches, areas = [
@@ -83,7 +94,7 @@ def home_frame(fields):
             continue
         if latch < request:
             raise ValueError("latch precedes request")
-        if area >= 1200:
+        if area >= canvas_pixels / 2000:
             return request / 1000, latch / 1000
     return None
 
@@ -236,7 +247,7 @@ def metrics(loop, mhz, *, selection_only=False):
     return result
 
 
-def summarize(lines, mhz, window=WINDOW, *, selection_only=False):
+def summarize(lines, mhz, window=WINDOW, *, selection_only=False, canvas_pixels=1200 * 2000):
     loops = read_loops(lines, window)
     samples, home = [], []
     tiny = 0
@@ -264,7 +275,7 @@ def summarize(lines, mhz, window=WINDOW, *, selection_only=False):
                     pooled[owner + "_us"] += count * cost
             if detailed:
                 frames = loop["frames"]
-                home.append(home_frame(frames))
+                home.append(home_frame(frames, canvas_pixels))
                 if frames["a"].split("/")[0] == "1":
                     tiny += 1
         except (KeyError, ValueError) as error:
@@ -332,11 +343,14 @@ def main():
         parser.add_argument(f"--{side}", nargs="+", required=True, metavar="MHz:LOG")
         parser.add_argument(f"--{side}-window", default="8:21", metavar="START:END",
                             help="inclusive loop indices for this side (default 8:21)")
+        parser.add_argument(f"--{side}-canvas", default="1200x2000", metavar="WxH",
+                            help="logical canvas of this side for Home dismissal (default 1200x2000)")
     args = parser.parse_args()
     if len(args.base) != len(args.test):
         parser.error("supply equal numbers of baseline and test boots")
     try:
         windows = {"base": parse_window(args.base_window), "test": parse_window(args.test_window)}
+        canvases = {"base": parse_canvas(args.base_canvas), "test": parse_canvas(args.test_canvas)}
     except ValueError as error:
         parser.error(str(error))
     seen = set()
@@ -355,7 +369,8 @@ def main():
                 if bad:
                     raise ValueError("hardware recovery/fault gate: " + "; ".join(bad[:3]))
                 boots.append(summarize(lines, int(clock), window=windows[side],
-                                       selection_only=args.selection_only))
+                                       selection_only=args.selection_only,
+                                       canvas_pixels=canvases[side]))
         except (OSError, ValueError) as error:
             parser.error(f"boot {len(boots) + 1}: {error}")
     n = len(args.base)
