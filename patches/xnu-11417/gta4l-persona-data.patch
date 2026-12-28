@@ -1,0 +1,96 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8270,6 +8270,89 @@ native_staged_apps_is_allowed(const char *name)
+ 	}
+ 	return 0;
+ }
++/* The Data seed predates usermanagerd/keybagd's runtime directories and kept
++ * keybags and mobile/tmp at the unowned mount owner (99:99). launchd skips an
++ * existing mobile/tmp, so repair only those directories here, before launchd:
++ * create missing ones and set the final owner/mode on EEXIST. Existing files
++ * and keybags are never touched. */
++static int
++gta4l_persona_data_dir(proc_t p, user_addr_t scratch, const char *path,
++    int mode, uint32_t uid, uint32_t gid, vfs_context_t ctx, int *changed)
++{
++	if (strlen(path) + 1 > 0x800) {
++		return ENAMETOOLONG;
++	}
++	struct mkdir_args request = {.path = scratch + 0x800, .mode = mode};
++	int32_t result = 0;
++	int error = copyout(path, request.path, strlen(path) + 1);
++	if (!error) {
++		error = mkdir(p, &request, &result);
++	}
++	if (error && error != EEXIST) {
++		return error;
++	}
++	vnode_t vp = NULLVP;
++	error = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++	if (error) {
++		return error;
++	}
++	if (vnode_vtype(vp) != VDIR) {
++		vnode_put(vp);
++		return ENOTDIR;
++	}
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_mode);
++	VATTR_WANTED(&va, va_uid);
++	VATTR_WANTED(&va, va_gid);
++	error = vnode_getattr(vp, &va, ctx);
++	if (!error && (!VATTR_IS_SUPPORTED(&va, va_mode) ||
++	    (int)(va.va_mode & 07777) != (mode & 07777) ||
++	    !VATTR_IS_SUPPORTED(&va, va_uid) || va.va_uid != uid ||
++	    !VATTR_IS_SUPPORTED(&va, va_gid) || va.va_gid != gid)) {
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_mode, mode & 07777);
++		VATTR_SET(&va, va_uid, uid);
++		VATTR_SET(&va, va_gid, gid);
++		error = vnode_setattr(vp, &va, ctx);
++		if (!error && changed != NULL) {
++			(*changed)++;
++		}
++	}
++	vnode_put(vp);
++	return error;
++}
++static void
++gta4l_persona_data_prepare(proc_t p, user_addr_t scratch, vfs_context_t ctx)
++{
++	static const struct {
++		const char *path;
++		int mode;
++		uint32_t uid;
++		uint32_t gid;
++	} entries[] = {
++		{ "/private/var/PersonaVolumes", 0755, 0, 0 },
++		{ "/private/var/keybags", 0755, 0, 0 },
++		{ "/private/var/keybags/backup", 0755, 0, 0 },
++		{ "/private/var/mobile/tmp", 0755, 501, 501 },
++	};
++	int ok = 0, changed = 0, failed = 0, last_error = 0;
++	for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); i++) {
++		int item_changed = 0;
++		int error = gta4l_persona_data_dir(p, scratch, entries[i].path,
++		    entries[i].mode, entries[i].uid, entries[i].gid, ctx,
++		    &item_changed);
++		if (error) {
++			failed++;
++			last_error = error;
++		} else {
++			ok++;
++			changed += item_changed;
++		}
++	}
++	kprintf("GTA4L-PERSONA-DATA: ok=%d changed=%d failed=%d error=%d\n",
++	    ok, changed, failed, last_error);
++}
+ static int
+ native_staged_apps_mkdir(proc_t p, user_addr_t scratch, const char *path)
+ {
+@@ -8891,1 +8891,2 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
++	if (!error) gta4l_persona_data_prepare(p, scratch, vfs_context_current());
+ 	if (!error) native_staged_apps_prepare(p, scratch, data_mount);
