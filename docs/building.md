@@ -652,8 +652,9 @@ scripts/package.sh --check --os 17                    # deps, preflight, patches
 scripts/package.sh --os 17 --uefi ../Mu-Silicium      # full release flow
 ```
 
-`board.toml` sets `[payload] size_mib = 80` for 17.7.11 and
-`size_mib = 94` in the 18.7.12 payload override (the jailbreak addon),
+`board.toml` sets `[payload] size_mib = 80` for both profiles (the ramdisk
+loads at `0x41000000` and 80 MiB ends at the SMEM reservation `0x46000000`; a
+larger payload makes Samsung ABL enter Download Mode),
 `[payload.adt] owned_memory_size = "0x7c000000"` and the p8 daily arguments, so
 `release` builds the same kernel and payload contents as section 6a. The
 per-installation inputs are passed on the command line (or through

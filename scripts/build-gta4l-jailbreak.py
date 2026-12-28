@@ -68,15 +68,28 @@ TYPE_DIR = 2
 TYPE_SYMLINK = 3
 ALLOWED_NGPU_PREFIXES = ('addons/', 'daemons/', 'wallpaper/', 'xpc/', 'wifi-bin/',
                          'NativeAdrenoMetal.')
-# The embedded image trims paths that are irrelevant on the tablet and would
-# exceed the 94 MiB BOOT payload budget.  /usr/share/doc (licenses), terminfo
-# and zsh remain.
+# The boot ramdisk loads at 0x41000000 and 80 MiB ends at the SMEM reservation
+# 0x46000000; larger payloads abort to Samsung Download Mode.  Trim paths
+# irrelevant to Sileo/TrollStore Lite so the addon fits the 80 MiB payload.
 TRIM_PREFIXES = (
     'usr/share/locale/', 'usr/share/man/', 'usr/share/dict/',
     'usr/share/zoneinfo/', 'usr/share/info/', 'usr/share/vim/',
     'usr/share/emacs/', 'usr/share/aclocal/', 'usr/share/automake/',
-    'usr/share/autoconf/', 'usr/share/zsh/',
+    'usr/share/autoconf/', 'usr/share/zsh/', 'usr/share/doc/',
+    'usr/share/terminfo/', 'usr/share/bash-completion/',
+    'usr/share/examples/', 'usr/share/polkit-1/', 'usr/include/',
+    'usr/lib/zsh/', 'usr/lib/bash/', 'usr/lib/ex/',
+    'usr/libexec/sudo/', 'var/db/sudo/', 'var/run/sudo/',
+    'etc/sudoers', 'Library/dpkg/info/zsh.', 'Library/dpkg/info/sudo.',
+    'Library/dpkg/info/vim.',
 )
+TRIM_FILES = {
+    'bin/bash', 'usr/bin/bash', 'bin/zsh', 'usr/bin/zsh',
+    'usr/bin/sudo', 'usr/bin/sudoedit', 'usr/bin/sudoreplay',
+    'usr/sbin/visudo', 'usr/sbin/sudo_logsrvd', 'usr/sbin/sudo_sendlog',
+    'usr/bin/cvtsudoers', 'usr/bin/vi', 'usr/bin/ex-vi', 'usr/bin/ex',
+    'usr/bin/vim', 'usr/bin/view', 'usr/bin/rview',
+}
 # TrollStore Lite calls chineseWifiFixup() before UIApplicationMain; the
 # unsupported CoreTelephony policy call hung the full TrollStore on Gen151,
 # so the 4-byte bl at 0x4580 is NOPed and the ad-hoc page hash/CDHash updated.
@@ -354,7 +367,7 @@ def collect_bootstrap(data, entries, machos):
         if not name.startswith('var/jb'):
             raise JailbreakError('unexpected bootstrap path: ' + item.name)
         relative = name[len('var/jb'):].lstrip('/')
-        if relative == 'prep_bootstrap.sh' or any(
+        if relative == 'prep_bootstrap.sh' or relative in TRIM_FILES or any(
                 relative.startswith(prefix) for prefix in TRIM_PREFIXES):
             trimmed += 1
             continue
@@ -539,6 +552,24 @@ def mirror_staged_apps(entries):
         else:
             add_entry(entries, target, TYPE_FILE, entry['mode'],
                       packed=entry['packed'], size=entry['size'])
+
+
+def link_jb_apps(entries, machos):
+    """Keep real staged copies for /Applications and symlink /var/jb paths."""
+    for app in ('Sileo.app', 'TrollStoreLite.app'):
+        if 'staged/' + app not in entries:
+            raise JailbreakError('missing staged app: ' + app)
+        prefix = 'jb/Applications/' + app
+        removed = [name for name in entries
+                   if name == prefix or name.startswith(prefix + '/')]
+        if not removed:
+            raise JailbreakError('missing jb app: ' + app)
+        for name in removed:
+            del entries[name]
+        add_entry(entries, prefix, TYPE_SYMLINK, 0o777,
+                  b'/Applications/' + app.encode())
+    for old in [name for name in machos if name.startswith('jb/Applications/')]:
+        machos['staged/' + old[len('jb/Applications/'):]] = machos.pop(old)
 
 
 def collect_extra_addon(entries, machos, path):
@@ -735,6 +766,9 @@ def build(args):
     sileo_info = collect_sileo(entries, machos, args.sileo_deb)
     troll_info = collect_trollstorelite(entries, machos, args.trollstorelite_deb)
     mirror_staged_apps(entries)
+    link_jb_apps(entries, machos)
+    if 'patched' in troll_info:
+        troll_info['patched']['file'] = 'staged/TrollStoreLite.app/TrollStoreLite'
     add_entry(entries, 'jb/usr/bin/ldid', TYPE_FILE, 0o755, ldid)
     cd = macho_cdhash(ldid, 'jb/usr/bin/ldid')
     if cd:

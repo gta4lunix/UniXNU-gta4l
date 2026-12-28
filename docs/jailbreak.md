@@ -19,14 +19,16 @@ Pinned public inputs live in the ignored `out/gta4l/jb-18/inputs/` directory
 
 The builder verifies each pin, trims non-essential bootstrap paths
 (`usr/share/locale`, `man`, `dict`, `zoneinfo`, `info`, `vim`, `emacs`,
-`autoconf`/`automake`/`aclocal`, and `zsh`), and writes:
+`autoconf`/`automake`/`aclocal`, `zsh`, `doc`, `terminfo`, `include`,
+`bash-completion`, `examples`, `polkit`, `sudo`, `vi`/`ex`, bash and the
+duplicate Sileo/TrollStore Lite trees), and writes:
 
 - `out/gta4l/jb-18/jb.addon` — one `NGPUADD3` addon containing the
-  `/private/var/jb` tree, Sileo and TrollStore Lite under both
-  `/private/var/jb/Applications` and `staged/` (for the existing
-  `/private/var/staged_system_apps` -> `/Applications` overlay), ldid, the
-  Sileo dpkg registration, and any `--extra-addon` `NGPUADD2` inputs (GPU
-  addon and Wi-Fi supplicant addon).
+  `/private/var/jb` tree, real Sileo and TrollStore Lite copies under
+  `staged/` (for the existing `/private/var/staged_system_apps` ->
+  `/Applications` overlay) with `/private/var/jb/Applications` symlinks to
+  them, ldid, the Sileo dpkg registration, and any `--extra-addon` `NGPUADD2`
+  inputs (GPU addon and Wi-Fi supplicant addon).
 - `out/gta4l/jb-18/jb-trust.bundle` — the pinned original 22H390 trust
   modules plus one module with the highest-ranked CodeDirectory CDHash of
   every arm64 Mach-O in the bootstrap, Sileo, TrollStore Lite, ldid and the
@@ -64,19 +66,23 @@ python3 -B scripts/build-gta4l-jailbreak.py \
 ```
 
 Use the generated `jb.addon` as `--gpu-addon` and `jb-trust.bundle` as
-`--owner-trust-cache`. The combined addon is 34,500,832 B, so the 18.7.12
-payload override sets `size_mib = 94`; the BOOT partition allows 94.27 MiB at
-the observed boot-image overhead. The resulting `jb1` boot image is
-100,380,672 B (24,507 blocks), leaving 282,624 B inside the 100,663,296-byte
-BOOT partition. The 17.7.11 profile keeps 80 MiB.
+`--owner-trust-cache`. The payload stays at 80 MiB: the ramdisk loads at
+`0x41000000` and 80 MiB ends exactly at the SMEM reservation `0x46000000`.
+A larger payload overlaps SMEM and Samsung ABL enters Download Mode instead of
+booting (the `jb1` 94 MiB image, 100,380,672 B, was rejected before UEFI and
+never produced a log generation). The builder trims the bootstrap so the
+combined addon fits the existing 80 MiB payload.
 
 ## Status
 
-The `jb1` image (kernel `4d15ab85…`, AMFI kernel `c3bffa83…`, payload
-`ab239044…` 98,566,144 B, BOOT `887e05ad…` 100,380,672 B) passed 20/20 host
-gates and was written BOOT-only with full readback (`post full p69 a9e1e633…`,
-tail/protected/EFS/vroots/RECOVERY unchanged, staging removed); the tablet was
-left in TWRP without booting it. Remaining validation requires the owner boot:
-first-boot install timing (~103 MB of files into Data), Sileo opening with its
-bundled libzstd/liblzma, TrollStore Lite launch with the patched main binary,
-and Sileo `giveMeRoot` setuid behavior on the Data mount.
+The `jb1` 94 MiB image (BOOT `887e05ad…`) passed the host gates but was
+rejected by Samsung ABL on boot and entered Download Mode because the ramdisk
+overlapped SMEM; it never reached UEFI/XNU. The 80 MiB `jb2` rebuild keeps the
+jailbreak addon inside the 80 MiB payload: `jb.addon` is now 25,017,024 B
+(SHA-256 `bad4e00a…`, 1,096 entries), `jb-trust.bundle` 77,464 B
+(`24a16700…`), payload `9c84e300…` (83,886,080 B, 507,904 B FAT free), BOOT
+`3e441268…` (85,700,608 B) with kernel `4d15ab85…`/AMFI `c3bffa83…`; 20/20
+host gates passed. It has not been flashed yet. Remaining validation requires
+the owner boot: first-boot install timing, Sileo opening with its bundled
+libzstd/liblzma, TrollStore Lite launch with the patched main binary, and
+Sileo `giveMeRoot` setuid behavior on the Data mount.
