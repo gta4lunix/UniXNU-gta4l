@@ -389,7 +389,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +volatile int native_jb_addon_links = 0;
 +volatile int native_jb_addon_failed = 0;
 +volatile int native_jb_addon_error = 0;
-+static const char native_jb_addon_marker[] = "/private/var/db/.gta4l-jb-18-v1";
++static const char native_jb_addon_marker[] = "/private/var/db/.gta4l-jb-18-v2";
 +static int
 +native_jb_addon_unlink(proc_t p, user_addr_t scratch, const char *path)
 +{

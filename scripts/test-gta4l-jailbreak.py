@@ -58,7 +58,7 @@ def main():
             'native_jb_addon_write', 'native_jb_addon_prefs',
             'native_staged_apps_prefs_apply', 'SBShowNonDefaultSystemApps',
             '/private/var/jb', '/private/var/staged_system_apps',
-            'gta4l-jb-18-v1', 'staged/', 'native_gpu_addon_install_v3',
+            'gta4l-jb-18-v2', 'staged/', 'native_gpu_addon_install_v3',
             'GTA4L-JB:', 'struct symlink_args request = {.path = scratch, .link = scratch + 0x800};',
             'copyout(target_buf, request.path,', 'copyout(path, request.link,'):
         assert needle in patch, needle
