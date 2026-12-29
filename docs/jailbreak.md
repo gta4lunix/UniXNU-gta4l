@@ -506,9 +506,9 @@ Host jb17 results (built, gated and flashed): `jb.addon`
 21/21 host gates pass (`/tmp/opencode/variants/preflight-jb17.json`). jb17 was
 flashed BOOT-only with full readback (pre full p69 `bfd0ba1e…`/jb16 `be5b8cb2…`
 -> post full p69 `449b9664…`, image region `95431716…`, tail `38f3660c…`,
-protected/EFS/vroots/RECOVERY unchanged, battery 98% Full); tablet left in
-TWRP, not booted. Next hardware verification: confirm
-`GTA4L-JB: preserving live dpkg/status` and
-`GTA4L-JB: entries=1131 files=856 dirs=188 links=87 failed=0 err=0 prefs=0`,
-`.gta4l-jb-18-v5` written, SnowBoard active on SpringBoard, and SnowBoard's
-pane visible and configurable under **Settings -> General** (at the bottom).
+protected/EFS/vroots/RECOVERY unchanged, battery 98% Full). The owner booted
+jb17 on the tablet and confirmed SnowBoard 2.0.6 works: SpringBoard theming
+loads and its preference pane is present and configurable under **Settings ->
+General** (at the bottom). The rootless jailbreak stack (Procursus bootstrap,
+Sileo, TrollStore Lite, ElleKit 1.2 tweak injection, PreferenceLoader 2.2.8
+and SnowBoard) is therefore device-verified on 18.7.12.
