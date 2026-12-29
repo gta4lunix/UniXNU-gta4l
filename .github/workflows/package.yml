@@ -160,9 +160,12 @@ jobs:
 
       - name: Install and assert tools
         run: |
-          brew install bash dtc llvm lld cmake mtools ninja unifdef zstd qemu openssl@3 pigz blacktop/tap/ipsw
-          llvm="$(brew --prefix llvm)"
-          lld="$(brew --prefix lld)"
+          # Pin LLVM/LLD 22: LLVM 23 splits -ffunction-sections .text.* into 100+
+          # separate 64 KiB PE sections under CLANGPDB, exhausting Mu-Silicium's
+          # UEFI memory pool at boot (ArmCpuDxe CpuExceptionHandlerLib assert).
+          brew install bash dtc llvm@22 lld@22 cmake mtools ninja unifdef zstd qemu openssl@3 pigz blacktop/tap/ipsw
+          llvm="$(brew --prefix llvm@22)"
+          lld="$(brew --prefix lld@22)"
           openssl="$(brew --prefix openssl@3)"
           echo "$llvm/bin" >> "$GITHUB_PATH"
           echo "$lld/bin" >> "$GITHUB_PATH"
@@ -407,6 +410,39 @@ jobs:
           # and Mu-Silicium firmware inside /tmp/gta4l-ci.
           JOBS=1 ./unixnu build package --os ipados-18.7.12-22H390 -D "$DEV"
           ./unixnu build firmware --os ipados-18.7.12-22H390 --uefi "$UEFI" -D "$DEV"
+          # Guard against LLVM/LLD COFF section-splitting regressions (e.g. LLVM 23
+          # emitting 100+ 64 KiB sections per RuntimeDxe).
+          python3 - "$UEFI/Build/gta4lPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd" <<'PY'
+          import lzma, struct, sys
+          from pathlib import Path
+          fw = Path(sys.argv[1]).read_bytes()
+          guid = bytes.fromhex('98584eee143959429d6edc7bd79403cf')
+          pos, inner = 0, None
+          while True:
+              idx = fw.find(guid, pos)
+              if idx == -1:
+                  break
+              pos = idx + 16
+              off = struct.unpack_from('<H', fw, idx + 16)[0]
+              if off in (24, 28) and fw[idx - 4 + off:idx - 3 + off] == b'\x5d':
+                  inner = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE).decompress(fw[idx - 4 + off:])
+                  break
+          assert inner is not None, 'missing LZMA FV in SILICIUM_UEFI.fd'
+          pos, bad = 0, []
+          while True:
+              idx = inner.find(b'MZ', pos)
+              if idx == -1 or idx + 0x40 > len(inner):
+                  break
+              pos = idx + 2
+              pe = struct.unpack_from('<I', inner, idx + 0x3c)[0]
+              if 0x40 <= pe < 0x400 and idx + pe + 0x60 < len(inner) and inner[idx+pe:idx+pe+4] == b'PE\x00\x00':
+                  nsec = struct.unpack_from('<H', inner, idx + pe + 6)[0]
+                  img = struct.unpack_from('<I', inner, idx + pe + 24 + 56)[0]
+                  if nsec > 16 or img > 4 << 20:
+                      bad.append((idx, nsec, img))
+          assert not bad, f'UEFI PE section bloat detected (LLVM/LLD regression): {bad[:5]}'
+          print(f'UEFI FV PE check PASS: inner={len(inner)} B, zero bloated modules')
+          PY
 
           # QEMU storage-ABI audit on the pass-1 kernel.
           GTA4L_AUDIT_PROFILE=ipados-18.7.12-22H390 \

@@ -158,7 +158,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_tools_include_22H390_and_jailbreak_requirements(self):
         tools = self.run_text('Install and assert tools')
-        for package in ('dtc', 'llvm', 'lld', 'cmake', 'mtools', 'ninja', 'unifdef',
+        for package in ('dtc', 'llvm@22', 'lld@22', 'cmake', 'mtools', 'ninja', 'unifdef',
                         'zstd', 'qemu', 'openssl@3', 'pigz', 'blacktop/tap/ipsw'):
             self.assertIn(package, tools)
         for tool in ('clang', 'llvm-objcopy', 'llvm-nm', 'llvm-ar', 'llvm-dwarfdump',
