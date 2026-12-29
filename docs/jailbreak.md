@@ -17,12 +17,16 @@ Pinned public inputs live in the ignored `out/gta4l/jb-18/inputs/` directory
 | TrollStore Lite 2.1.1 `iphoneos-arm64` | SHA-256 `61ffce07…7b33`, 212,938 B |
 | ldid `v2.1.5-procursus7-new` | SHA-256 `b6aa4018…f52a`, 2,630,205 B |
 | Procursus `libkrw0-tfp0` 1.1.1-2 | SHA-256 `be27d936…f15ec80`, 3,924 B |
+| ElleKit 0.4.3 `iphoneos-arm64` | SHA-256 `19e8423b…1d6941`, 377,858 B |
 
 The builder also seeds the Procursus virtual packages that
 `prep_bootstrap.sh` would install through `/var/jb/usr/libexec/firmware`
 (`firmware`, `cy+os.ios`, `cy+cpu.arm64`, `cy+model.ipad`,
 `cy+kernel.darwin`) and installs `libkrw0-tfp0` so `libkrw0`'s
-`libkrw0-plugin` dependency is satisfied in dpkg status.
+`libkrw0-plugin` dependency is satisfied in dpkg status.  ElleKit is
+installed as the `mobilesubstrate` provider; its fat arm64/arm64e Mach-Os
+are thinned to arm64 and their CodeDirectory CDHashes are added to the trust
+bundle.
 
 The builder verifies each pin, trims non-essential bootstrap paths
 (`usr/share/locale`, `man`, `dict`, `zoneinfo`, `info`, `vim`, `emacs`,
@@ -59,7 +63,7 @@ and `wifi-bin/` routes to `/private/var/ngpu`; `jb/` routes to
 `/private/var/jb` and `staged/` routes to `/private/var/staged_system_apps`.
 Directories, regular files and symlinks carry mode/uid/gid. The first
 successful install writes a versioned marker under `/private/var/db/` (now
-`.gta4l-jb-18-v3`), so later boots skip the tree until the marker is bumped
+`.gta4l-jb-18-v4`), so later boots skip the tree until the marker is bumped
 for a new addon. The patch also sets the
 SpringBoard `SBShowNonDefaultSystemApps` preference once (the bounded binary
 plist mutator is carried from the Gen150 work) and the staged-apps marker is
@@ -291,3 +295,28 @@ readback (pre full p69 `5e461640…`/jb11 `5f65f391…` -> post full p69
 protected/EFS/vroots/RECOVERY unchanged, battery 94% Charging); tablet left
 in TWRP, not booted. Next boot must log `GTA4L-JB entries=1107 ... failed=0`
 and create the v3 marker; then Sileo updates should install.
+
+jb12 booted; Sileo updates succeeded, confirming the virtual packages and
+`libkrw0-tfp0` fix. Installing SnowBoard then failed with
+`com.spark.snowboard` depending `mobilesubstrate` and `preferenceloader`;
+`preferenceloader` is in Procursus but also depends `mobilesubstrate`,
+which Procursus/Chariz/Havoc do not provide. jb13 installs ElleKit 0.4.3
+(`Provides: mobilesubstrate (= 99)`) in the addon, stages its arm64-only
+slices from the fat package, adds their CDHashes to the trust bundle, and adds
+`org.unixnu.gta4l-tweak-loader` to the launchd cache to run
+`/var/jb/usr/libexec/ellekit/loader` as root at boot. A new
+`gta4l-jailbreak-amfi.patch` makes MACF skip only the AMFI policy for
+`/private/var/jb` paths (signature check, exec, mmap and library
+validation) and lets the root `/private/var/jb` loader get a task port;
+core code-signing blob parsing and page hashes stay active. The addon marker
+is bumped to `.gta4l-jb-18-v4`. Addon `0594c5cc…` (25,360,688 B, 1,129
+entries), trust `87d77bc8…` (77,632 B), kernel input `7cb6de43…`, AMFI
+`ee8d9820…`, payload `df9d7267…` (83,886,080 B), BOOT `ab10099d…`
+(85,700,608 B); 21/21 host gates passed. jb13 was flashed BOOT-only with full
+readback (pre full p69 `6770dd54…`/jb12 `0e174bac…` -> post full p69
+`f9449efa…`, image region `ab10099d…`, tail `38f3660c…`,
+protected/EFS/vroots/RECOVERY unchanged, battery 95% -> 96% Charging);
+tablet left in TWRP, not booted. Next boot: check
+`GTA4L-JB entries=1129 ... failed=0`, `/var/jb/var/log/ellekit-loader.out`
+shows `got task` and `using path`, then install SnowBoard from Chariz and
+test theming/respring.
