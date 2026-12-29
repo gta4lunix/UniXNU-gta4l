@@ -58,8 +58,9 @@ the one added to the trust bundle.
 and `wifi-bin/` routes to `/private/var/ngpu`; `jb/` routes to
 `/private/var/jb` and `staged/` routes to `/private/var/staged_system_apps`.
 Directories, regular files and symlinks carry mode/uid/gid. The first
-successful install writes `/private/var/db/.gta4l-jb-18-v1`, so later boots
-and the second Wi-Fi addon install skip the tree. The patch also sets the
+successful install writes a versioned marker under `/private/var/db/` (now
+`.gta4l-jb-18-v3`), so later boots skip the tree until the marker is bumped
+for a new addon. The patch also sets the
 SpringBoard `SBShowNonDefaultSystemApps` preference once (the bounded binary
 plist mutator is carried from the Gen150 work) and the staged-apps marker is
 bumped to `gta4l-apps-18-ls-v8` so LaunchServices rescans the new app set.
@@ -274,3 +275,19 @@ readback (pre full p69 `3f5bc111…`/jb10 `a1cf240f…` -> post full p69
 protected/EFS/vroots/RECOVERY unchanged, battery 90% Charging); tablet left
 in TWRP, not booted. Next boot test: Sileo updates should resolve without
 missing-dependency errors, then install/update and Files local browsing.
+
+jb11 booted with the same Sileo dependency errors (`libkrw0` depends
+`libkrw0-plugin`; Sileo, snaputil and shshd depend `firmware`/`swift`).
+Cause: the first-boot marker `/private/var/db/.gta4l-jb-18-v2` still existed,
+so the kernel skipped every `jb/` entry in the new addon; only the non-`jb/`
+`xpc/launchd.plist` pwd_mkdb job had applied. jb12 bumps the marker to
+`/private/var/db/.gta4l-jb-18-v3` so the jb11 addon (virtual packages,
+`libkrw0-tfp0`, pwd_mkdb job) installs on next boot. Kernel input
+`42b70eba…`, AMFI `31002871…`, addon `07872827…`/trust `6d223bf0…` unchanged,
+payload `30402e26…` (83,886,080 B, 507,904 B FAT free), BOOT `0e174bac…`
+(85,700,608 B); 21/21 host gates passed. jb12 was flashed BOOT-only with full
+readback (pre full p69 `5e461640…`/jb11 `5f65f391…` -> post full p69
+`6770dd54…`, image region `0e174bac…`, tail `38f3660c…`,
+protected/EFS/vroots/RECOVERY unchanged, battery 94% Charging); tablet left
+in TWRP, not booted. Next boot must log `GTA4L-JB entries=1107 ... failed=0`
+and create the v3 marker; then Sileo updates should install.
