@@ -610,6 +610,8 @@ def collect_extra_addon(entries, machos, path):
         body = zlib.decompress(packed_data)
         if len(body) != size:
             raise JailbreakError('NGPUADD2 size mismatch: ' + name)
+        if name in ('xpc/launchd.plist', 'xpc/launchd.plist.sig'):
+            entries[name]['data'] = body
         cd = macho_cdhash(body, name)
         if cd:
             machos[name] = cd
@@ -619,6 +621,92 @@ def collect_extra_addon(entries, machos, path):
                 machos[name[:-4]] = cd
     if at != len(data):
         raise JailbreakError('NGPUADD2 trailing data: ' + str(path))
+
+
+PWD_MKDB_JOB_KEY = '/System/Library/LaunchDaemons/org.unixnu.gta4l-pwd-mkdb.plist'
+PWD_MKDB_JOB = {
+    'Label': 'org.unixnu.gta4l-pwd-mkdb',
+    'ProgramArguments': [
+        '/var/jb/usr/sbin/pwd_mkdb', '-p', '/var/jb/etc/master.passwd'
+    ],
+    'RunAtLoad': True,
+    'UserName': 'root',
+    'Umask': 0o022,
+    'ProcessType': 'Background',
+    'ThrottleInterval': 0,
+}
+
+
+def sign_launchd_plist(plist, template):
+    """Recompute the SHA-256 CodeDirectory of a detached launchd cache signature."""
+    smagic, slength, count = struct.unpack_from('>III', template, 0)
+    if smagic != 0xfade0cc0 or slength != len(template) or not 1 <= count <= 16:
+        raise JailbreakError('unexpected launchd cache signature')
+    blobs = []
+    signed = False
+    for index in range(count):
+        slot, offset = struct.unpack_from('>II', template, 12 + index * 8)
+        if offset + 8 > len(template):
+            raise JailbreakError('truncated launchd cache signature index')
+        magic, length = struct.unpack_from('>II', template, offset)
+        if offset + length > len(template):
+            raise JailbreakError('truncated launchd cache signature blob')
+        blob = template[offset:offset + length]
+        if slot == 0:
+            if magic != 0xfade0c02 or length < 44:
+                raise JailbreakError('launchd cache signature lacks a CodeDirectory')
+            hash_offset = struct.unpack_from('>I', blob, 16)[0]
+            hash_size = blob[36]
+            hash_type = blob[37]
+            page_size = 1 << blob[39]
+            if hash_type != 2 or hash_size != 32 or hash_offset > length:
+                raise JailbreakError('unsupported launchd cache CodeDirectory')
+            pages = (len(plist) + page_size - 1) // page_size
+            code = bytearray(blob[:hash_offset])
+            for page in range(pages):
+                code += hashlib.sha256(plist[page * page_size:(page + 1) * page_size]).digest()
+            struct.pack_into('>I', code, 4, len(code))
+            struct.pack_into('>I', code, 28, pages)
+            struct.pack_into('>I', code, 32, len(plist))
+            blob = bytes(code)
+            signed = True
+        blobs.append((slot, blob))
+    if not signed:
+        raise JailbreakError('launchd cache signature lacks a CodeDirectory')
+    total = 12 + 8 * len(blobs) + sum(len(blob) for _, blob in blobs)
+    out = bytearray(struct.pack('>III', 0xfade0cc0, total, len(blobs)))
+    offset = 12 + 8 * len(blobs)
+    for slot, blob in blobs:
+        out += struct.pack('>II', slot, offset)
+        offset += len(blob)
+    for _, blob in blobs:
+        out += blob
+    return bytes(out)
+
+
+def add_pwd_mkdb_job(entries, machos):
+    """Add the one-shot pwd_mkdb LaunchDaemon to the owner launchd cache."""
+    plist_entry = entries.get('xpc/launchd.plist')
+    sig_entry = entries.get('xpc/launchd.plist.sig')
+    if plist_entry is None or sig_entry is None or not plist_entry['data'] or not sig_entry['data']:
+        return
+    cache = plistlib.loads(plist_entry['data'])
+    jobs = cache.get('LaunchDaemons')
+    if not isinstance(jobs, dict):
+        raise JailbreakError('launchd cache lacks LaunchDaemons')
+    if jobs.get(PWD_MKDB_JOB_KEY) == PWD_MKDB_JOB:
+        return
+    if PWD_MKDB_JOB_KEY in jobs:
+        raise JailbreakError('launchd cache already owns pwd_mkdb job')
+    jobs[PWD_MKDB_JOB_KEY] = dict(PWD_MKDB_JOB)
+    plist = plistlib.dumps(cache, fmt=plistlib.FMT_BINARY, sort_keys=False)
+    signature = sign_launchd_plist(plist, sig_entry['data'])
+    for name, body in (('xpc/launchd.plist', plist), ('xpc/launchd.plist.sig', signature)):
+        entry = entries[name]
+        entry['size'] = len(body)
+        entry['packed'] = zlib.compress(body, 9)
+        entry['data'] = b''
+    machos['xpc/launchd.plist'] = signature_cdhash(signature, 'xpc/launchd.plist.sig')
 
 
 def parse_trust(data):
@@ -790,6 +878,7 @@ def build(args):
     for path in args.extra_addon or []:
         collect_extra_addon(entries, machos, Path(path))
         extras.append(str(path))
+    add_pwd_mkdb_job(entries, machos)
     addon = build_addon(entries)
     parsed = parse_addon_v3(addon)
     if len(parsed) != len(entries):
