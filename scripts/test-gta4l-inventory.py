@@ -53,6 +53,7 @@ def repository(path, files):
 
 class Fixture:
     def __init__(self, base, component_repo=True):
+        base = base.resolve()
         self.base = base
         self.device = base / 'device'
         self.unixnu = base / 'UniXNU'
