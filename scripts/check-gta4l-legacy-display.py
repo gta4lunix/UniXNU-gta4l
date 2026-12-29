@@ -272,7 +272,8 @@ def main():
         key_store = json.loads(key_store_report.read_text())
         require(key_store.get('key_store_linked') is True,
                 'key-store report is a bootstrap stub')
-        require(key_store.get('ephemeral_only') is True and
+        require(key_store.get('ephemeral_only') is False and
+                key_store.get('persistent_fixture_opt_in') == 'gta4l-key-fixture=1' and
                 key_store.get('original_sep_load') is False and
                 key_store.get('secure_storage') is False,
                 'key-store report weakens the safety boundary')
@@ -283,7 +284,8 @@ def main():
             'linked': True,
             'archive_sha256': sha(key_store_archive),
             'report_sha256': sha(key_store_report),
-            'ephemeral_only': True,
+            'ephemeral_only': False,
+            'persistent_fixture_opt_in': 'gta4l-key-fixture=1',
             'original_sep_load': False,
             'secure_storage': False,
             'service_published_at_runtime': False,

@@ -182,7 +182,7 @@ def main():
            for key in keys):
         bad.append('gta4l-log/gta4l-data-persist/gta4l-boot-logo must stay on the command line')
     if cmd_keys != ['serial', 'gta4l-boot-logo', 'cpus', 'gta4l-data-persist',
-                    'debug', 'keepsym', '-no_corpses']:
+                    'gta4l-key-fixture', 'debug', 'keepsym', '-no_corpses']:
         bad.append('unexpected 18 command line: ' + ' '.join(cmdline))
     if set(cmd_keys) & HARDWARE_KEYS:
         bad.append('confirmed hardware key still on 18 command line: ' +
@@ -267,7 +267,8 @@ def main():
         'package/ShengPlatformPower.cpp': ['unsigned mode = 2;'],
         'package/Gta4lKeyStoreProbe.cpp': [
             'unsigned value = 1;', 'unsigned value = 3;',
-            'unsigned enabled = 1, state = 1, original = 0;'],
+            'unsigned enabled = 1, state = 1, original = 0;',
+            'gta4l-key-fixture', 'fixture_mode = fixture == 1;'],
         'patches/xnu-11417/gta4l-s5z35-cpufreq.patch': [
             'uint32_t mode = 1;', '(mode == 0U)'],
         'patches/xnu/gta4l-s5z35-cpufreq.patch': [

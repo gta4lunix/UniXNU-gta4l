@@ -49,6 +49,7 @@ def main():
     keystore = (ROOT / 'package' / 'Gta4lKeyStoreProbe.cpp').read_text()
     assert 'unsigned value = 1;' in keystore and 'unsigned value = 3;' in keystore
     assert 'unsigned enabled = 1, state = 1, original = 0;' in keystore
+    assert 'gta4l-key-fixture' in keystore
     cmd17 = board['payload']['kernel_args']
     assert 'aks-sls=3' in cmd17
     assert any(x.startswith('disable-jobs=') and 'com.apple.fairplayd.A2' in x

@@ -370,6 +370,9 @@ kernel_args = [
   "gta4l-boot-logo=1",
   "cpus=8",
   "gta4l-data-persist=3",
+  # Persistent Data lets usermanagerd/keybagd run their --init session and
+  # persona provisioning; the unencrypted key-store fixture stays opt-in.
+  "gta4l-key-fixture=1",
   "debug=0x14e",
   "keepsym=1",
   "-no_corpses",
@@ -422,6 +425,9 @@ artwork-device-subtype = 569
 root_match_volume_uuid = "C14D385C-1CEA-4BB7-A6CB-67A37F310C92"
 # iPad7,11 (j171ap) chip-id measured from the 22H390 DeviceTree.
 chip_id = "8010"
+# Treat Data as persistent so usermanagerd/keybagd run their initialization;
+# the key-store stand-in is explicitly gated by gta4l-key-fixture=1.
+persistent_data = true
 
 [os_overrides."ipados-18.7.12-22H390".device_tree]
 # The 22H390 kernel runs the A53s (cpu0-3) as an E cluster and the A73s

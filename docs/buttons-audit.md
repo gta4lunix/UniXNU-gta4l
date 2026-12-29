@@ -54,8 +54,9 @@ follows the entry, not the bootloader index `[S]`.
   Home button and to use gesture unlock. It does **not** show that a physical
   press reaches iPadOS, and it must be preserved `[S]`.
 - `offline-key-events=1` is **not an input driver**. It is the explicit gate of
-  the ephemeral `AppleKeyStoreState` stand-in: `Gta4lKeyStoreProbe.cpp` requires
-  it together with `aks=1` and `/chosen/ephemeral-storage == 1`
+  the `AppleKeyStoreState` stand-in: `Gta4lKeyStoreProbe.cpp` requires it
+  together with `aks=1` and either `/chosen/ephemeral-storage == 1` or the
+  18.7.12 persistent-Data opt-in `gta4l-key-fixture=1`
   (`board.toml` comment, `docs/boot-arguments.md`, `docs/s5t-key-store-abi.md`).
   "key events" means key-store events, not key presses `[S]`.
 - The vendored `NativeHidInput.cpp` already has a consumer-page report 2 (bit 0
