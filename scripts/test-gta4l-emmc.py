@@ -174,6 +174,14 @@ SCENARIOS = [
     'adma-write-card-status',
     'adma-write-no-cmd23',
     'adma-write-arg',
+    'adma-irq-off',
+    'adma-irq-success',
+    'adma-irq-early',
+    'adma-irq-error',
+    'adma-irq-no-tc',
+    'adma-irq-lost',
+    'adma-irq-refused',
+    'adma-write-irq-success',
     'multi-success',
     'multi-repeat',
     'multi-timing-s21',
@@ -1929,8 +1937,55 @@ def main() -> int:
              '\t\tif (result != 0) {\n'
              '\t\t\tresult->switch_result = rc;\n',
              'Gta4lEmmc.c', (), 'hs-timing-enter'),
+            # gta4l-emmc-irq: the default path must not touch the hooks,
+            # latched CC must not be re-armed, every wait must disarm, the
+            # wait must charge its time to the 1 s bound and the lost
+            # limit must turn the path off.
+            ('irq-default-consults-hooks',
+             '\tif (host->irq_enabled == 0) {\n'
+             '\t\tgta4l_emmc_delay(host, GTA4L_EMMC_POLL_STEP_US);\n',
+             '\tif (host->irq_enabled == 2) {\n'
+             '\t\tgta4l_emmc_delay(host, GTA4L_EMMC_POLL_STEP_US);\n',
+             'Gta4lEmmc.c', (), 'adma-irq-off'),
+            ('irq-cc-always-armed',
+             '\tif (command_done == 0) {\n'
+             '\t\tsignal |= GTA4L_EMMC_INT_CC;\n'
+             '\t}\n',
+             '\t(void)command_done;\n'
+             '\tsignal |= GTA4L_EMMC_INT_CC;\n',
+             'Gta4lEmmc.c', (), 'adma-irq-success'),
+            ('irq-signal-left-armed',
+             '\t    GTA4L_EMMC_IRQ_SLICE_US);\n'
+             '\tgta4l_emmc_write16(host, GTA4L_EMMC_SPACE_SDHCI,\n'
+             '\t    GTA4L_EMMC_REG_NORMAL_INT_SIGNAL, 0);\n'
+             '\tgta4l_emmc_write16(host, GTA4L_EMMC_SPACE_SDHCI,\n'
+             '\t    GTA4L_EMMC_REG_ERROR_INT_SIGNAL, 0);\n',
+             '\t    GTA4L_EMMC_IRQ_SLICE_US);\n',
+             'Gta4lEmmc.c', (), 'adma-irq-no-tc'),
+            ('irq-steps-not-charged',
+             '\t\t\thost->timing_delays++;\n'
+             '\t\t}\n'
+             '\t\tstep += gta4l_emmc_data_wait(host, command_done) - 1u;\n',
+             '\t\t\thost->timing_delays++;\n'
+             '\t\t}\n'
+             '\t\t(void)gta4l_emmc_data_wait(host, command_done);\n',
+             'Gta4lEmmc.c', (), 'adma-irq-no-tc'),
+            ('irq-lost-never-disables',
+             '\t\t\t\thost->irq_enabled = 0;\n',
+             '\t\t\t\t(void)host->irq_enabled;\n',
+             'Gta4lEmmc.c', (), 'adma-irq-lost'),
         ]
         mutation_reasons = {
+            'irq-default-consults-hooks':
+                'gta4l-emmc-irq absent but the hooks were consulted',
+            'irq-cc-always-armed':
+                'latched CC was re-armed (level storm)',
+            'irq-signal-left-armed':
+                'interrupt signalling left enabled after the transfer',
+            'irq-steps-not-charged':
+                'IRQ ADMA timeout overran the data bound',
+            'irq-lost-never-disables':
+                'lost-interrupt limit did not disable the path',
             'cmd1-response-snapshot-missing':
                 'ready CMD1 raw window does not hold the OCR',
             'cmd1-response-valid-missing':

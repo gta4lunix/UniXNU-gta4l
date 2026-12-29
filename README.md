@@ -18,16 +18,17 @@ booted.
 
 | Area | State |
 | --- | --- |
-| Boot chain | Mu-Silicium UEFI → UniXNU menu → DarwinBoot → XNU from a BOOT-partition image (Android boot v1, 80 MiB payload inside the 100,663,296-byte BOOT partition). 17.7.11 and 18.7.12 are selected by the OS profile; the 18 splash logo argument is explicit on its command line |
+| Boot chain | Mu-Silicium UEFI → UniXNU menu → DarwinBoot → XNU from a BOOT-partition image (Android boot v1, 80 MiB payload inside the 100,663,296-byte BOOT partition; the 0x41000000 ramdisk must stop at the SMEM reservation 0x46000000). 17.7.11 and 18.7.12 are selected by the OS profile; the 18 splash logo argument is explicit on its command line |
 | CPU | 8 cores (4× A53 + 4× A73), PSCI, GICv3, timer on PPI 3 (INTID 19), SPI-IPI base 536, `qcom,cpufreq-hw` top rows (1804/2016 MHz) |
 | Storage | Native SDHCI v5 eMMC driver. OS and SystemOS are read from userdata through VerifiedRoot-signed windows (~27 MB/s). Persistent Data is opt-in and still slow; the store has a full read-back/audit path and the log window is gated for both profiles |
-| Display | Legacy GOP framebuffer at `0x5c000000`, 1200×2000, with AppleARMBacklight brightness and panel power control. No GPU; 18.7.12 first frame is ~4:10–4:25 in the Gen 137–141 boots (one 307 s outlier) |
+| Display | Legacy GOP framebuffer at `0x5c000000`, 1200×2000, with AppleARMBacklight brightness and panel power control. On 18.7.12 GPU mode 6 and the NativeMetal bundle/addon are default-on in code (`gta4l-gpu=0`/`gpu-addon=0` opt out), with the GOP/CPU renderer as fallback; 17.7.11 stays opt-in. 18.7.12 first frame is ~4:10–4:25 in the Gen 137–141 boots (one 307 s outlier) |
 | Touch | Himax HX83102E over QUP SE0 SPI, zero-flash firmware upload, polled events, HID digitizer. Taps land exactly; gestures work |
-| Buttons and recovery | Power/Volume HID report 2 chords were verified on earlier 18.7.12 images (Power lock/wake, screenshot and shutdown chords), but on the current Gen 149+ boots Power and both volume buttons do not respond in iPadOS while they work in TWRP; diagnosis is open and a merge blocker. The R1 button sequence (Volume Up tap, Volume Down tap, hold Power 3 s) and lockdownd `EnterRecovery` reach TWRP through the PMIC PON/IMEM/PSCI reset path on 18.7.12; 17.7.11 reset is statically built only |
+| Buttons and recovery | Power/Volume HID report 2 chords and buttons work in iPadOS on the Gen 157 default-on image (the earlier Gen 149+ regression was fixed by making the confirmed hardware services default-on; the owner confirmed the R1 sequence and the boot log shows the button states/HID reports). The R1 button sequence (Volume Up tap, Volume Down tap, hold Power 3 s) and lockdownd `EnterRecovery` reach TWRP through the PMIC PON/IMEM/PSCI reset path on 18.7.12; 17.7.11 reset is statically built only |
 | Battery and charging | 18.7.12 publishes a PMI632 QGauge `IOPMPowerSource` service and runs the B3a charger watchdog keeper (USB-A DCP/QC2.0 verified; USB-C to USB-C PD not detected). 17.7.11 has the same sources wired and built but not booted |
 | USB | 18.7.12 native Apple USB device stack enumerates as `05ac:12ab`, `usbmuxd`/lockdownd pairing validates and Trust persists across boots; `EnterRecovery` returns to TWRP. U2 CDC-ACM (`1209:0001`, serial `gta4l-u2`) provides `ping` and `reboot.recovery`. 17.7.11 has the 21H461 ABI port built and gated only |
 | Apps | 18.7.12 copies App Store, Camera, Files, Safari, Messages, Photos and Voice Memos from the OS `staged_system_apps` into Data before launchd on first boot, then overlays the Data staged apps read-only over `/Applications` every boot so LaunchServices scans the real bundles. Gen 149 verified the seven apps on the home screen and across two reboots; the overlay reports the root union identity, uses the bindfs mountpoint name (`Applications`) for `realpath`, and hides the empty AppPlaceholders scan. Compass is not shipped on iPadOS and is omitted. No third-party app addon or extra trust entry is part of this change |
-| Not done | GPU, Wi-Fi, Bluetooth, audio, cellular, thermal limits, sleep/resume and USB host/NCM; eMMC write performance is not qualified; 17.7.11 U4 USB, battery/charging and reset need hardware qualification |
+| Jailbreak | 18.7.12 rootless Procursus bootstrap with Sileo 2.5.1, TrollStore Lite 2.1.1, ElleKit 1.2 dynamic-trust tweak injection and PreferenceLoader 2.2.8; owner-verified on hardware (jb17) with SnowBoard 2.0.6 theming on SpringBoard and its preference pane under Settings → General |
+| Not done | Bluetooth, audio, cellular, thermal limits, sleep/resume and USB host/NCM; eMMC write performance is not qualified; 17.7.11 U4 USB, battery/charging and reset need hardware qualification; 17.7.11 GPU/Wi-Fi stay opt-in |
 
 See [docs/ipados-18.7.12-migration-plan.md](docs/ipados-18.7.12-migration-plan.md)
 and [docs/usb-native-u4-notes.md](docs/usb-native-u4-notes.md) for the
@@ -84,7 +85,7 @@ source revisions, the userdata and kernel bootstrap order, the image recipe
 and the host tests.
 
 `scripts/package.sh` is the verbatim UniXNU template. `board.toml` sets an
-80 MiB payload that fits the 100,663,296-byte BOOT partition; the 18.7.12
+80 MiB payload that fits the 100,663,296-byte BOOT partition and stops the ramdisk at SMEM `0x46000000`; the 18.7.12
 profile keeps `gta4l-boot-logo=1` on its explicit command line and compiles
 10 shared system-routing defaults (246 B), while confirmed hardware services
 default on in their drivers and 17.7.11 keeps explicit arguments only. The

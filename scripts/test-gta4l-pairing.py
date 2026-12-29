@@ -49,6 +49,7 @@ def main():
     keystore = (ROOT / 'package' / 'Gta4lKeyStoreProbe.cpp').read_text()
     assert 'unsigned value = 1;' in keystore and 'unsigned value = 3;' in keystore
     assert 'unsigned enabled = 1, state = 1, original = 0;' in keystore
+    assert 'gta4l-key-fixture' in keystore
     cmd17 = board['payload']['kernel_args']
     assert 'aks-sls=3' in cmd17
     assert any(x.startswith('disable-jobs=') and 'com.apple.fairplayd.A2' in x
@@ -81,6 +82,8 @@ def main():
     assert 'MNT_UNION' in patch18 and 'MNT_ROOTFS' in patch18
     for series in SERIES:
         lines = series.read_text().splitlines()
+        # The G1 GPU probe hook may follow the Wi-Fi tail.
+        lines = [l for l in lines if not l.endswith('gta4l-gpu-probe.patch')]
         assert 'device:patches/xnu-11417/gta4l-union-one-volume.patch' in lines, series.name
         assert 'device:patches/xnu/gta4l-union-statfs-fsid.patch' not in lines, series.name
         assert (lines[-1].endswith('gta4l-usb.patch') or
@@ -95,6 +98,8 @@ def main():
     for series in SERIES17:
         lines = [l for l in series.read_text().splitlines()
                  if l.strip() and not l.startswith('#')]
+        # The G1 GPU probe hook may follow the Wi-Fi tail.
+        lines = [l for l in lines if not l.endswith('gta4l-gpu-probe.patch')]
         assert 'gta4l-union-statfs-fsid.patch' in lines, series.name
         assert 'gta4l-options-nvram.patch' in lines, series.name
         assert lines[-5:] == [

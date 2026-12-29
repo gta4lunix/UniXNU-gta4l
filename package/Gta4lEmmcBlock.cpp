@@ -1362,6 +1362,7 @@ public:
 	/* Opt-in raw log window in userdata's tail reserve (gta4l-log=1). */
 	int logStart(void);
 	void logFlushNow(bool wait);
+	void logPanicFlush(const char *text);
 	void logStopNow(void);
 
 	IOReturn doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block,
@@ -1442,6 +1443,8 @@ private:
  	    const void *source, uint32_t length);
 
 	bool initializeHardware(void);
+	void irqAttach(void);
+	void irqReport(bool periodic);
 	bool claimTerminal(void);
 	void panicWithReport(void);
 	void panicWithReportNoGate(void);
@@ -1610,6 +1613,8 @@ private:
 	static void logEntry(void *context, wait_result_t waitResult);
 	bool logFlushLocked(void);
 	bool logWrite(uint64_t lba, const uint8_t *block, uint32_t *reason);
+	/* Set only by logPanicFlush: the other CPUs are stopped, so the flush takes no lock. */
+	bool logPanic = false;
 	IOLock *logLock = nullptr;
 	struct gta4l_log_plan logPlan = {};
 	uint8_t *logBlock = nullptr;
@@ -1783,6 +1788,10 @@ private:
 	/* S5z37 follow-up: opt-in verified-read run cache; off is the S5z36
 	 * per-group read, which measured faster on the device. */
 	bool runCacheMode = false;
+	/* gta4l-emmc-irq=1 attached the SDHC interrupt; irqOffLogged reports
+	 * once when the core turns it off after lost interrupts. */
+	bool irqMode = false;
+	bool irqOffLogged = false;
 	bool rootErrorLatched = false;
 	bool rootOfflineNotified = false;
 	uint32_t rootErrors = 0;
@@ -2104,6 +2113,25 @@ gta4l_emmc_block_counter(void *context)
 	return gta4l_emmc_platform_counter();
 }
 
+static int
+gta4l_emmc_block_irq_begin(void *context, uint32_t *sequence)
+{
+	struct gta4l_emmc_platform *platform =
+	    static_cast<struct gta4l_emmc_platform *>(context);
+
+	return gta4l_emmc_platform_irq_begin(platform, sequence);
+}
+
+static int
+gta4l_emmc_block_irq_wait(void *context, uint32_t sequence,
+    uint32_t timeout_us)
+{
+	struct gta4l_emmc_platform *platform =
+	    static_cast<struct gta4l_emmc_platform *>(context);
+
+	return gta4l_emmc_platform_irq_wait(platform, sequence, timeout_us);
+}
+
 static const struct gta4l_emmc_ops gta4l_emmc_block_platform_ops = {
 	.read8 = gta4l_emmc_block_read8,
 	.read16 = gta4l_emmc_block_read16,
@@ -2115,6 +2143,8 @@ static const struct gta4l_emmc_ops gta4l_emmc_block_platform_ops = {
 	.delay_us = gta4l_emmc_block_delay,
 	.log = gta4l_emmc_block_log,
 	.counter = gta4l_emmc_block_counter,
+	.irq_begin = gta4l_emmc_block_irq_begin,
+	.irq_wait = gta4l_emmc_block_irq_wait,
 };
 
 int
@@ -2356,6 +2386,7 @@ Gta4lEmmcBlock::initializeHardware(void)
 		return false;
 	}
 	capacityBlocks = host.capacity_blocks;
+	irqAttach();
 	io.context = this;
 	io.read_block = readBlockCallback;
 	io.read_multi = (chunk != nullptr) ? readMultiCallback : nullptr;
@@ -2365,6 +2396,63 @@ Gta4lEmmcBlock::initializeHardware(void)
 	io.copy_out = copyOutCallback;
 	gta4l_emmc_block_init(&block, &io, capacityBlocks);
 	return true;
+}
+
+/* Card init and every command stay polled. The interrupt is attached only
+ * after the card is identified, and only the ADMA2 data loops use it, from a
+ * context that may sleep; a refused attach leaves host.irq_enabled clear. */
+void
+Gta4lEmmcBlock::irqAttach(void)
+{
+	uint32_t value = 0u;
+	uint32_t readback = 0u;
+	uint64_t router = 0u;
+	int rc;
+
+	if (!PE_parse_boot_argn(GTA4L_EMMC_BLOCK_IRQ_ARG, &value,
+	    sizeof(value)) || (value != 1u)) {
+		return;
+	}
+	rc = gta4l_emmc_platform_irq_attach(&platform, &readback, &router);
+	if (rc != 0) {
+		IOLog("GTA4L-EMMC IRQ: attach intid=%u failed rc=0x%x; "
+		    "polling\n", GTA4L_EMMC_PLATFORM_HC_INTID, (unsigned)rc);
+		return;
+	}
+	host.irq_enabled = 1;
+	irqMode = true;
+	IOLog("GTA4L-EMMC IRQ: attached intid=%u gic=0x%x router=0x%llx "
+	    "slice=%uus\n", GTA4L_EMMC_PLATFORM_HC_INTID, readback,
+	    (unsigned long long)router, GTA4L_EMMC_IRQ_SLICE_US);
+}
+
+/* Counters are read without the gate; they are diagnostics only. */
+void
+Gta4lEmmcBlock::irqReport(bool periodic)
+{
+	uint64_t count = 0u;
+	uint32_t normal = 0u;
+	uint32_t error = 0u;
+
+	if (!irqMode) {
+		return;
+	}
+	if (!periodic) {
+		if ((host.irq_enabled != 0) || irqOffLogged) {
+			return;
+		}
+		irqOffLogged = true;
+	}
+	gta4l_emmc_platform_irq_stats(&count, &normal, &error);
+	IOLog("GTA4L-EMMC IRQ: %s irq=%llu waits=%llu wakes=%llu "
+	    "slices=%llu lost=%llu polled=%llu last=0x%04x/0x%04x\n",
+	    (host.irq_enabled != 0) ? "on" : "off",
+	    (unsigned long long)count,
+	    (unsigned long long)host.irq_waits,
+	    (unsigned long long)host.irq_wakes,
+	    (unsigned long long)host.irq_timeouts,
+	    (unsigned long long)host.irq_lost,
+	    (unsigned long long)host.irq_polled, normal, error);
 }
 
 bool
@@ -11736,6 +11824,7 @@ Gta4lEmmcBlock::dmaReadLocked(uint32_t lba, uint32_t blocks, uint32_t bytes)
 	rc = gta4l_emmc_read_multi_adma(&host, lba, blocks,
 	    dmaTablePhysical, entries * 8u, &result);
 	elapsed = gta4l_emmc_platform_counter() - start;
+	irqReport(false);
 	if ((rc == GTA4L_EMMC_OK) &&
 	    (result.completed_blocks == blocks) && !dmaCacheFlush(bytes)) {
 		dmaFails++;
@@ -13632,6 +13721,7 @@ Gta4lEmmcBlock::storeWriteMulti(uint32_t lba, const void *source)
 	rc = gta4l_emmc_write_blocks_adma(&host, lba,
 	    GTA4L_EMMC_STORE_SECTORS_PER_BLOCK, dmaTablePhysical,
 	    entries * 8u, &result);
+	irqReport(false);
 	if ((rc == GTA4L_EMMC_OK) &&
 	    (result.completed_blocks != GTA4L_EMMC_STORE_SECTORS_PER_BLOCK)) {
 		rc = GTA4L_EMMC_ERR_IO;
@@ -14335,9 +14425,9 @@ Gta4lEmmcBlock::logFlushLocked(void)
 		lba = logPlan.first_lba +
 		    (uint64_t)gta4l_log_block_slot(logSeq) *
 		    GTA4L_LOG_SECTORS_PER_BLOCK;
-		IOLockLock(gate);
+		if (!logPanic) IOLockLock(gate);
 		bool written = logWrite(lba, logBlock, &reason);
-		IOLockUnlock(gate);
+		if (!logPanic) IOLockUnlock(gate);
 		if (!written) {
 			logFailed = true;
 			logArmed = false;
@@ -14551,6 +14641,47 @@ Gta4lEmmcBlock::logStopNow(void)
 	}
 }
 
+/* Panic context (gta4l_panic_recovery, after the panic screen has drawn): XNU's panic message never reaches msgbuf, so the
+ * screen's copy of it (boot_progress_panic_text) is appended there and the window flushed once more, without the log or
+ * controller lock: the other CPUs are stopped and may have died holding either. A command another CPU left in flight
+ * makes this write fail; the reset follows either way. */
+void
+Gta4lEmmcBlock::logPanicFlush(const char *text)
+{
+	static const char kHead[] = "\nGTA4L-PANIC ";
+	uint32_t size, bufx;
+	char *buf;
+
+	if (!logArmed || logFailed || (logBlock == nullptr) || (msgbufp == nullptr) || (msgbufp->msg_bufc == nullptr)) {
+		return;
+	}
+	size = (uint32_t)msgbufp->msg_size;
+	if ((size < 64u) || (size > GTA4L_LOG_MSGBUF_MAX)) {
+		return;
+	}
+	buf = msgbufp->msg_bufc;
+	bufx = (uint32_t)msgbufp->msg_bufx % size;
+	auto put = [&](char c) {
+		buf[bufx] = c;
+		bufx = (bufx + 1u) % size;
+	};
+	for (const char *c = kHead; *c; ++c) put(*c);
+	for (uint32_t i = 0; text != nullptr && i < 2047u && text[i] != 0; ++i) put(text[i]);
+	put('\n');
+	msgbufp->msg_bufx = (int)bufx;
+	__asm__ volatile("dsb sy" ::: "memory");
+	logPanic = true;
+	(void)logFlushLocked();
+}
+
+extern "C" void
+gta4l_log_panic_flush(const char *text)
+{
+	if (gta4l_log_owner != nullptr) {
+		gta4l_log_owner->logPanicFlush(text);
+	}
+}
+
 extern "C" void
 gta4l_log_flush_now(void)
 {
@@ -14575,6 +14706,10 @@ Gta4lEmmcBlock::logEntry(void *context, wait_result_t waitResult)
 		if ((g_emmc_trace_interval_s != 0u) && (ticks <= 300u) &&
 		    ((ticks % g_emmc_trace_interval_s) == 0u)) {
 			gta4l_emmc_trace_print();
+		}
+		if ((ticks <= 300u) &&
+		    ((ticks % GTA4L_EMMC_BLOCK_IRQ_LOG_TICKS) == 0u)) {
+			self->irqReport(true);
 		}
 		self->logFlushNow(true);
 	}

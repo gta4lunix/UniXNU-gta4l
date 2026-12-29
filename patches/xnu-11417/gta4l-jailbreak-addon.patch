@@ -1,0 +1,956 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7517,9 +7517,952 @@
+ 	}
+ 	return 0;
+ }
++
++#include <sys/dirent.h>
++/* NGPUADD3 addon support for the gta4l rootless jailbreak tree.  NGPUADD2
++ * remains the GPU/Wi-Fi format; NGPUADD3 adds type, uid, gid and symlink
++ * entries and routes "jb/" to /private/var/jb, "staged/" to
++ * /private/var/staged_system_apps and all other names to /private/var/ngpu.
++ * The jailbreak tree is installed once, guarded by a Data marker, so a
++ * later boot or the second Wi-Fi addon install does not rewrite it. */
++#ifndef NATIVE_STAGED_APPS_OWNER
++#define NATIVE_STAGED_APPS_OWNER 501
++#endif
++static const char native_staged_apps_prefs_path[] = "/private/var/mobile/Library/Preferences/com.apple.springboard.plist";
++static const char native_staged_apps_prefs_key[] = "SBShowNonDefaultSystemApps";
++static const char native_staged_apps_prefs_marker[] = "/private/var/db/.gta4l-apps-18-pref-v1";
++#define NATIVE_STAGED_APPS_PREFS_MAX (64 * 1024)
++volatile int native_staged_apps_prefs_status;
++static int
++native_staged_apps_be_get(const uint8_t *bytes, unsigned width, uint64_t *value)
++{
++	uint64_t result = 0;
++	if (!width || width > 8) {
++		return EINVAL;
++	}
++	for (unsigned i = 0; i < width; i++) {
++		result = (result << 8) | bytes[i];
++	}
++	*value = result;
++	return 0;
++}
++static void
++native_staged_apps_be_put(uint8_t *bytes, unsigned width, uint64_t value)
++{
++	for (unsigned i = 0; i < width; i++) {
++		bytes[width - 1 - i] = (uint8_t)(value >> (8 * i));
++	}
++}
++static int
++native_staged_apps_plist_count(uint8_t *out, uint32_t *at, uint32_t limit, uint8_t high, uint64_t count)
++{
++	if (count < 15) {
++		if (*at >= limit) {
++			return EFBIG;
++		}
++		out[(*at)++] = (uint8_t)(high | count);
++		return 0;
++	}
++	unsigned width = count <= 0xff ? 1 : count <= 0xffff ? 2 : count <= 0xffffffffULL ? 4 : 8;
++	uint8_t integer = width == 1 ? 0x10 : width == 2 ? 0x11 : width == 4 ? 0x12 : 0x13;
++	if (*at > limit || limit - *at < 2 + width) {
++		return EFBIG;
++	}
++	out[(*at)++] = (uint8_t)(high | 0x0f);
++	out[(*at)++] = integer;
++	native_staged_apps_be_put(out + *at, width, count);
++	*at += width;
++	return 0;
++}
++static int
++native_staged_apps_plist_offset(const uint8_t *in, uint64_t table, uint64_t objects, unsigned width, uint64_t index, uint64_t *offset)
++{
++	if (index >= objects) {
++		return EINVAL;
++	}
++	return native_staged_apps_be_get(in + table + index * width, width, offset);
++}
++static int
++native_staged_apps_plist_put_offset(uint8_t *out, uint32_t *at, uint32_t limit, unsigned width, uint64_t value)
++{
++	if ((width < 8 && value >= (1ULL << (8 * width))) || (uint64_t)*at + width > limit) {
++		return EFBIG;
++	}
++	native_staged_apps_be_put(out + *at, width, value);
++	*at += width;
++	return 0;
++}
++static int
++native_staged_apps_plist_is_key(const uint8_t *in, uint64_t table, uint64_t objects, unsigned width, uint64_t ref, const char *key, int *match)
++{
++	uint64_t at, length;
++	*match = 0;
++	if (native_staged_apps_plist_offset(in, table, objects, width, ref, &at)) {
++		return EINVAL;
++	}
++	if (at < 8 || at >= table) {
++		return EINVAL;
++	}
++	uint8_t marker = in[at];
++	if ((marker & 0xf0) != 0x50) {
++		return 0;
++	}
++	length = marker & 0x0f;
++	at++;
++	if (length == 0x0f) {
++		if (at >= table) {
++			return EINVAL;
++		}
++		uint8_t integer = in[at++];
++		if ((integer & 0xf0) != 0x10) {
++			return EINVAL;
++		}
++		unsigned size = 1u << (integer & 0x0f);
++		if (size > 8 || at + size > table ||
++		    native_staged_apps_be_get(in + at, size, &length)) {
++			return EINVAL;
++		}
++		at += size;
++	}
++	uint64_t key_length = strlen(key);
++	if (length != key_length) {
++		return 0;
++	}
++	if (at + length > table) {
++		return EINVAL;
++	}
++	*match = !memcmp(in + at, key, (size_t)length);
++	return 0;
++}
++static int
++native_staged_apps_prefs_mutate(const uint8_t *in, uint32_t size, uint8_t *out, uint32_t *out_size, int *changed)
++{
++	const uint32_t limit = NATIVE_STAGED_APPS_PREFS_MAX;
++	*changed = 0;
++	if (size < 40 || memcmp(in, "bplist00", 8)) {
++		return EFTYPE;
++	}
++	const uint8_t *trailer = in + size - 32;
++	unsigned offset_width = trailer[6], ref_width = trailer[7];
++	if (!offset_width || offset_width > 8 || !ref_width || ref_width > 8) {
++		return EFTYPE;
++	}
++	uint64_t objects, top, table;
++	native_staged_apps_be_get(trailer + 8, 8, &objects);
++	native_staged_apps_be_get(trailer + 16, 8, &top);
++	native_staged_apps_be_get(trailer + 24, 8, &table);
++	if (!objects || objects > 0x1000000 || top >= objects || table < 8 || table > size - 32 ||
++	    objects > ((uint64_t)size - 32 - table) / offset_width ||
++	    table + objects * offset_width != size - 32) {
++		return EFTYPE;
++	}
++	uint64_t top_offset;
++	if (native_staged_apps_plist_offset(in, table, objects, offset_width, top, &top_offset) ||
++	    top_offset < 8 || top_offset >= table) {
++		return EFTYPE;
++	}
++	uint8_t marker = in[top_offset];
++	if ((marker & 0xf0) != 0xd0) {
++		return EFTYPE;
++	}
++	uint64_t count = marker & 0x0f, at = top_offset + 1;
++	if (count == 0x0f) {
++		if (at >= table) {
++			return EFTYPE;
++		}
++		uint8_t integer = in[at++];
++		if ((integer & 0xf0) != 0x10) {
++			return EFTYPE;
++		}
++		unsigned width = 1u << (integer & 0x0f);
++		if (width > 8 || at + width > table ||
++		    native_staged_apps_be_get(in + at, width, &count)) {
++			return EFTYPE;
++		}
++		at += width;
++	}
++	if (count > 4096 || at > table || count > (table - at) / (2 * (uint64_t)ref_width)) {
++		return EFTYPE;
++	}
++	uint64_t keys = at, values = at + count * ref_width, found = 0xffffffffffffffffULL;
++	for (uint64_t i = 0; i < count; i++) {
++		uint64_t key_ref, value_ref;
++		if (native_staged_apps_be_get(in + keys + i * ref_width, ref_width, &key_ref) ||
++		    native_staged_apps_be_get(in + values + i * ref_width, ref_width, &value_ref) ||
++		    key_ref >= objects || value_ref >= objects) {
++			return EFTYPE;
++		}
++		int match = 0;
++		if (native_staged_apps_plist_is_key(in, table, objects, offset_width, key_ref,
++		    native_staged_apps_prefs_key, &match)) {
++			return EFTYPE;
++		}
++		if (match) {
++			if (found != 0xffffffffffffffffULL) {
++				return EFTYPE;
++			}
++			found = i;
++		}
++	}
++	if (found != 0xffffffffffffffffULL) {
++		uint64_t value_ref, value_offset;
++		if (native_staged_apps_be_get(in + values + found * ref_width, ref_width, &value_ref) ||
++		    native_staged_apps_plist_offset(in, table, objects, offset_width, value_ref, &value_offset) ||
++		    value_offset < 8 || value_offset >= table) {
++			return EFTYPE;
++		}
++		if (in[value_offset] == 0x09) {
++			return 0;
++		}
++		if (in[value_offset] != 0x08) {
++			return EFTYPE;
++		}
++	}
++	int need_key = found == 0xffffffffffffffffULL;
++	uint64_t key_ref = objects, bool_ref = objects + (need_key ? 1 : 0), new_top = bool_ref + 1;
++	uint64_t new_objects = new_top + 1, new_count = count + (need_key ? 1 : 0);
++	if (ref_width < 8 && new_objects > (1ULL << (8 * ref_width))) {
++		return EFBIG;
++	}
++	memcpy(out, in, (size_t)table);
++	uint32_t cursor = (uint32_t)table;
++	uint32_t key_offset = 0, bool_offset, top_offset_new;
++	if (need_key) {
++		key_offset = cursor;
++		if (native_staged_apps_plist_count(out, &cursor, limit, 0x50, strlen(native_staged_apps_prefs_key))) {
++			return EFBIG;
++		}
++		uint64_t key_length = strlen(native_staged_apps_prefs_key);
++		if ((uint64_t)cursor + key_length > limit) {
++			return EFBIG;
++		}
++		memcpy(out + cursor, native_staged_apps_prefs_key, (size_t)key_length);
++		cursor += (uint32_t)key_length;
++	}
++	bool_offset = cursor;
++	if (limit <= cursor) {
++		return EFBIG;
++	}
++	out[cursor++] = 0x09;
++	top_offset_new = cursor;
++	if (native_staged_apps_plist_count(out, &cursor, limit, 0xd0, new_count)) {
++		return EFBIG;
++	}
++	for (uint64_t i = 0; i < count; i++) {
++		uint64_t ref;
++		if (native_staged_apps_be_get(in + keys + i * ref_width, ref_width, &ref) ||
++		    native_staged_apps_plist_put_offset(out, &cursor, limit, ref_width, ref)) {
++			return EFBIG;
++		}
++	}
++	if (need_key && native_staged_apps_plist_put_offset(out, &cursor, limit, ref_width, key_ref)) {
++		return EFBIG;
++	}
++	for (uint64_t i = 0; i < count; i++) {
++		uint64_t ref;
++		if (native_staged_apps_be_get(in + values + i * ref_width, ref_width, &ref)) {
++			return EFBIG;
++		}
++		if (found == i) {
++			ref = bool_ref;
++		}
++		if (native_staged_apps_plist_put_offset(out, &cursor, limit, ref_width, ref)) {
++			return EFBIG;
++		}
++	}
++	if (need_key && native_staged_apps_plist_put_offset(out, &cursor, limit, ref_width, bool_ref)) {
++		return EFBIG;
++	}
++	uint32_t table_offset_new = cursor;
++	if ((uint64_t)cursor + new_objects * offset_width + 32 > limit) {
++		return EFBIG;
++	}
++	for (uint64_t i = 0; i < objects; i++) {
++		uint64_t offset;
++		if (native_staged_apps_plist_offset(in, table, objects, offset_width, i, &offset)) {
++			return EFTYPE;
++		}
++		if (native_staged_apps_plist_put_offset(out, &cursor, limit, offset_width, offset)) {
++			return EFBIG;
++		}
++	}
++	if (need_key && native_staged_apps_plist_put_offset(out, &cursor, limit, offset_width, key_offset)) {
++		return EFBIG;
++	}
++	if (native_staged_apps_plist_put_offset(out, &cursor, limit, offset_width, bool_offset) ||
++	    native_staged_apps_plist_put_offset(out, &cursor, limit, offset_width, top_offset_new)) {
++		return EFBIG;
++	}
++	memset(out + cursor, 0, 32);
++	out[cursor + 6] = (uint8_t)offset_width;
++	out[cursor + 7] = (uint8_t)ref_width;
++	native_staged_apps_be_put(out + cursor + 8, 8, new_objects);
++	native_staged_apps_be_put(out + cursor + 16, 8, new_top);
++	native_staged_apps_be_put(out + cursor + 24, 8, table_offset_new);
++	cursor += 32;
++	*out_size = cursor;
++	*changed = 1;
++	return 0;
++}
++static int
++native_staged_apps_prefs_apply(vfs_context_t ctx)
++{
++	const uint32_t limit = NATIVE_STAGED_APPS_PREFS_MAX;
++	uint8_t *in = kalloc_data(limit, Z_WAITOK);
++	uint8_t *out = kalloc_data(limit, Z_WAITOK);
++	int error = 0, opened = 0;
++	vnode_t vp = NULLVP;
++	if (!in || !out) {
++		error = ENOMEM;
++		goto done;
++	}
++	error = vnode_open(native_staged_apps_prefs_path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx);
++	if (error) {
++		goto done;
++	}
++	opened = FREAD;
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_data_size);
++	error = vnode_getattr(vp, &va, ctx);
++	uint64_t size = error ? 0 : va.va_data_size;
++	if (!error && (size < 40 || size > limit)) {
++		error = EFTYPE;
++	}
++	int resid = 0;
++	if (!error) {
++		error = vn_rdwr(UIO_READ, vp, (caddr_t)in, (int)size, 0, UIO_SYSSPACE,
++		    IO_NOAUTH, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		if (!error && resid) {
++			error = EIO;
++		}
++	}
++	int close_error = vnode_close(vp, FREAD, ctx);
++	vp = NULLVP;
++	opened = 0;
++	if (!error) {
++		error = close_error;
++	}
++	if (error) {
++		goto done;
++	}
++	uint32_t out_size = 0;
++	int changed = 0;
++	error = native_staged_apps_prefs_mutate(in, (uint32_t)size, out, &out_size, &changed);
++	if (error || !changed) {
++		goto done;
++	}
++	error = vnode_open(native_staged_apps_prefs_path, O_TRUNC | FWRITE | O_NOFOLLOW, 0600, 0, &vp, ctx);
++	if (error) {
++		goto done;
++	}
++	opened = FWRITE;
++	resid = 0;
++	error = vn_rdwr(UIO_WRITE, vp, (caddr_t)out, (int)out_size, 0, UIO_SYSSPACE,
++	    IO_NOAUTH | IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	if (!error && resid) {
++		error = EIO;
++	}
++	if (!error) {
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_mode, 0600);
++		VATTR_SET(&va, va_data_size, out_size);
++		VATTR_SET(&va, va_uid, NATIVE_STAGED_APPS_OWNER);
++		VATTR_SET(&va, va_gid, NATIVE_STAGED_APPS_OWNER);
++		error = vnode_setattr(vp, &va, ctx);
++	}
++	if (!error) {
++		error = VNOP_FSYNC(vp, MNT_WAIT, ctx);
++	}
++	close_error = vnode_close(vp, FWRITE, ctx);
++	vp = NULLVP;
++	opened = 0;
++	if (!error) {
++		error = close_error;
++	}
++done:
++	if (vp && opened) {
++		int final_close = vnode_close(vp, opened, ctx);
++		if (!error) {
++			error = final_close;
++		}
++	}
++	if (in) {
++		kfree_data(in, limit);
++	}
++	if (out) {
++		kfree_data(out, limit);
++	}
++	return error;
++}
++
++volatile int native_jb_addon_entries = -1;
++volatile int native_jb_addon_files = 0;
++volatile int native_jb_addon_dirs = 0;
++volatile int native_jb_addon_links = 0;
++volatile int native_jb_addon_failed = 0;
++volatile int native_jb_addon_error = 0;
++static const char native_jb_addon_marker[] = "/private/var/db/.gta4l-jb-18-v5";
++static int
++native_jb_addon_unlink(proc_t p, user_addr_t scratch, const char *path)
++{
++	if (strlen(path) + 1 > 0x800) {
++		return ENAMETOOLONG;
++	}
++	struct unlink_args request = {.path = scratch + 0x800};
++	int32_t result = 0;
++	int error = copyout(path, request.path, strlen(path) + 1);
++	if (!error) {
++		error = unlink(p, &request, &result);
++	}
++	return error;
++}
++static int
++native_jb_addon_rmdir(proc_t p, user_addr_t scratch, const char *path)
++{
++	if (strlen(path) + 1 > 0x800) {
++		return ENAMETOOLONG;
++	}
++	struct rmdir_args request = {.path = scratch + 0x800};
++	int32_t result = 0;
++	int error = copyout(path, request.path, strlen(path) + 1);
++	if (!error) {
++		error = rmdir(p, &request, &result);
++	}
++	return error;
++}
++static int
++native_jb_addon_rename(proc_t p, user_addr_t scratch, const char *from, const char *to)
++{
++	if (strlen(from) + 1 > 0x800 || strlen(to) + 1 > 0x800) {
++		return ENAMETOOLONG;
++	}
++	struct rename_args request = {.from = scratch, .to = scratch + 0x800};
++	int32_t result = 0;
++	int error = copyout(from, request.from, strlen(from) + 1);
++	if (!error) {
++		error = copyout(to, request.to, strlen(to) + 1);
++	}
++	if (!error) {
++		error = rename(p, &request, &result);
++	}
++	return error;
++}
++static int
++native_jb_addon_resolve_jb_target(const char *target, char *out, size_t out_size)
++{
++	if (!strcmp(target, "/var/jb") || !strncmp(target, "/var/jb/", 8)) {
++		int len = snprintf(out, out_size, "/private%s", target);
++		return len > 0 && len < (int)out_size;
++	}
++	if (!strcmp(target, "/private/var/jb") || !strncmp(target, "/private/var/jb/", 16)) {
++		int len = snprintf(out, out_size, "%s", target);
++		return len > 0 && len < (int)out_size;
++	}
++	return 0;
++}
++static int
++native_jb_addon_migrate_dir(proc_t p, user_addr_t scratch, const char *from, const char *to, vfs_context_t ctx)
++{
++	int error = native_jb_addon_rmdir(p, scratch, to);
++	if (error == 0 || error == ENOENT) {
++		error = native_jb_addon_rename(p, scratch, from, to);
++		if (!error) {
++			kprintf("GTA4L-JB: migrated dir %s -> %s\n", from, to);
++		}
++		return error;
++	}
++	if (error != ENOTEMPTY) {
++		return error;
++	}
++	char *buffer = kalloc_data(4096, Z_WAITOK);
++	uio_t uio = buffer ? uio_create(1, 0, UIO_SYSSPACE, UIO_READ) : NULL;
++	if (!buffer || !uio) {
++		if (uio) {
++			uio_free(uio);
++		}
++		if (buffer) {
++			kfree_data(buffer, 4096);
++		}
++		return ENOMEM;
++	}
++	error = 0;
++	for (unsigned pass = 0; pass < 1024; ++pass) {
++		vnode_t dvp = NULLVP;
++		error = vnode_lookup(from, VNODE_LOOKUP_NOFOLLOW, &dvp, ctx);
++		if (error) {
++			break;
++		}
++		char moved_name[256];
++		int found = 0;
++		int eof = 0;
++		uio_reset(uio, 0, UIO_SYSSPACE, UIO_READ);
++		while (!eof && !found) {
++			uio_reset(uio, uio_offset(uio), UIO_SYSSPACE, UIO_READ);
++			uio_addiov(uio, CAST_USER_ADDR_T(buffer), 4096);
++			int entries = 0;
++			error = VNOP_READDIR(dvp, uio, 0, &eof, &entries, ctx);
++			if (error) {
++				break;
++			}
++			const size_t used = 4096 - (size_t)uio_resid(uio);
++			if (!used) {
++				break;
++			}
++			for (size_t at = 0; at + sizeof(struct dirent) - sizeof(((struct dirent *)0)->d_name) <= used;) {
++				const struct dirent *entry = (const struct dirent *)(buffer + at);
++				if (!entry->d_reclen) {
++					break;
++				}
++				if (entry->d_namlen > 0 && entry->d_namlen < sizeof(moved_name) &&
++				    !(entry->d_namlen == 1 && entry->d_name[0] == '.') &&
++				    !(entry->d_namlen == 2 && entry->d_name[0] == '.' && entry->d_name[1] == '.')) {
++					memcpy(moved_name, entry->d_name, entry->d_namlen);
++					moved_name[entry->d_namlen] = 0;
++					found = 1;
++					break;
++				}
++				at += entry->d_reclen;
++			}
++		}
++		vnode_put(dvp);
++		if (error || !found) {
++			break;
++		}
++		char src[320], dst[320];
++		int slen = snprintf(src, sizeof(src), "%s/%s", from, moved_name);
++		int dlen = snprintf(dst, sizeof(dst), "%s/%s", to, moved_name);
++		if (slen <= 0 || slen >= (int)sizeof(src) || dlen <= 0 || dlen >= (int)sizeof(dst)) {
++			error = ENAMETOOLONG;
++			break;
++		}
++		error = native_jb_addon_rename(p, scratch, src, dst);
++		if (error) {
++			break;
++		}
++	}
++	uio_free(uio);
++	kfree_data(buffer, 4096);
++	if (!error) {
++		error = native_jb_addon_rmdir(p, scratch, from);
++		if (!error) {
++			kprintf("GTA4L-JB: migrated dir %s -> %s\n", from, to);
++		}
++	}
++	return error;
++}
++static int
++native_jb_addon_mkdir(proc_t p, user_addr_t scratch, const char *path, uint32_t mode, uint32_t uid, uint32_t gid, vfs_context_t ctx)
++{
++	if (strlen(path) + 1 > 0x800) {
++		return ENAMETOOLONG;
++	}
++	struct mkdir_args request = {.path = scratch + 0x800, .mode = (int)(mode & 0777)};
++	int32_t result = 0;
++	int error = copyout(path, request.path, strlen(path) + 1);
++	if (!error) {
++		error = mkdir(p, &request, &result);
++	}
++	if (error && error != EEXIST) {
++		return error;
++	}
++	vnode_t vp = NULLVP;
++	error = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++	if (error) {
++		return error;
++	}
++	if (vnode_vtype(vp) != VDIR) {
++		vnode_put(vp);
++		return ENOTDIR;
++	}
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_SET(&va, va_mode, mode & 07777);
++	VATTR_SET(&va, va_uid, uid);
++	VATTR_SET(&va, va_gid, gid);
++	error = vnode_setattr(vp, &va, ctx);
++	vnode_put(vp);
++	return error;
++}
++static int
++native_jb_addon_parents(proc_t p, user_addr_t scratch, const char *path, const char *root, vfs_context_t ctx)
++{
++	char parent[320];
++	size_t root_len = strlen(root);
++	if (strlen(path) >= sizeof(parent)) {
++		return ENAMETOOLONG;
++	}
++	strlcpy(parent, path, sizeof(parent));
++	for (size_t i = root_len; parent[i]; ++i) {
++		if (parent[i] != '/') {
++			continue;
++		}
++		parent[i] = 0;
++		int error = 0;
++		if (strlen(parent) > root_len) {
++			error = native_jb_addon_mkdir(p, scratch, parent, 0755, 0, 0, ctx);
++		}
++		parent[i] = '/';
++		if (error) {
++			return error;
++		}
++	}
++	return 0;
++}
++static int
++native_jb_addon_write(proc_t p, user_addr_t scratch, const char *path, const uint8_t *data, uint64_t size, uint32_t mode,
++    uint32_t uid, uint32_t gid, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	int error = vnode_open(path, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, mode & 07777, 0, &vp, ctx);
++	if (error == ELOOP) {
++		error = native_jb_addon_unlink(p, scratch, path);
++		if (!error) {
++			error = vnode_open(path, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, mode & 07777, 0, &vp, ctx);
++		}
++	}
++	if (error) {
++		return error;
++	}
++	int resid = 0;
++	error = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)data, (int)size, 0, UIO_SYSSPACE, IO_NOAUTH | IO_UNIT,
++	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	if (!error && resid) {
++		error = EIO;
++	}
++	if (!error) {
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_mode, mode & 07777);
++		VATTR_SET(&va, va_uid, uid);
++		VATTR_SET(&va, va_gid, gid);
++		VATTR_SET(&va, va_data_size, size);
++		error = vnode_setattr(vp, &va, ctx);
++	}
++	if (!error) {
++		error = VNOP_FSYNC(vp, MNT_WAIT, ctx);
++	}
++	int close_error = vnode_close(vp, FWRITE, ctx);
++	return error ? error : close_error;
++}
++static int
++native_jb_addon_symlink(proc_t p, user_addr_t scratch, const char *path, const uint8_t *target, uint64_t target_size,
++    vfs_context_t ctx)
++{
++	if (!target_size || target_size > 512 || memchr(target, 0, (size_t)target_size) || strlen(path) + 1 > 0x800) {
++		return EINVAL;
++	}
++	char target_buf[513];
++	memcpy(target_buf, target, (size_t)target_size);
++	target_buf[target_size] = 0;
++	struct symlink_args request = {.path = scratch, .link = scratch + 0x800};
++	int32_t result = 0;
++	int error = copyout(target_buf, request.path, (size_t)target_size + 1);
++	if (!error) {
++		error = copyout(path, request.link, strlen(path) + 1);
++	}
++	if (error) {
++		return error;
++	}
++	error = symlink(p, &request, &result);
++	if (error == EEXIST) {
++		vnode_t vp = NULLVP;
++		int lookup_err = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++		int is_dir = !lookup_err && vnode_vtype(vp) == VDIR;
++		if (!lookup_err) {
++			vnode_put(vp);
++		}
++		if (is_dir) {
++			error = native_jb_addon_rmdir(p, scratch, path);
++			if (error == ENOTEMPTY) {
++				char target_canon[320];
++				if (native_jb_addon_resolve_jb_target(target_buf, target_canon, sizeof(target_canon)) &&
++				    strcmp(path, target_canon) != 0) {
++					error = native_jb_addon_migrate_dir(p, scratch, path, target_canon, ctx);
++				}
++			}
++		} else {
++			error = native_jb_addon_unlink(p, scratch, path);
++		}
++		if (!error) {
++			error = copyout(target_buf, request.path, (size_t)target_size + 1);
++			if (!error) {
++				error = copyout(path, request.link, strlen(path) + 1);
++			}
++			if (!error) {
++				error = symlink(p, &request, &result);
++			}
++		}
++	}
++	return error;
++}
++static void
++native_jb_addon_prefs(vfs_context_t ctx)
++{
++	vnode_t marker = NULLVP;
++	if (!vnode_lookup(native_staged_apps_prefs_marker, VNODE_LOOKUP_NOFOLLOW, &marker, ctx)) {
++		vnode_put(marker);
++		return;
++	}
++	int error = native_staged_apps_prefs_apply(ctx);
++	if (!error) {
++		int marker_error = native_gpu_addon_write(native_staged_apps_prefs_marker,
++		    (const uint8_t *)"1\n", 2, 0644, ctx);
++		if (marker_error > 0) {
++			error = marker_error;
++		}
++	}
++	native_staged_apps_prefs_status = error;
++}
++static void
++native_gpu_addon_install_v3(proc_t p, user_addr_t scratch, const uint8_t *addon, uint64_t bytes)
++{
++	uint32_t count = 0, reserved = 0;
++	uint64_t total = 0;
++	if (bytes < 24 || memcmp(addon, "NGPUADD3", 8)) {
++		native_gpu_addon_error = EINVAL;
++		return;
++	}
++	memcpy(&count, addon + 8, 4);
++	memcpy(&reserved, addon + 12, 4);
++	memcpy(&total, addon + 16, 8);
++	if (reserved || total != bytes || !count || count > 8192) {
++		native_gpu_addon_error = EINVAL;
++		return;
++	}
++	uint64_t at = 24;
++	for (uint32_t i = 0; i < count; ++i) {
++		uint32_t name_bytes = 0, mode = 0, kind = 0, uid = 0, gid = 0, entry_reserved = 0;
++		uint64_t size = 0, packed = 0;
++		if (bytes - at < 40) {
++			native_gpu_addon_error = EINVAL;
++			return;
++		}
++		memcpy(&name_bytes, addon + at, 4);
++		memcpy(&mode, addon + at + 4, 4);
++		memcpy(&kind, addon + at + 8, 4);
++		memcpy(&uid, addon + at + 12, 4);
++		memcpy(&gid, addon + at + 16, 4);
++		memcpy(&entry_reserved, addon + at + 20, 4);
++		memcpy(&size, addon + at + 24, 8);
++		memcpy(&packed, addon + at + 32, 8);
++		at += 40;
++		uint64_t name_padded = (name_bytes + 7) & ~7ULL, data_padded = (packed + 7) & ~7ULL;
++		const char *name = (const char *)(addon + at);
++		if (name_bytes < 2 || name_bytes > 224 || bytes - at < name_padded || name[name_bytes - 1] ||
++		    strnlen(name, name_bytes) != name_bytes - 1 || name[0] == '/' || (mode & ~07777) || entry_reserved ||
++		    kind < 1 || kind > 3 || bytes - at - name_padded < data_padded) {
++			native_gpu_addon_error = EINVAL;
++			return;
++		}
++		if (name[name_bytes - 2] == '/') {
++			native_gpu_addon_error = EINVAL;
++			return;
++		}
++		for (uint32_t k = 0; k + 1 < name_bytes - 1; ++k) {
++			if (name[k] == '.' && name[k + 1] == '.') {
++				native_gpu_addon_error = EINVAL;
++				return;
++			}
++		}
++		int is_jb = !strcmp(name, "jb") || !strncmp(name, "jb/", 3) || !strncmp(name, "staged/", 7);
++		if (kind == 2) {
++			if (size || packed) {
++				native_gpu_addon_error = EINVAL;
++				return;
++			}
++		} else if (kind == 3) {
++			if (!is_jb || !size || size != packed || size > 512) {
++				native_gpu_addon_error = EINVAL;
++				return;
++			}
++		} else {
++			if (!is_jb && (size > INT32_MAX || !packed || packed > INT32_MAX)) {
++				native_gpu_addon_error = EINVAL;
++				return;
++			}
++			if (is_jb && (size > INT32_MAX || !packed || packed > INT32_MAX)) {
++				native_gpu_addon_error = EINVAL;
++				return;
++			}
++		}
++		at += name_padded + data_padded;
++	}
++	if (at != bytes) {
++		native_gpu_addon_error = EINVAL;
++		return;
++	}
++	native_gpu_addon_files = (int)count;
++	vfs_context_t ctx = vfs_context_current();
++	vnode_t marker = NULLVP;
++	int jb_done = !vnode_lookup(native_jb_addon_marker, VNODE_LOOKUP_NOFOLLOW, &marker, ctx);
++	if (jb_done) {
++		vnode_put(marker);
++	}
++	int jb_preserve_dpkg_status = 0;
++	if (!jb_done) {
++		vnode_t el = NULLVP, st = NULLVP;
++		if (!vnode_lookup("/private/var/jb/Library/dpkg/info/ellekit.list", VNODE_LOOKUP_NOFOLLOW, &el, ctx)) {
++			vnode_put(el);
++			if (!vnode_lookup("/private/var/jb/Library/dpkg/status", VNODE_LOOKUP_NOFOLLOW, &st, ctx)) {
++				vnode_put(st);
++				jb_preserve_dpkg_status = 1;
++				kprintf("GTA4L-JB: preserving live dpkg/status\n");
++			}
++		}
++	}
++	int jb_staged_root = 0, jb_seen = 0, jb_failed = 0, jb_error = 0;
++	int pass_files = 0, pass_dirs = 0, pass_links = 0;
++	char path[320];
++	at = 24;
++	for (uint32_t i = 0; i < count; ++i) {
++		uint32_t name_bytes = 0, mode = 0, kind = 0, uid = 0, gid = 0, entry_reserved = 0;
++		uint64_t size = 0, packed = 0;
++		memcpy(&name_bytes, addon + at, 4);
++		memcpy(&mode, addon + at + 4, 4);
++		memcpy(&kind, addon + at + 8, 4);
++		memcpy(&uid, addon + at + 12, 4);
++		memcpy(&gid, addon + at + 16, 4);
++		memcpy(&entry_reserved, addon + at + 20, 4);
++		memcpy(&size, addon + at + 24, 8);
++		memcpy(&packed, addon + at + 32, 8);
++		at += 40;
++		const char *name = (const char *)(addon + at);
++		uint64_t name_padded = (name_bytes + 7) & ~7ULL, data_padded = (packed + 7) & ~7ULL;
++		const uint8_t *payload = addon + at + name_padded;
++		at += name_padded + data_padded;
++		int is_jb = !strcmp(name, "jb") || !strncmp(name, "jb/", 3) || !strncmp(name, "staged/", 7);
++		if (is_jb) {
++			if (jb_done) {
++				continue;
++			}
++			const char *root = NULL;
++			const char *rel = NULL;
++			if (!strcmp(name, "jb")) {
++				root = "/private/var/jb";
++				rel = "";
++			} else if (!strncmp(name, "jb/", 3)) {
++				root = "/private/var/jb";
++				rel = name + 3;
++			} else {
++				root = "/private/var/staged_system_apps";
++				rel = name + 7;
++			}
++			int length = rel[0] ? snprintf(path, sizeof(path), "%s/%s", root, rel) : snprintf(path, sizeof(path), "%s", root);
++			int error = length <= 0 || length >= (int)sizeof(path) ? ENAMETOOLONG : 0;
++			if (!error) {
++				if (!strcmp(root, "/private/var/staged_system_apps") && !jb_staged_root) {
++					error = native_jb_addon_mkdir(p, scratch, root, 0755, 0, 0, ctx);
++					if (!error) {
++						jb_staged_root = 1;
++					}
++				}
++				if (!error && kind != 2) {
++					error = native_jb_addon_parents(p, scratch, path, root, ctx);
++				}
++				if (!error && kind == 2) {
++					error = native_jb_addon_parents(p, scratch, path, root, ctx);
++					if (!error) {
++						error = native_jb_addon_mkdir(p, scratch, path, mode, uid, gid, ctx);
++					}
++					if (!error) {
++						pass_dirs++;
++					}
++				} else if (!error && kind == 3) {
++					error = native_jb_addon_symlink(p, scratch, path, payload, size, ctx);
++					if (!error) {
++						pass_links++;
++					}
++				} else if (!error) {
++					if (jb_preserve_dpkg_status && !strcmp(name, "jb/Library/dpkg/status")) {
++						pass_files++;
++					} else {
++						uint8_t *data = kalloc_data(size ? size : 1, Z_WAITOK);
++						error = data ? native_gpu_addon_inflate(payload, packed, data, size) : ENOMEM;
++						if (!error) {
++							error = native_jb_addon_write(p, scratch, path, data, size, mode, uid, gid, ctx);
++						}
++						if (data) {
++							kfree_data(data, size ? size : 1);
++						}
++						if (!error) {
++							pass_files++;
++						}
++					}
++				}
++			}
++			jb_seen++;
++			if (error) {
++				if (jb_failed < 8) {
++					kprintf("GTA4L-JB: fail kind=%u err=%d path=%s\n", kind, error, path);
++				}
++				jb_failed++;
++				jb_error = error;
++			}
++		} else {
++			if (kind != 1) {
++				continue;
++			}
++			int length = snprintf(path, sizeof(path), "/private/var/ngpu/%s", name);
++			int error = length <= 0 || length >= (int)sizeof(path) ? ENAMETOOLONG : 0;
++			uint8_t *data = error ? NULL : kalloc_data(size ? size : 1, Z_WAITOK);
++			if (!error && !data) {
++				error = ENOMEM;
++			}
++			if (!error) {
++				error = native_gpu_addon_inflate(payload, packed, data, size);
++			}
++			if (!error) {
++				error = native_gpu_addon_write(path, data, size, mode, ctx);
++				if (error == ENOENT && !(error = native_gpu_addon_parents(p, scratch, path))) {
++					error = native_gpu_addon_write(path, data, size, mode, ctx);
++				}
++			}
++			if (data) {
++				kfree_data(data, size ? size : 1);
++			}
++			if (error < 0) {
++				native_gpu_addon_same++;
++			} else if (error) {
++				native_gpu_addon_failed++;
++				native_gpu_addon_error = error;
++			} else {
++				native_gpu_addon_written++;
++			}
++		}
++	}
++	native_jb_addon_prefs(ctx);
++	if (!jb_done && jb_seen) {
++		if (!jb_failed) {
++			int marker_error = native_gpu_addon_write(native_jb_addon_marker, (const uint8_t *)"1\n", 2, 0644, ctx);
++			if (marker_error > 0) {
++				jb_failed++;
++				jb_error = marker_error;
++			}
++		}
++		native_jb_addon_files = pass_files;
++		native_jb_addon_dirs = pass_dirs;
++		native_jb_addon_links = pass_links;
++		native_jb_addon_entries = jb_seen;
++		native_jb_addon_failed = jb_failed;
++		native_jb_addon_error = jb_error;
++		kprintf("GTA4L-JB: entries=%d files=%d dirs=%d links=%d failed=%d err=%d prefs=%d\n",
++		    jb_seen, pass_files, pass_dirs, pass_links,
++		    jb_failed, jb_error, (int)native_staged_apps_prefs_status);
++	} else if (jb_done) {
++		native_jb_addon_entries = 0;
++	}
++}
+ static void
+ native_gpu_addon_install(proc_t p, user_addr_t scratch)
+ {
++	const uint8_t *v3 = NULL;
++	uint64_t v3_bytes = 0;
++	if (native_ram_block_gpu_addon && native_ram_block_gpu_addon(&v3, &v3_bytes) &&
++	    v3_bytes >= 8 && !memcmp(v3, "NGPUADD3", 8)) {
++		native_gpu_addon_install_v3(p, scratch, v3, v3_bytes);
++		return;
++	}
+ 	const uint8_t *addon = NULL;
+ 	uint64_t bytes = 0;
+ 	if (!native_ram_block_gpu_addon || !native_ram_block_gpu_addon(&addon, &bytes)) {

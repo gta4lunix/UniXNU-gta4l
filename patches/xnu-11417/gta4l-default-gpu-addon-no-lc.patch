@@ -1,0 +1,41 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7765,9 +7765,10 @@
+ static void
+ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ {
+-	uint32_t enabled = 0;
+-	if (!PE_parse_boot_argn("gpu-addon", &enabled, sizeof(enabled)) || enabled != 1) {
++	uint32_t enabled = 1;
++	(void)PE_parse_boot_argn("gpu-addon", &enabled, sizeof(enabled));
++	if (enabled != 1) {
+ 		return;
+ 	}
+ 	native_gpu_addon_install(p, scratch);
+ 	static const char extensions_source[] = "/private/var/ngpu/addons", extensions_point[] = "/System/Library/Extensions";
+diff --git a/security/mac_process.c b/security/mac_process.c
+--- a/security/mac_process.c
++++ b/security/mac_process.c
+@@ -896,13 +896,14 @@
+-// Board bring-up: a system service the original AMFI gates on a platform binary is refused with "Launch Constraint
+-// Violation" when the binary is an App cryptex daemon or an owner-trusted one, although its signature and trust-cache
+-// entry are valid: the constraint category of an owner or cryptex binary is not the platform one. The original release
+-// AMFI ignores its own amfi_* boot arguments, so the check is cleared here when the board asks for it. An option of the
+-// instrumented board only: the boot argument, not the default, decides.
++// Board bring-up: a system service the original AMFI gates on a platform binary is refused with "Launch Constraint
++// Violation" when the binary is an App cryptex daemon or an owner-trusted one, although its signature and trust-cache
++// entry are valid: the constraint category of an owner or cryptex binary is not the platform one. The original release
++// AMFI ignores its own amfi_* boot arguments, so the check is cleared here when the board asks for it. An option of the
++// instrumented board only: enabled by default on the board; no-lc=0 restores the original check.
+ int
+ mac_proc_check_launch_constraints(proc_t curp, struct image_params *imgp, os_reason_t *reasonp)
+ {
+-	uint32_t skip = 0;
+-	if (PE_parse_boot_argn("no-lc", &skip, sizeof(skip)) && skip != 0) {
++	uint32_t skip = 1;
++	(void)PE_parse_boot_argn("no-lc", &skip, sizeof(skip));
++	if (skip != 0) {
+ 		return 0;
+ 	}
+ 	char *fatal_failure_desc = NULL;

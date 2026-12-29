@@ -5153,6 +5153,89 @@ gta4l_emmc_capture_adma_failure(struct gta4l_emmc_host *host,
 	}
 }
 
+/* One ADMA2 wait step. Without gta4l-emmc-irq=1 this is the historical
+ * 10 us poll delay. With it, the CC/TC and error signal enables are armed
+ * around a sleep that the SDHC interrupt ends early. The handler only masks
+ * the signal enables and never clears the status, so the caller's loop still
+ * decides completion, error and timeout from the bits it would have polled.
+ * CC is armed only until the loop has seen it: it stays latched until the
+ * next clear and would reassert the level line at once. The sequence is
+ * sampled before arming, so an interrupt that lands before the sleep starts
+ * still ends it. Returns the poll steps the wait used, so the caller's
+ * iteration bound keeps its time meaning. */
+static uint32_t
+gta4l_emmc_data_wait(struct gta4l_emmc_host *host, int command_done)
+{
+	uint64_t start;
+	uint64_t steps;
+	uint32_t sequence = 0;
+	uint16_t signal;
+	uint16_t normal;
+	uint16_t error;
+	int woke;
+
+	if (host->irq_enabled == 0) {
+		gta4l_emmc_delay(host, GTA4L_EMMC_POLL_STEP_US);
+		return 1u;
+	}
+	if ((host->ops->irq_begin == 0) || (host->ops->irq_wait == 0) ||
+	    (host->ops->counter == 0) || (host->counter_hz == 0u) ||
+	    (host->ops->irq_begin(host->context, &sequence) == 0)) {
+		host->irq_polled++;
+		gta4l_emmc_delay(host, GTA4L_EMMC_POLL_STEP_US);
+		return 1u;
+	}
+	signal = GTA4L_EMMC_INT_TC;
+	if (command_done == 0) {
+		signal |= GTA4L_EMMC_INT_CC;
+	}
+	host->irq_waits++;
+	start = gta4l_emmc_counter(host);
+	gta4l_emmc_write16(host, GTA4L_EMMC_SPACE_SDHCI,
+	    GTA4L_EMMC_REG_NORMAL_INT_SIGNAL, signal);
+	gta4l_emmc_write16(host, GTA4L_EMMC_SPACE_SDHCI,
+	    GTA4L_EMMC_REG_ERROR_INT_SIGNAL, GTA4L_EMMC_INT_ERR_MASK);
+	gta4l_emmc_barrier(host);
+	woke = host->ops->irq_wait(host->context, sequence,
+	    GTA4L_EMMC_IRQ_SLICE_US);
+	gta4l_emmc_write16(host, GTA4L_EMMC_SPACE_SDHCI,
+	    GTA4L_EMMC_REG_NORMAL_INT_SIGNAL, 0);
+	gta4l_emmc_write16(host, GTA4L_EMMC_SPACE_SDHCI,
+	    GTA4L_EMMC_REG_ERROR_INT_SIGNAL, 0);
+	gta4l_emmc_barrier(host);
+	if (woke != 0) {
+		host->irq_wakes++;
+		host->irq_lost_streak = 0;
+	} else {
+		host->irq_timeouts++;
+		normal = gta4l_emmc_read16(host, GTA4L_EMMC_SPACE_SDHCI,
+		    GTA4L_EMMC_REG_NORMAL_INT_STATUS);
+		error = gta4l_emmc_read16(host, GTA4L_EMMC_SPACE_SDHCI,
+		    GTA4L_EMMC_REG_ERROR_INT_STATUS);
+		if (((normal & signal) != 0) ||
+		    ((error & GTA4L_EMMC_INT_ERR_MASK) != 0)) {
+			host->irq_lost++;
+			host->irq_lost_streak++;
+			if (host->irq_lost_streak >=
+			    GTA4L_EMMC_IRQ_LOST_LIMIT) {
+				host->irq_enabled = 0;
+				gta4l_emmc_log(host, GTA4L_EMMC_LOG_IRQ_OFF,
+				    (uint32_t)host->irq_lost,
+				    (uint32_t)host->irq_waits);
+			}
+		}
+	}
+	steps = ((gta4l_emmc_counter(host) - start) * 1000000u) /
+	    host->counter_hz / GTA4L_EMMC_POLL_STEP_US;
+	if (steps == 0u) {
+		return 1u;
+	}
+	if (steps > GTA4L_EMMC_MAX_POLL_ITERATIONS) {
+		return GTA4L_EMMC_MAX_POLL_ITERATIONS;
+	}
+	return (uint32_t)steps;
+}
+
 int
 gta4l_emmc_read_multi_adma(struct gta4l_emmc_host *host, uint64_t start_lba,
     uint32_t count, uint32_t desc_address, uint32_t desc_bytes,
@@ -5311,7 +5394,7 @@ gta4l_emmc_read_multi_adma(struct gta4l_emmc_host *host, uint64_t start_lba,
 		if (host->timing_capture != 0) {
 			host->timing_delays++;
 		}
-		gta4l_emmc_delay(host, GTA4L_EMMC_POLL_STEP_US);
+		step += gta4l_emmc_data_wait(host, command_done) - 1u;
 	}
 	if ((completed == 0) && (fault == 0)) {
 		result_code = GTA4L_EMMC_ERR_DATA_TIMEOUT;
@@ -5563,7 +5646,7 @@ gta4l_emmc_write_blocks_adma(struct gta4l_emmc_host *host, uint32_t lba,
 			completed = 1;
 			break;
 		}
-		gta4l_emmc_delay(host, GTA4L_EMMC_POLL_STEP_US);
+		step += gta4l_emmc_data_wait(host, command_done) - 1u;
 	}
 	if ((completed == 0) && (fault == 0)) {
 		result_code = GTA4L_EMMC_ERR_DATA_TIMEOUT;

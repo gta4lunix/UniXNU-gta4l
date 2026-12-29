@@ -28,9 +28,15 @@
 #include "Gta4lWifiControl.h"
 
 #define GTA4L_WIFI_ARG "gta4l-wifi"
+#define GTA4L_DDR_MAX_ARG "gta4l-ddr-max"
+
+#ifndef GTA4L_WIFI_DEFAULT_MODE
+#define GTA4L_WIFI_DEFAULT_MODE 0u
+#endif
 
 extern void IOSleep(unsigned int milliseconds);
 extern void thread_terminate(thread_t thread);
+extern void thread_soft_bind_cluster_type(thread_t thread, char cluster_type) __attribute__((weak));
 extern void gta4l_log_flush_now(void);
 extern void *IOMallocAligned(vm_size_t size, vm_size_t alignment);
 extern void IOFreeAligned(void *address, vm_size_t size);
@@ -63,6 +69,7 @@ gta4l_wifi_net_log(const char *line)
 }
 
 static int gta4l_wifi_probe_ran;
+static int wp_ddr_max;
 
 struct wp_smem_mapping {
 	uintptr_t base;
@@ -892,6 +899,24 @@ wp_w2_rpm_init(struct wp_w2_state *w2)
 	return 1;
 }
 
+/* The CX level the RPM acknowledged for this processor's active set (0 until
+ * then), for the GPU clock (Gta4lGpuNative.cpp gta4l-gpu-fast). */
+volatile uint32_t gta4l_wifi_cx_level_voted;
+
+static int
+wp_w2_rpm_vote_both(struct wp_w2_state *w2, const char *label,
+    uint32_t type, uint32_t id, uint32_t key, uint32_t value)
+{
+	int sleep;
+	int active;
+
+	sleep = wp_w2_rpm_vote(w2, label, GTA4L_WIFI_RPM_STATE_SLEEP,
+	    type, id, key, value);
+	active = wp_w2_rpm_vote(w2, label, GTA4L_WIFI_RPM_STATE_ACTIVE,
+	    type, id, key, value);
+	return sleep == 1 && active == 1;
+}
+
 static int
 wp_w2_rpm_votes(struct wp_w2_state *w2)
 {
@@ -924,6 +949,8 @@ wp_w2_rpm_votes(struct wp_w2_state *w2)
 	    GTA4L_WIFI_RPM_LEVEL_CX);
 	if (result != 1) {
 		critical = 0;
+	} else {
+		gta4l_wifi_cx_level_voted = GTA4L_WIFI_RPM_LEVEL_CX;
 	}
 	(void)wp_w2_rpm_vote(w2, "cx-level-sleep",
 	    GTA4L_WIFI_RPM_STATE_SLEEP, GTA4L_WIFI_RPM_RES_RWCX,
@@ -933,6 +960,76 @@ wp_w2_rpm_votes(struct wp_w2_state *w2)
 		(void)wp_w2_rpm_vote(w2, "ldo-active",
 		    GTA4L_WIFI_RPM_STATE_ACTIVE, GTA4L_WIFI_RPM_RES_LDOA,
 		    ldos[i], GTA4L_WIFI_RPM_KEY_SWEN, 1u);
+	}
+	if (wp_ddr_max != 0) {
+		/* Linux clk-smd-rpm.c handoff votes every RPM clock active and
+		 * sleep before making the MISC_CLK id 2 scaling-enable vote, or
+		 * unvoted buses drop to their minimum/0 kHz floor. */
+		static const struct {
+			const char *label;
+			uint32_t type, id, key, value;
+		} handoff[] = {
+			{ "handoff-qdss", GTA4L_WIFI_RPM_RES_MISC_CLK,
+			    GTA4L_WIFI_RPM_RES_ID_QDSS,
+			    GTA4L_WIFI_RPM_KEY_ENABLE, 1u },
+			{ "handoff-snoc-periph", GTA4L_WIFI_RPM_RES_BUS_CLK,
+			    GTA4L_WIFI_RPM_RES_ID_SNOC_PERIPH,
+			    GTA4L_WIFI_RPM_KEY_RATE,
+			    GTA4L_WIFI_RPM_RATE_MAX },
+			{ "handoff-cnoc", GTA4L_WIFI_RPM_RES_BUS_CLK,
+			    GTA4L_WIFI_RPM_RES_ID_CNOC,
+			    GTA4L_WIFI_RPM_KEY_RATE,
+			    GTA4L_WIFI_RPM_RATE_MAX },
+			{ "handoff-snoc", GTA4L_WIFI_RPM_RES_BUS_CLK,
+			    GTA4L_WIFI_RPM_RES_ID_SNOC,
+			    GTA4L_WIFI_RPM_KEY_RATE,
+			    GTA4L_WIFI_RPM_RATE_MAX },
+			{ "handoff-snoc-lpass", GTA4L_WIFI_RPM_RES_BUS_CLK,
+			    GTA4L_WIFI_RPM_RES_ID_SNOC_LPASS,
+			    GTA4L_WIFI_RPM_KEY_RATE,
+			    GTA4L_WIFI_RPM_RATE_MAX },
+			{ "handoff-mmnrt", GTA4L_WIFI_RPM_RES_MMAXI_CLK,
+			    GTA4L_WIFI_RPM_RES_ID_MMNRT,
+			    GTA4L_WIFI_RPM_KEY_RATE,
+			    GTA4L_WIFI_RPM_RATE_MAX },
+			{ "handoff-mmrt", GTA4L_WIFI_RPM_RES_MMAXI_CLK,
+			    GTA4L_WIFI_RPM_RES_ID_MMRT,
+			    GTA4L_WIFI_RPM_KEY_RATE,
+			    GTA4L_WIFI_RPM_RATE_MAX },
+			{ "handoff-qup", GTA4L_WIFI_RPM_RES_QUP_CLK,
+			    GTA4L_WIFI_RPM_RES_ID_QUP,
+			    GTA4L_WIFI_RPM_KEY_RATE,
+			    GTA4L_WIFI_RPM_RATE_MAX },
+			{ "handoff-ipa", GTA4L_WIFI_RPM_RES_IPA_CLK,
+			    GTA4L_WIFI_RPM_RES_ID_IPA,
+			    GTA4L_WIFI_RPM_KEY_RATE,
+			    GTA4L_WIFI_RPM_RATE_MAX },
+			{ "handoff-ce1", GTA4L_WIFI_RPM_RES_CE_CLK,
+			    GTA4L_WIFI_RPM_RES_ID_CE,
+			    GTA4L_WIFI_RPM_KEY_RATE,
+			    GTA4L_WIFI_RPM_RATE_MAX },
+			{ "handoff-bimc", GTA4L_WIFI_RPM_RES_MEM_CLK,
+			    GTA4L_WIFI_RPM_RES_ID_BIMC,
+			    GTA4L_WIFI_RPM_KEY_RATE,
+			    GTA4L_WIFI_RPM_DDR_MAX_KHZ },
+		};
+		int handoff_ok = 1;
+
+		for (i = 0u; i < sizeof(handoff) / sizeof(handoff[0]); i++) {
+			if (wp_w2_rpm_vote_both(w2, handoff[i].label,
+			    handoff[i].type, handoff[i].id, handoff[i].key,
+			    handoff[i].value) != 1) {
+				handoff_ok = 0;
+			}
+		}
+		if (handoff_ok != 0) {
+			(void)wp_w2_rpm_vote_both(w2, "scaling",
+			    GTA4L_WIFI_RPM_RES_MISC_CLK,
+			    GTA4L_WIFI_RPM_RES_ID_SCALING,
+			    GTA4L_WIFI_RPM_KEY_ENABLE, 1u);
+		} else {
+			GTA4L_WIFI_LOG("ddr-max handoff failed scaling=off");
+		}
 	}
 	return critical;
 }
@@ -10004,7 +10101,8 @@ wp_w4_step(void)
 	now = wp_w4_now_ms();
 	if (!(w4->w5 != 0u && w4->phase == WP_W4_PH_W5_ACTIVE) &&
 	    w4->phase != WP_W4_PH_WAIT_READY &&
-	    now - w4->summary_ms >= WP_W4_SUMMARY_MS) {
+	    now - w4->summary_ms >= ((w4->phase == WP_W4_PH_SCAN_DELAY ||
+	    w4->phase == WP_W4_PH_SCAN_RUN) ? 30000u : WP_W4_SUMMARY_MS)) {
 		w4->summary_ms = now;
 		wp_w4_report(w4, 0, w4->phase, NULL);
 	}
@@ -10448,6 +10546,8 @@ wp_w3_run(struct wp_w2_state *w2, struct wp_w3_state *w3)
 	struct gta4l_wifi_smem_item rx;
 	uint64_t wait_started;
 	uint64_t loop_started;
+	uint64_t last_act_cnt = 0u;
+	uint32_t last_act_ms = 0u;
 	uint32_t elapsed = 0u;
 	uint32_t remote_valid = 0u;
 	uint32_t remote_busy = 0u;
@@ -10596,7 +10696,9 @@ wp_w3_run(struct wp_w2_state *w2, struct wp_w3_state *w3)
 			    GTA4L_WIFI_QRTR_NODE_BCAST);
 			w3->announce_ms = (uint32_t)wp_w3_now_ms();
 		}
-		if (w3->loop_ms - w3->summary_ms >= WP_W3_SUMMARY_MS) {
+		if (w3->loop_ms - w3->summary_ms >=
+		    ((w3->wlfw_phase == WP_W3_PH_DONE && w3->loop_ms > 30000u) ?
+		    30000u : WP_W3_SUMMARY_MS)) {
 			w3->summary_ms = w3->loop_ms;
 			remote_valid = 0u;
 			remote_busy = 0u;
@@ -10646,7 +10748,27 @@ wp_w3_run(struct wp_w2_state *w2, struct wp_w3_state *w3)
 			wp_w3_wlfw_fail(w3, w3->wlfw_phase,
 			    "loop-limit");
 		}
-		IOSleep(WP_W3_POLL_MS);
+		{
+			uint64_t act_cnt = (uint64_t)w3->qrtr_rx + w3->qrtr_tx;
+			if (wp_w4_enable != 0) {
+				for (i = 0u; i < WP_W4_CE_COUNT; i++) {
+					act_cnt += wp_w4.ce_rx[i] +
+					    wp_w4.ce_tx[i];
+				}
+			}
+			if (act_cnt != last_act_cnt ||
+			    w3->wlfw_phase != WP_W3_PH_DONE ||
+			    (wp_w4_enable != 0 &&
+			    wp_w4.phase != WP_W4_PH_W5_ACTIVE)) {
+				last_act_cnt = act_cnt;
+				last_act_ms = w3->loop_ms;
+			}
+			IOSleep((w3->wlfw_phase == WP_W3_PH_DONE &&
+			    (wp_w4_enable == 0 ||
+			    wp_w4.phase == WP_W4_PH_W5_ACTIVE) &&
+			    (w3->loop_ms - last_act_ms) >= 200u) ?
+			    5u : WP_W3_POLL_MS);
+		}
 	}
 	if (wp_w4_enable != 0) {
 		wp_w4_cleanup(&wp_w4);
@@ -10791,13 +10913,19 @@ static void
 wp_thread(void *arg, wait_result_t wait_result)
 {
 	unsigned int mode = (unsigned int)(uintptr_t)arg;
+	uint32_t ddr_max = 0u;
 	uintptr_t smem;
 	uintptr_t smmu;
 
 	(void)wait_result;
+	if (&thread_soft_bind_cluster_type) {
+		thread_soft_bind_cluster_type(current_thread(), 'E');
+	}
 	IOSleep(8000);
 	wp_w4_enable = (mode == 4u || mode == 5u) ? 1 : 0;
 	wp_w5_enable = (mode == 5u) ? 1 : 0;
+	wp_ddr_max = PE_parse_boot_argn(GTA4L_DDR_MAX_ARG, &ddr_max,
+	    sizeof ddr_max) && ddr_max == 1u;
 	if (mode == 2u || mode == 3u || mode == 4u || mode == 5u) {
 		if (mode == 5u) {
 			if (!gta4l_wifi_board_mac(wp_w5_boot_mac)) {
@@ -10849,14 +10977,14 @@ wp_thread(void *arg, wait_result_t wait_result)
 void
 gta4l_wifi_probe_start(void)
 {
-	unsigned int mode = 0u;
+	unsigned int mode = GTA4L_WIFI_DEFAULT_MODE;
 	thread_t thread;
 
 	if (gta4l_wifi_probe_ran != 0) {
 		return;
 	}
-	if (!PE_parse_boot_argn(GTA4L_WIFI_ARG, &mode, sizeof(mode)) ||
-	    mode == 0u) {
+	(void)PE_parse_boot_argn(GTA4L_WIFI_ARG, &mode, sizeof(mode));
+	if (mode == 0u) {
 		return;
 	}
 	if (mode != 1u && mode != 2u && mode != 3u && mode != 4u &&

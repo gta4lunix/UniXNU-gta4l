@@ -232,3 +232,7 @@ device:patches/xnu/gta4l-wifi-probe.patch
 device:patches/xnu-10063/gta4l-wifi-supplicant-mount.patch
 device:patches/xnu-10063/gta4l-interface-namer.patch
 device:patches/xnu-10063/gta4l-wifi-network-family.patch
+
+# G1 Adreno 610 read-only GPU probe, gated by the default-off
+# gta4l-gpu boot argument. The hook is shared with 18.
+device:patches/xnu/gta4l-gpu-probe.patch

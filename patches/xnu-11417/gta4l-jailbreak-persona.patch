@@ -1,0 +1,20 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -3321,9 +3321,14 @@
+ 		return ESRCH;
+ 	}
+ 
+-	// non-root process should not be allowed to set persona with uid/gid 0
++	/*
++	 * Board jailbreak: Sileo launches its package helpers with a root persona
++	 * (uid/gid 0); iOS 17.6 rejects that for non-root callers.  Allow it only
++	 * when the caller also holds Apple's spawn-subsystem-root entitlement.
++	 */
+ 	if (!kauth_cred_issuser(mycred) &&
+-	    (px_persona->pspi_uid == 0 || px_persona->pspi_gid == 0)) {
++	    (px_persona->pspi_uid == 0 || px_persona->pspi_gid == 0) &&
++	    !IOCurrentTaskHasEntitlement(SPAWN_SUBSYSTEM_ROOT_ENTITLEMENT)) {
+ 		return EPERM;
+ 	}
+ 

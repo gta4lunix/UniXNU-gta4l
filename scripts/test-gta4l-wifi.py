@@ -98,6 +98,16 @@ def check_static():
             '#define GTA4L_WIFI_GLINK_ITEM_TX 479u',
             '#define GTA4L_WIFI_RPM_SERVICE_REQUEST 0x00716572u',
             '#define GTA4L_WIFI_RPM_RES_MISC_CLK 0x306b6c63u',
+            '#define GTA4L_WIFI_RPM_RES_MEM_CLK 0x326b6c63u',
+            '#define GTA4L_WIFI_RPM_RES_ID_BIMC 0u',
+            '#define GTA4L_WIFI_RPM_RES_ID_SCALING 2u',
+            '#define GTA4L_WIFI_RPM_RES_BUS_CLK 0x316b6c63u',
+            '#define GTA4L_WIFI_RPM_RES_MMAXI_CLK 0x69786d6du',
+            '#define GTA4L_WIFI_RPM_RES_QUP_CLK 0x00707571u',
+            '#define GTA4L_WIFI_RPM_RES_IPA_CLK 0x00617069u',
+            '#define GTA4L_WIFI_RPM_RES_CE_CLK 0x00006563u',
+            '#define GTA4L_WIFI_RPM_RATE_MAX 2147483u',
+            '#define GTA4L_WIFI_RPM_DDR_MAX_KHZ 1804800u',
             '#define GTA4L_WIFI_WLFW_SERVICE 0x45u',
             '#define GTA4L_WIFI_SERVLOC_SERVICE 0x40u',
             '#define GTA4L_WIFI_SERVLOC_GET_DOMAIN_LIST 0x21u',
@@ -238,6 +248,9 @@ def check_static():
     defconfig = DEFCONFIG.read_text()
     for needle in (
             'GTA4L_WIFI_ARG "gta4l-wifi"',
+            '#ifndef GTA4L_WIFI_DEFAULT_MODE',
+            '#define GTA4L_WIFI_DEFAULT_MODE 0u',
+            'unsigned int mode = GTA4L_WIFI_DEFAULT_MODE;',
             'GTA4L-WIFI',
             'PE_parse_boot_argn',
             'kernel_thread_start',
@@ -263,6 +276,7 @@ def check_static():
             'tz info-pil-supported', 'tz pas-supported',
             'mode != 1u && mode != 2u && mode != 3u && mode != 4u',
             'mode == 3u || mode == 4u', 'wp_w4_enable = (mode == 4u || mode == 5u)',
+            'GTA4L_DDR_MAX_ARG', 'wp_ddr_max',
             'gta4l_wifi_probe_start'):
         assert needle in mpss, needle
     w2_marker = '/* ---- W2 MPSS boot: RPM votes, modem firmware and TZ PAS'
@@ -338,7 +352,15 @@ def check_static():
             'gta4l_emmc_wifi_ready',
             'gta4l_emmc_wifi_read',
             'fw-gpt', 'fw-fat', 'fw-mdt', 'fw-seg',
-            'rpm-toc', 'rpm-vote', 'rpm-resp', 'pas-init',
+            'rpm-toc', 'rpm-vote', 'rpm-resp',
+            'wp_w2_rpm_vote_both', 'handoff-qdss', 'handoff-snoc-periph',
+            'handoff-cnoc', 'handoff-snoc', 'handoff-snoc-lpass',
+            'handoff-mmnrt', 'handoff-mmrt', 'handoff-qup', 'handoff-ipa',
+            'handoff-ce1', 'handoff-bimc', 'scaling',
+            'GTA4L_WIFI_RPM_RES_ID_SCALING', 'GTA4L_WIFI_RPM_RATE_MAX',
+            'GTA4L_WIFI_RPM_KEY_RATE', 'GTA4L_WIFI_RPM_DDR_MAX_KHZ',
+            'wp_ddr_max',
+            'pas-init',
             'pas-mem-setup', 'pas-auth', 'mpss-state', 'mpss-ready',
             'smp2p out'):
         assert needle in w2_code, needle
@@ -614,10 +636,15 @@ def check_static():
         assert 'device:patches/xnu/gta4l-wifi-probe.patch' in series.read_text()
     supplicant17 = (ROOT / 'patches/xnu-10063' /
                     'gta4l-wifi-supplicant-mount.patch').read_text()
+    supplicant18 = (ROOT / 'patches/xnu-11417' /
+                    'gta4l-wifi-supplicant-mount.patch').read_text()
     for needle in ('gta4l_wifi_supplicant_prepare', 'native_ram_block_gpu_addon',
                    '/System/Library/xpc', '/usr/libexec/unixnu-wpa_supplicant',
                    'GTA4L-WIFI-SUPP:', 'native_gpu_addon_prepare(p, scratch);'):
-        assert needle in supplicant17, needle
+        assert needle in supplicant17 and needle in supplicant18, needle
+    assert 'uint32_t wifi_mode = 5;' in supplicant18
+    assert '(void)PE_parse_boot_argn("gta4l-wifi", &wifi_mode, sizeof(wifi_mode));' in supplicant18
+    assert 'uint32_t wifi_mode = 0;' in supplicant17
     union_patch = (ROOT / 'patches' / 'xnu-11417' /
                    'gta4l-union-one-volume.patch').read_text()
     assert '(mp->mnt_flag & MNT_VISFLAGMASK) & ~MNT_UNION' in union_patch
@@ -701,6 +728,8 @@ def check_static():
                    'gta4l_wifi_probe_start', 'network-original-bindings.S',
                    'Gta4lWifiNet.o'):
         assert needle in build, needle
+    assert "DEFINES = ['-DGTA4L_WIFI_DEFAULT_MODE=5u'] if BUILD_ID == '22H390' else []" in build
+    assert '*DEFINES' in build
     # 17/18 wiring; the default boot line keeps gta4l-wifi off.
     assert board.count('"build-gta4l-wifi.py"') == 2
     assert '"gta4l-wifi' not in board

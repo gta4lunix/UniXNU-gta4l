@@ -5,15 +5,16 @@
 The archive contains two owned objects:
 
 * ``Gta4lKeyStoreProbe.o`` - the board publication gate.  It publishes the
-  catalog component only when ``offline-key-events=1 aks=1``, the
-  handoff says ``/chosen/ephemeral-storage`` is u32 1, no original keystore
+  catalog component only when ``offline-key-events=1 aks=1``, either the
+  handoff says ``/chosen/ephemeral-storage`` is u32 1 or persistent Data is
+  explicitly opted in with ``gta4l-key-fixture=1``, no original keystore
   load was requested and no AppleKeyStore metaclass is already registered.
 * ``NativeKeyStoreEvents.late.o`` - the unchanged catalog component with its
   automatic initializer section removed.  The probe runs ``preModLoad`` and
   the component's explicit static initializer itself.
 
 No reference-probe boot-progress rows, original AppleSEPKeyStore load path,
-keys, keybags, passcode operation or persistent-data support is included.
+keys, keybags, passcode operation or persistent keybag support is included.
 The archive's ``native_keyevents_probe`` is a real definition so the kernel
 linker pulls it when the display probe calls it.  A bootstrap build without
 an XNU compile record links a small inert stub instead, exactly like the
@@ -147,7 +148,8 @@ def write_stub(reason):
         'reason': reason,
         'archive': {'path': str(ARCHIVE), 'sha256': sha(ARCHIVE)},
         'key_store_linked': False,
-        'ephemeral_only': True,
+        'ephemeral_only': False,
+        'persistent_fixture_opt_in': 'gta4l-key-fixture=1',
         'original_sep_load': False,
         'secure_storage': False,
         'service_published_at_runtime': False,
@@ -231,7 +233,7 @@ require('boot_progress_ext' not in symbols,
 
 report = {
     'schema_version': 1,
-    'mode': 'ephemeral offline AppleKeyStoreState; state answers only',
+    'mode': 'offline AppleKeyStoreState fixture (ephemeral or explicit gta4l-key-fixture=1 persistent Data); state answers only',
     'catalog_revision': pinned,
     'component_revision': _local_revision,
     'sources': {
@@ -248,7 +250,8 @@ report = {
     },
     'archive': {'path': rel(ARCHIVE), 'sha256': sha(ARCHIVE)},
     'key_store_linked': True,
-    'ephemeral_only': True,
+    'ephemeral_only': False,
+    'persistent_fixture_opt_in': 'gta4l-key-fixture=1',
     'original_sep_load': False,
     'secure_storage': False,
     'key_operations_available': False,
@@ -259,4 +262,4 @@ report = {
 }
 (OUT / 'build-report.json').write_text(json.dumps(report, indent=2) + '\n')
 print(f'built {ARCHIVE}')
-print('AppleKeyStoreState is linked behind the ephemeral-only board gate.')
+print('AppleKeyStoreState is linked behind the explicit board fixture gate.')

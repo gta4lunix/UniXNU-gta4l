@@ -126,5 +126,7 @@ fabricated success. This is the safety property the board gate relies on.
 - It does not supply a key, keybag, passcode or secure-storage operation.
 - It does not prove that userland opens the published service. The S5t
   panic counters (`aks=` and `cli=`) must show that on the next boot.
-- It does not qualify persistent Data. Publication remains restricted to an
-  ephemeral handoff (`/chosen/ephemeral-storage == 1`).
+- It does not qualify secure persistent keybags. Publication stays on the
+  ephemeral handoff (`/chosen/ephemeral-storage == 1`) or, for the 18.7.12
+  persistent-Data fixture only, an explicit `gta4l-key-fixture=1` opt-in;
+  the same refusal boundary remains in force.

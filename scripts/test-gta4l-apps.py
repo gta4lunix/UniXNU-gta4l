@@ -40,7 +40,7 @@ def main():
             'native_staged_apps_allowed', 'AppStore.app', 'Camera.app',
             'Files.app', 'MobileSafari.app', 'MobileSMS.app', 'Photos.app',
             'VoiceMemos.app', 'staged_system_apps',
-            'gta4l-apps-18-v1', 'gta4l-apps-18-ls-v7', 'GTA4L-APPS:',
+            'gta4l-apps-18-v1', 'gta4l-apps-18-ls-v8', 'GTA4L-APPS:',
             'native_gpu_addon_write', 'native_cryptex_os_view(p, scratch)',
             'native_staged_apps_migration_sentinel', '/private/var/datamigrator/migrate',
             'native_staged_apps_drop_ls_cache', 'com.apple.LaunchServices-',
@@ -81,6 +81,8 @@ def main():
     assert names == sorted(ALLOWED), names
     for series in SERIES18:
         lines = [line.strip() for line in series.read_text().splitlines() if line.strip()]
+        # The G1 GPU probe hook may follow the Wi-Fi tail.
+        lines = [l for l in lines if not l.endswith('gta4l-gpu-probe.patch')]
         entry = 'device:patches/xnu-11417/gta4l-staged-apps.patch'
         assert entry in lines, series.name
         assert (lines[-1].endswith('gta4l-usb.patch') or

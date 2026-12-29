@@ -949,6 +949,13 @@ struct gta4l_emmc_block_part {
 #define GTA4L_EMMC_BLOCK_RUNCACHE_ARG "gta4l-emmc-runcache"
 #define GTA4L_EMMC_BLOCK_RUNCACHE_OFF 0
 #define GTA4L_EMMC_BLOCK_RUNCACHE_ON 1
+/* Phase 5.2: `gta4l-emmc-irq=1` attaches the SDHC hc_irq after card init and
+ * lets the ADMA2 data loops sleep on it instead of polling every 10 us. Any
+ * other value, or a failed attach, keeps the polled path unchanged. */
+#define GTA4L_EMMC_BLOCK_IRQ_ARG "gta4l-emmc-irq"
+/* With gta4l-log=1, the log thread prints the interrupt counters every this
+ * many 1 s ticks during the first 300 s. */
+#define GTA4L_EMMC_BLOCK_IRQ_LOG_TICKS 30u
 
 /* S5c verified-root rung. `gta4l-emmc-verify=1` requires the windows rung
  * and a version-2 manifest with the two table objects. The embedded policy

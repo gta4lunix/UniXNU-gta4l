@@ -265,6 +265,8 @@ def main():
         text = series.read_text()
         assert 'gta4l-usb.patch' in text, series.name
         lines = [l for l in text.splitlines() if l.strip() and not l.startswith('#')]
+        # The G1 GPU probe hook may follow the Wi-Fi tail.
+        lines = [l for l in lines if not l.endswith('gta4l-gpu-probe.patch')]
         assert (lines[-1].endswith('gta4l-usb.patch') or
                 (lines[-1].endswith('gta4l-wifi-probe.patch') and
                  lines[-2].endswith('gta4l-usb.patch')) or
@@ -275,6 +277,8 @@ def main():
     for series in SERIES17:
         lines = [l for l in series.read_text().splitlines()
                  if l.strip() and not l.startswith('#')]
+        # The G1 GPU probe hook may follow the Wi-Fi tail.
+        lines = [l for l in lines if not l.endswith('gta4l-gpu-probe.patch')]
         assert 'gta4l-union-statfs-fsid.patch' in lines, series.name
         assert 'gta4l-options-nvram.patch' in lines, series.name
         assert 'device:patches/xnu-10063/gta4l-reset.patch' in lines, series.name

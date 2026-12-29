@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+//
+// gta4l with its CPU clusters tagged, for the iPadOS 18.7.12 (22H390) kernel:
+// patches/xnu-11417/gta4l-amp-topology.patch runs the Cortex-A53 cores
+// (cpu0-3) as an E cluster and the Cortex-A73 cores (cpu4-7) as a P cluster,
+// and the Edge scheduler spreads work across them (gta4l-amp=0 boots one
+// cluster again). The 17.7.11 kernel keeps dts/gta4l.dts: it has one cluster
+// (MAX_CPU_CLUSTERS 1) and asserts on a CPU tagged P.
+/include/ "gta4l.dts"
+
+&cpu0 { unixnu,cluster-type = "E"; };
+&cpu1 { unixnu,cluster-type = "E"; };
+&cpu2 { unixnu,cluster-type = "E"; };
+&cpu3 { unixnu,cluster-type = "E"; };
+&cpu4 { unixnu,cluster-type = "P"; };
+&cpu5 { unixnu,cluster-type = "P"; };
+&cpu6 { unixnu,cluster-type = "P"; };
+&cpu7 { unixnu,cluster-type = "P"; };

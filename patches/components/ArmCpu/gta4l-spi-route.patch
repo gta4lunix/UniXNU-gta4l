@@ -1,0 +1,175 @@
+gta4l: per-SPI GICv3 routing on UniXNU/ArmCpu 1892138 (the UniXNU drivers/ArmCpu gitlink). armcpu_spi_route
+records an MPIDR affinity for one SPI; an attached SPI moves (ICENABLER, GICD_CTLR.RWP, GICD_IROUTER with IRM 0,
+ISENABLER) once that core has its CPU interface and IRQ handler, and goes back to the boot CPU when that core halts.
+armcpu_spi_attach takes the same lock and uses the recorded route. Used by package/Gta4lGpuNative.cpp under
+gta4l-irq-affinity=1.
+
+diff --git a/ArmCpu.cpp b/ArmCpu.cpp
+index 3e2092c..70df26b 100644
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -211,7 +211,8 @@ static volatile uint32_t gBootRegistered = 0;
+ static bool gRemoteGic = false; // sheng-smp-gic=1: the boot CPU prepares a new core's redistributor before CPU_ON
+ 
+ // Shared peripheral interrupts (SPIs, INTID 32..1019). A driver attaches a handler for one INTID; on GICv3 the line is
+-// set to Group 1 non-secure, priority 0xa0, the given trigger and routed to the boot CPU (GICD_IROUTER). On GICv2 the
++// set to Group 1 non-secure, priority 0xa0, the given trigger and routed to the boot CPU (GICD_IROUTER), or to the core a
++// board chose with armcpu_spi_route once that core runs. On GICv2 the
+ // firmware-owned group is kept, priority and trigger are set, and GICD_ITARGETSR routes it to the boot CPU interface.
+ // The handler runs in the primary interrupt context, before the EOI, and must clear a level source.
+ // An SPI without a handler is counted and disabled instead of being acknowledged forever.
+@@ -225,6 +226,31 @@ volatile uint64_t armcpu_spi_unhandled = 0;
+ volatile uint32_t armcpu_spi_unhandled_id = 0;
+ }
+ 
++// Board-selected GICv3 targets (armcpu_spi_route): an SPI may be routed to another core by its affinity (Aff3 bits 39..32,
++// Aff2..Aff0 bits 23..0, IRM 0). The route applies to an attached SPI only while that core's CPU interface is enabled and
++// its IRQ handler installed; otherwise, and once that core halts, the SPI goes back to the boot CPU. gSpiLock serializes
++// the distributor routing of attached SPIs (attach, route, a core coming online or halting).
++#define ARMCPU_ROUTE_SLOTS 8
++#define ARMCPU_ONLINE (1ULL << 63)
++struct ArmCpuRoute {uint32_t id; uint64_t affinity;};
++static ArmCpuRoute gRoute[ARMCPU_ROUTE_SLOTS];
++static uint32_t gRouteUsed = 0;
++static uint64_t gOnline[ARMCPU_SMP_SLOTS];   // affinity | ARMCPU_ONLINE per running secondary core
++static volatile uint32_t gSpiLock = 0;
++static void spiRetargetAll (void);
++struct ArmCpuSpiGuard {
++  boolean_t enabled;
++  ArmCpuSpiGuard () : enabled (ml_set_interrupts_enabled (FALSE))
++  {
++    while (__atomic_exchange_n (&gSpiLock, 1U, __ATOMIC_ACQUIRE) != 0) {}
++  }
++  ~ArmCpuSpiGuard ()
++  {
++    __atomic_store_n (&gSpiLock, 0U, __ATOMIC_RELEASE);
++    ml_set_interrupts_enabled (enabled);
++  }
++};
++
+ IOService *ArmCpu::probe (IOService *provider, SInt32 *score)
+ {
+   OSData *type = OSDynamicCast (OSData, provider->getProperty ("device_type"));
+@@ -762,6 +788,11 @@ void ArmCpu::initCPU (bool boot)
+     // The shared IOCPUInterruptController blocks registrations until every core is enabled, so the secondary cores
+     // install their handler directly. ml_install_interrupt_handler() records it in the calling core's cpu_data.
+     ml_install_interrupt_handler (this, static_cast<int> (logicalId), this, reinterpret_cast<IOInterruptHandler> (&ArmCpu::dispatch), nullptr);
++    {
++      ArmCpuSpiGuard guard;
++      gOnline[logicalId] = (affinity & 0xff00ffffffULL) | ARMCPU_ONLINE;
++      spiRetargetAll ();
++    }
+     enableCPUTimeBase (true);
+     setCPUState (kIOCPUStateRunning);
+     armcpu_smp_step[logicalId] = 7;
+@@ -1063,6 +1094,11 @@ void ArmCpu::quiesceCPU (void)
+ void ArmCpu::haltCPU (void)
+ {
+   armcpu_halt_calls=armcpu_halt_calls+1;
++  if (secondary && !gGicV2) {
++    ArmCpuSpiGuard guard;
++    gOnline[logicalId] = 0;
++    spiRetargetAll ();
++  }
+   quiesceCPU ();
+   setCPUState (kIOCPUStateStopped);
+   __asm__ volatile ("msr daifset, #15" ::: "memory");
+@@ -1105,6 +1141,49 @@ const OSSymbol *ArmCpu::getCPUName (void)
+   return cpuName;
+ }
+ 
++// The following run with gSpiLock held (ArmCpuSpiGuard). The GICv3 target of an SPI: its board route when that core is
++// running, else the boot CPU.
++static bool spiTargetOnline (uint64_t aff)
++{
++  if (aff == gBootAffinity) { return true; }
++  for (unsigned id = 0; id < ARMCPU_SMP_SLOTS; id++) {
++    if (gOnline[id] == (aff | ARMCPU_ONLINE)) { return true; }
++  }
++  return false;
++}
++
++static uint64_t spiTarget (uint32_t intid)
++{
++  for (uint32_t slot = 0; slot < gRouteUsed; slot++) {
++    if (gRoute[slot].id == intid) { return spiTargetOnline (gRoute[slot].affinity) ? gRoute[slot].affinity : gBootAffinity; }
++  }
++  return gBootAffinity;
++}
++
++// Moves an attached SPI as Linux gic_set_affinity does: ICENABLER, wait for GICD_CTLR.RWP, GICD_IROUTER, then ISENABLER
++// again if it was enabled. A level line that is already active keeps its acknowledging core until that core's EOI.
++static void spiRetarget (uint32_t intid)
++{
++  const uint64_t aff = spiTarget (intid);
++  volatile uint64_t *route = reinterpret_cast<volatile uint64_t *> (gDist + 0x6000 + 8 * intid);
++  if (*route == aff) { return; }
++  const uint32_t word = (intid / 32) * 4, bit = 1U << (intid % 32);
++  const bool enabled = (read32 (gDist, 0x100 + word) & bit) != 0;
++  write32 (gDist, 0x180 + word, bit);
++  (void)waitClear (gDist, 0, 1U << 31);
++  *route = aff;
++  __asm__ volatile ("dsb sy" ::: "memory");
++  if (enabled) { write32 (gDist, 0x100 + word, bit); }
++}
++
++// A secondary core came online (its CPU interface and handler are ready) or is halting: re-target the attached SPIs.
++static void spiRetargetAll (void)
++{
++  if (gDist == 0 || gGicV2) { return; }
++  const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
++  for (uint32_t slot = 0; slot < used; slot++) { spiRetarget (gSpi[slot].id); }
++}
++
+ // Readback after configuration: bit 0 group 1 (as read back), bit 1 enabled, bit 2 edge, bits 8..15 priority.
+ extern "C" IOReturn armcpu_spi_attach (uint32_t intid, bool edge, void (*handler) (void *), void *context,
+                                        uint32_t *readback, uint64_t *router)
+@@ -1112,6 +1191,7 @@ extern "C" IOReturn armcpu_spi_attach (uint32_t intid, bool edge, void (*handler
+   if (gDist == 0 || armcpu_gic_ready == 0 || handler == nullptr) { return kIOReturnNotReady; }
+   const unsigned interrupts = gGicV2 ? gGicV2Interrupts : static_cast<unsigned> (((read32 (gDist, 4) & 31) + 1) * 32);
+   if (intid < 32 || intid >= 1020 || intid >= interrupts) { return kIOReturnBadArgument; }
++  ArmCpuSpiGuard guard;
+   const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
+   for (uint32_t slot = 0; slot < used; slot++) {
+     if (gSpi[slot].id == intid) { return kIOReturnExclusiveAccess; }
+@@ -1131,7 +1211,7 @@ extern "C" IOReturn armcpu_spi_attach (uint32_t intid, bool edge, void (*handler
+       *reinterpret_cast<volatile uint8_t *> (gDist + 0x800 + intid) = static_cast<uint8_t> (gGicV2TargetMask);
+     }
+   } else {
+-    *reinterpret_cast<volatile uint64_t *> (gDist + 0x6000 + 8 * intid) = gBootAffinity;
++    *reinterpret_cast<volatile uint64_t *> (gDist + 0x6000 + 8 * intid) = spiTarget (intid);
+   }
+   gSpi[used] = {intid, handler, context, 0};
+   __atomic_store_n (&gSpiUsed, used + 1, __ATOMIC_RELEASE);
+@@ -1152,6 +1232,31 @@ extern "C" IOReturn armcpu_spi_attach (uint32_t intid, bool edge, void (*handler
+   return kIOReturnSuccess;
+ }
+ 
++// Records the GICv3 target of one SPI as an MPIDR affinity (the DT cpu "reg", e.g. 0x100). An attached SPI moves now if
++// that core is running, otherwise when it comes online; a later armcpu_spi_attach uses the route as well. The boot CPU's
++// affinity restores the default. router: GICD_IROUTER read back (the SPI's current target).
++extern "C" IOReturn armcpu_spi_route (uint32_t intid, uint64_t affinity, uint64_t *router)
++{
++  if (gDist == 0 || armcpu_gic_ready == 0) { return kIOReturnNotReady; }
++  if (gGicV2) { return kIOReturnUnsupported; }
++  const unsigned interrupts = static_cast<unsigned> (((read32 (gDist, 4) & 31) + 1) * 32);
++  if (intid < 32 || intid >= 1020 || intid >= interrupts || (affinity & ~0xff00ffffffULL) != 0) {
++    return kIOReturnBadArgument;
++  }
++  ArmCpuSpiGuard guard;
++  uint32_t slot = 0;
++  while (slot < gRouteUsed && gRoute[slot].id != intid) { slot++; }
++  if (slot == ARMCPU_ROUTE_SLOTS) { return kIOReturnNoResources; }
++  gRoute[slot] = {intid, affinity};
++  if (slot == gRouteUsed) { gRouteUsed = slot + 1; }
++  const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
++  for (uint32_t spi = 0; spi < used; spi++) {
++    if (gSpi[spi].id == intid) { spiRetarget (intid); }
++  }
++  if (router != nullptr) { *router = *reinterpret_cast<volatile uint64_t *> (gDist + 0x6000 + 8 * intid); }
++  return kIOReturnSuccess;
++}
++
+ extern "C" uint64_t armcpu_spi_count (uint32_t intid)
+ {
+   const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);

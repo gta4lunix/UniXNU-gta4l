@@ -410,6 +410,17 @@ test_rpm(void)
 	}
 	CHECK_EQ(gta4l_wifi_rpm_build(packet, sizeof(packet), 1u, 0u,
 	    GTA4L_WIFI_RPM_RES_LDOA, 8u, values, 8u), 28u + 96u);
+	values[0].key = GTA4L_WIFI_RPM_KEY_RATE;
+	values[0].value = GTA4L_WIFI_RPM_DDR_MAX_KHZ;
+	length = gta4l_wifi_rpm_build(packet, sizeof(packet), 8u,
+	    GTA4L_WIFI_RPM_STATE_ACTIVE, GTA4L_WIFI_RPM_RES_MEM_CLK,
+	    GTA4L_WIFI_RPM_RES_ID_BIMC, values, 1u);
+	CHECK_EQ(length, 28u + 12u);
+	CHECK_EQ(get32(packet + 16), GTA4L_WIFI_RPM_RES_MEM_CLK);
+	CHECK_EQ(get32(packet + 20), GTA4L_WIFI_RPM_RES_ID_BIMC);
+	CHECK_EQ(get32(packet + 28), GTA4L_WIFI_RPM_KEY_RATE);
+	CHECK_EQ(get32(packet + 32), 4u);
+	CHECK_EQ(get32(packet + 36), 1804800u);
 }
 
 static void

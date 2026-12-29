@@ -309,6 +309,13 @@ extern "C" {
  * to 8 s (800,000 iterations at the 10 us step), so a late controller
  * timeout can still latch. Every other poll keeps the universal cap. */
 #define GTA4L_EMMC_MAX_BUS_TEST_ITERATIONS 800000u
+/* gta4l-emmc-irq=1: one ADMA2 interrupt wait sleeps at most this long before
+ * the loop re-reads the status, so a lost interrupt costs one slice and not
+ * the 1 s data bound. A slice that ends with a signalled condition already
+ * latched counts as a lost interrupt; this many in a row turn the interrupt
+ * path off for the rest of the boot. */
+#define GTA4L_EMMC_IRQ_SLICE_US            1000u
+#define GTA4L_EMMC_IRQ_LOST_LIMIT          8u
 
 /* Diagnostic capture format reported by the probe. Bump the value when the
  * meaning or order of the capture fields changes. */
@@ -463,6 +470,7 @@ extern "C" {
 #define GTA4L_EMMC_LOG_CARD               7u
 #define GTA4L_EMMC_LOG_ERROR              8u
 #define GTA4L_EMMC_LOG_BUS                9u
+#define GTA4L_EMMC_LOG_IRQ_OFF           10u
 
 /* Protocol progress recorded for diagnostics. The value is the last step
  * that completed successfully, not the step that was in progress. */
@@ -517,6 +525,15 @@ struct gta4l_emmc_ops {
 	/* Optional free-running counter used only to measure poll duration.
 	 * The caller reports its frequency separately. */
 	uint64_t (*counter)(void *context);
+	/* Optional SDHC interrupt wait for the ADMA2 data loops, used only
+	 * while host->irq_enabled is set. irq_begin returns nonzero and the
+	 * handler's completion sequence when the caller may sleep, and zero
+	 * when it must keep polling (interrupts masked, preemption disabled,
+	 * interrupt context). irq_wait sleeps until the sequence moves or
+	 * timeout_us passes, and returns nonzero when it moved. */
+	int      (*irq_begin)(void *context, uint32_t *sequence);
+	int      (*irq_wait)(void *context, uint32_t sequence,
+	    uint32_t timeout_us);
 };
 
 struct gta4l_emmc_cmd7_trace {
@@ -818,6 +835,20 @@ struct gta4l_emmc_host {
 	 * data circuit and lets the CMD14 read decide. Zero keeps the strict
 	 * historical behaviour. */
 	uint8_t  bus_test_tolerate_write_timeout;
+	/* Set by the block adapter only after gta4l-emmc-irq=1 attached the
+	 * SDHC interrupt. Zero keeps the historical 10 us ADMA2 poll step.
+	 * The core clears it after GTA4L_EMMC_IRQ_LOST_LIMIT consecutive lost
+	 * interrupts. The counters are diagnostics only: waits that armed the
+	 * signal enables, waits ended by the interrupt, slices that expired,
+	 * expired slices with a signalled bit already latched, and steps that
+	 * polled because the context could not sleep. */
+	uint8_t  irq_enabled;
+	uint32_t irq_lost_streak;
+	uint64_t irq_waits;
+	uint64_t irq_wakes;
+	uint64_t irq_timeouts;
+	uint64_t irq_lost;
+	uint64_t irq_polled;
 };
 
 /* Controller reset, GCC 400 kHz setup, retained-rail power handshake, pads. */

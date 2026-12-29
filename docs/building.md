@@ -79,7 +79,7 @@ commit that file.
 ## 2. Sources and the IPSW
 
 Check out `gta4lunix/UniXNU` at branch `ipados-18.7.12`
-(`a1ccf85bc1560d3da395c144e4109ca0bffdba4c`) and `gta4lunix/Mu-Silicium` at
+(`e6176d38ad6b5d05decaba19cd2b764ef0876ee2`) and `gta4lunix/Mu-Silicium` at
 `4a6084d995c1f60f371ba621d592d864eb737b8a` (or the current `gta4lunix`
 firmware build). The UniXNU branch builds both the 17.7.11 and 18.7.12
 profiles; record the revisions with every result.
@@ -219,9 +219,40 @@ overlay status and hidden AppPlaceholders status; `GTA4L-UNION:` and
 including `/Applications/AppStore.app` (reported under the root union) and
 `/Applications/Preferences.app`. The app copy happens once
 (`/private/var/db/.gta4l-apps-18-v1`) and the store rebuild happens once
-(`/private/var/db/.gta4l-apps-18-ls-v7`), both persisting in Data while the
+(`/private/var/db/.gta4l-apps-18-ls-v8`), both persisting in Data while the
 cryptex view, `/Applications` union and empty AppPlaceholders bind are mounted
 on every boot.
+
+### 2c. 18.7.12 GPU, display and Wi-Fi defaults
+
+On 22H390 the GPU/NativeMetal/display/Wi-Fi configuration is default-on in
+code (`gta4l-gpu=6`, `gta4l-gpu-metal=1`, `gpu-addon=1`, `no-lc=1`,
+`gta4l-wifi=5`, the display flip/copy-back/damage/vsync path and the
+NativeMetal batch/shadow options; logging/profiling/diagnostic sampling stays off),
+so the payload command line carries none of those tokens. Explicit `=0` opts out; the 17.7.11 profile remains opt-in.
+The NativeMetal bundle is still required and is built on macOS (or by the
+`native-metal` workflow) with `python3 scripts/build-gta4l-native-metal.py
+out/gta4l/native-metal`, then packed into the NGPUADD2 addon and owner trust
+bundle with:
+
+```sh
+python3 scripts/build-gta4l-gpu-addon.py out/gta4l/gpu-addon \
+  --bundle-dir out/gta4l/native-metal \
+  --trust out/gta4l/original-static-system-trust-22H390/original-static-system.bundle \
+  --clients '*,!cameracaptured' --a610-3d 1
+```
+
+Pass `--gpu-addon out/gta4l/gpu-addon/gpu.gpuaddon` and
+`--owner-trust-cache out/gta4l/gpu-addon/gpu-trust.bundle` to the 18.7.12
+payload build (and only the remaining diagnostic arguments needed for the
+test). The kernel unpacks the addon under `/private/var/ngpu` and unions
+`/System/Library/Extensions` with the bundle; its xpc/wifi-bin entries supply
+the Wi-Fi supplicant. Rebuild the bundle from the updated NativeMetal patch
+before expecting the default NativeMetal options. GPU options, registers,
+hardware evidence and the remaining opt-in limits are recorded in
+[gpu-audit.md](gpu-audit.md). The release image carries the bundle/addon and
+the owner trust cache; without that addon the CPU display and software paths
+remain as the fallback.
 
 ## 3. Board inputs
 
@@ -621,7 +652,9 @@ scripts/package.sh --check --os 17                    # deps, preflight, patches
 scripts/package.sh --os 17 --uefi ../Mu-Silicium      # full release flow
 ```
 
-`board.toml` sets `[payload] size_mib = 80`,
+`board.toml` sets `[payload] size_mib = 80` for both profiles (the ramdisk
+loads at `0x41000000` and 80 MiB ends at the SMEM reservation `0x46000000`; a
+larger payload makes Samsung ABL enter Download Mode),
 `[payload.adt] owned_memory_size = "0x7c000000"` and the p8 daily arguments, so
 `release` builds the same kernel and payload contents as section 6a. The
 per-installation inputs are passed on the command line (or through

@@ -11,11 +11,14 @@ Up produces a screenshot, and Power+Volume Down opens the shutdown prompt.
 The volume-only HUD is unavailable because the port has no audio service.
 Long-press power and touch coexistence remain `[U]`.
 
-**Current regression:** on the later iPadOS 18.7.12 Gen 149+ staged-app boots,
-Power and both volume buttons do not respond in iPadOS while they work in
-TWRP. The earlier report-2 verification above stands for its images; the
-cause of the current loss (PM6125 poll state versus report-2 delivery) is
-`[U]` and blocks merging the seven-app change.
+**Resolved regression:** on the later iPadOS 18.7.12 Gen 149+ staged-app boots,
+Power and both volume buttons stopped responding in iPadOS while they worked in
+TWRP. The Gen 157 default-on validation image (`boot-18-defaults.img`, log
+generation 157) moved the confirmed hardware services to default-on in their
+drivers and restored the R1 button sequence; the owner confirmed the buttons
+and R1 sequence work in iPadOS, and the log shows `GTA4L-BTN start-ok`,
+state/callback/HID-report lines (`state=4` Power, `state=2` Volume Up,
+`state=1` Volume Down). This no longer blocks the app or GPU branches.
 
 Markers: `[S]` read in a pinned source, DT or disassembly; `[C]` conclusion
 from `[S]` with its condition stated; `[H]` confirmed on hardware (the SPMI
@@ -51,8 +54,9 @@ follows the entry, not the bootloader index `[S]`.
   Home button and to use gesture unlock. It does **not** show that a physical
   press reaches iPadOS, and it must be preserved `[S]`.
 - `offline-key-events=1` is **not an input driver**. It is the explicit gate of
-  the ephemeral `AppleKeyStoreState` stand-in: `Gta4lKeyStoreProbe.cpp` requires
-  it together with `aks=1` and `/chosen/ephemeral-storage == 1`
+  the `AppleKeyStoreState` stand-in: `Gta4lKeyStoreProbe.cpp` requires it
+  together with `aks=1` and either `/chosen/ephemeral-storage == 1` or the
+  18.7.12 persistent-Data opt-in `gta4l-key-fixture=1`
   (`board.toml` comment, `docs/boot-arguments.md`, `docs/s5t-key-store-abi.md`).
   "key events" means key-store events, not key presses `[S]`.
 - The vendored `NativeHidInput.cpp` already has a consumer-page report 2 (bit 0

@@ -181,6 +181,8 @@ def main():
         assert 'gta4l-reset.patch' in text, series.name
         idx = [i for i, l in enumerate(text.splitlines()) if 'gta4l-reset.patch' in l][0]
         lines = [l for l in text.splitlines() if l.strip() and not l.startswith('#')]
+        # The G1 GPU probe hook may follow the Wi-Fi tail.
+        lines = [l for l in lines if not l.endswith('gta4l-gpu-probe.patch')]
         assert 'device:patches/xnu/gta4l-reset.patch' in lines
         if 'device:patches/xnu/gta4l-usb.patch' in lines:
             assert lines.index('device:patches/xnu/gta4l-reset.patch') < lines.index('device:patches/xnu/gta4l-usb.patch')
@@ -195,6 +197,8 @@ def main():
     for series in SERIES17:
         lines = [l for l in series.read_text().splitlines()
                  if l.strip() and not l.startswith('#')]
+        # The G1 GPU probe hook may follow the Wi-Fi tail.
+        lines = [l for l in lines if not l.endswith('gta4l-gpu-probe.patch')]
         assert 'gta4l-options-nvram.patch' in lines, series.name
         assert 'device:patches/xnu-10063/gta4l-reset.patch' in lines, series.name
         assert 'device:patches/xnu-10063/gta4l-usb.patch' in lines, series.name
@@ -216,6 +220,8 @@ def main():
     for series in SERIES18:
         lines = [l for l in series.read_text().splitlines()
                  if l.strip() and not l.startswith('#')]
+        # The G1 GPU probe hook may follow the Wi-Fi tail.
+        lines = [l for l in lines if not l.endswith('gta4l-gpu-probe.patch')]
         assert 'device:patches/xnu/gta4l-options-nvram.patch' in lines, series.name
         assert (lines.index('device:patches/xnu/gta4l-options-nvram.patch') <
                 lines.index('device:patches/xnu/gta4l-reset.patch')), series.name

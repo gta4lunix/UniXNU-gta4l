@@ -14,7 +14,8 @@
 // The publication gate requires all of:
 //   offline-key-events=1  - explicit request for this offline probe
 //   aks=1                 - state answers and software wrapping enabled
-//   /chosen/ephemeral-storage == u32 1
+//   /chosen/ephemeral-storage == u32 1, or persistent /chosen with the
+//   explicit gta4l-key-fixture=1 opt-in
 //   offline-keystore absent/0
 //   no AppleKeyStore metaclass already registered
 //
@@ -355,6 +356,7 @@ static void
 native_keyevents_probe_once(void)
 {
 	unsigned enabled = 1, state = 1, original = 0;
+	unsigned fixture = 0;
 
 	if (native_keyevents_stage != 0) {
 		return;
@@ -373,9 +375,9 @@ native_keyevents_probe_once(void)
 		return;
 	}
 
-	// The stand-in answers only for an explicitly ephemeral fixture.  Reading
-	// /chosen directly keeps the check on the actual handoff, not on a
-	// fabricated device-tree node.
+	// The stand-in answers for the ephemeral handoff or, on the persistent
+	// Data fixture, only when gta4l-key-fixture=1 explicitly asks for it.
+	// Reading /chosen directly keeps the check on the actual handoff.
 	IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
 	if (chosen == nullptr) {
 		native_keyevents_status = kIOReturnNoDevice;
@@ -383,12 +385,16 @@ native_keyevents_probe_once(void)
 	}
 	OSData *data = OSDynamicCast(OSData, chosen->getProperty("ephemeral-storage"));
 	uint32_t ephemeral = 0;
+	bool fixture_mode = false;
 
 	if (data != nullptr && data->getLength() == sizeof(ephemeral)) {
 		memcpy(&ephemeral, data->getBytesNoCopy(), sizeof(ephemeral));
 	}
+	if (PE_parse_boot_argn("gta4l-key-fixture", &fixture, sizeof(fixture))) {
+		fixture_mode = fixture == 1;
+	}
 	OSSafeReleaseNULL(chosen);
-	if (ephemeral != 1) {
+	if (ephemeral != 1 && !(ephemeral == 0 && fixture_mode)) {
 		native_keyevents_status = kIOReturnNotPermitted;
 		return;
 	}

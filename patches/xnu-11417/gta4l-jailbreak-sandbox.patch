@@ -1,0 +1,472 @@
+diff --git a/security/mac_internal.h b/security/mac_internal.h
+--- a/security/mac_internal.h
++++ b/security/mac_internal.h
+@@ -213,6 +213,9 @@
+ 
+ int mac_cred_label_externalize(struct label *, char *e, char *out, size_t olen, int flags);
+ int mac_vnode_label_externalize(struct label *, char *e, char *out, size_t olen, int flags);
++bool mac_vnode_is_jailbreak_path(struct vnode *vp);
++bool mac_vnode_is_jailbreak_lookup(struct vnode *dvp, struct componentname *cnp);
++bool mac_vnode_is_jailbreak_preflight(struct vnode *dvp, const char *path, size_t pathlen);
+ 
+ int mac_cred_label_internalize(struct label *label, char *string);
+ int mac_vnode_label_internalize(struct label *label, char *string);
+@@ -273,6 +276,23 @@
+     });                                                                  \
+ } while (0)
+ 
++#define MAC_CHECK_SKIP_SANDBOX(skip_sandbox, check, args...) do {        \
++    bool __skip_sb = (skip_sandbox);                                     \
++    error = 0;                                                           \
++    MAC_POLICY_ITERATE({                                                 \
++	    if (__skip_sb && mpc->mpc_name != NULL &&                    \
++	        strcmp(mpc->mpc_name, "Sandbox") == 0) {                 \
++	            continue;                                            \
++	    }                                                            \
++	    if (mpc->mpc_ops->mpo_ ## check != NULL) {                   \
++	            MAC_CHECK_CALL(check, mpc);                          \
++	            int __step_err = mpc->mpc_ops->mpo_ ## check (args); \
++	            MAC_CHECK_RSLT(check, mpc);                          \
++	            error = mac_error_select(__step_err, error);         \
++	    }                                                            \
++    });                                                                  \
++} while (0)
++
+ /*
+  * MAC_GRANT performs the designated check by walking the policy
+  * module list and checking with each as to how it feels about the
+diff --git a/security/mac_base.c b/security/mac_base.c
+--- a/security/mac_base.c
++++ b/security/mac_base.c
+@@ -98,6 +98,7 @@
+ #include <kern/task.h>
+ 
+ #if CONFIG_MACF
++#include <kern/zalloc.h>
+ #include <security/mac.h>
+ #include <security/mac_policy.h>
+ #include <security/mac_framework.h>
+@@ -1682,6 +1683,106 @@
+ }
+ 
+ /*
++ * Board jailbreak: the rootless bootstrap lives under /private/var/jb, which
++ * is outside the stock executable and read allow lists.  Treat read-only and
++ * executable access to that subtree like the com.apple.sandbox.executable /
++ * read extensions rootless jailbreaks issue for it while keeping writes and
++ * all other MAC policies (including AMFI) enforced.
++ */
++static bool
++mac_path_has_dotdot(const char *path, size_t pathlen)
++{
++	size_t i = 0;
++	while (i < pathlen && path[i] != '\0') {
++		while (i < pathlen && path[i] == '/') {
++			i++;
++		}
++		size_t start = i;
++		while (i < pathlen && path[i] != '\0' && path[i] != '/') {
++			i++;
++		}
++		if (i - start == 2 && path[start] == '.' && path[start + 1] == '.') {
++			return true;
++		}
++	}
++	return false;
++}
++
++bool
++mac_vnode_is_jailbreak_path(struct vnode *vp)
++{
++	char *path;
++	int len = MAXPATHLEN;
++	bool match = false;
++
++	if (vp == NULL) {
++		return false;
++	}
++	path = zalloc(ZV_NAMEI);
++	if (path == NULL) {
++		return false;
++	}
++	if (vn_getpath(vp, path, &len) == 0 &&
++	    strncmp(path, "/private/var/jb", 15) == 0 &&
++	    (path[15] == '\0' || path[15] == '/')) {
++		match = true;
++	}
++	zfree(ZV_NAMEI, path);
++	return match;
++}
++
++bool
++mac_vnode_is_jailbreak_lookup(struct vnode *dvp, struct componentname *cnp)
++{
++	char *path;
++	int len = MAXPATHLEN;
++	bool match = false;
++
++	if (dvp == NULL || cnp == NULL || cnp->cn_nameptr == NULL) {
++		return false;
++	}
++	if (cnp->cn_namelen == 2 &&
++	    cnp->cn_nameptr[0] == '.' && cnp->cn_nameptr[1] == '.') {
++		return false;
++	}
++	path = zalloc(ZV_NAMEI);
++	if (path == NULL) {
++		return false;
++	}
++	if (vn_getpath(dvp, path, &len) == 0) {
++		if ((strncmp(path, "/private/var/jb", 15) == 0 &&
++		    (path[15] == '\0' || path[15] == '/')) ||
++		    (strcmp(path, "/private/var") == 0 &&
++		    cnp->cn_namelen == 2 &&
++		    cnp->cn_nameptr[0] == 'j' && cnp->cn_nameptr[1] == 'b')) {
++			match = true;
++		}
++	}
++	zfree(ZV_NAMEI, path);
++	return match;
++}
++
++bool
++mac_vnode_is_jailbreak_preflight(struct vnode *dvp, const char *path, size_t pathlen)
++{
++	if (path == NULL || pathlen == 0 || mac_path_has_dotdot(path, pathlen)) {
++		return false;
++	}
++	if (path[0] == '/') {
++		if (pathlen >= 15 && strncmp(path, "/private/var/jb", 15) == 0 &&
++		    (pathlen == 15 || path[15] == '/' || path[15] == '\0')) {
++			return true;
++		}
++		if (pathlen >= 7 && strncmp(path, "/var/jb", 7) == 0 &&
++		    (pathlen == 7 || path[7] == '/' || path[7] == '\0')) {
++			return true;
++		}
++		return false;
++	}
++	return mac_vnode_is_jailbreak_path(dvp);
++}
++
++/*
+  * mac_do_machexc()
+  *
+  * Do a Mach exception.  This should only be done in the mpo_thread_userret
+diff --git a/security/mac_file.c b/security/mac_file.c
+--- a/security/mac_file.c
++++ b/security/mac_file.c
+@@ -44,7 +44,9 @@
+ #include <sys/vnode_internal.h>
+ #include <sys/file.h>
+ #include <sys/file_internal.h>
+-
++#include <sys/mman.h>
++
++#include <mach/vm_prot.h>
+ #include <security/mac_internal.h>
+ 
+ int
+@@ -174,11 +176,16 @@
+ mac_file_check_mmap(struct ucred *cred, struct fileglob *fg, int prot,
+     int flags, uint64_t offset, int *maxprot)
+ {
+-	int error;
++	int error = 0;
+ 	int maxp;
+-
++	bool jailbreak = false;
++
++	if (fg != NULL && FILEGLOB_DTYPE(fg) == DTYPE_VNODE &&
++	    ((prot & VM_PROT_WRITE) == 0 || (flags & MAP_PRIVATE) != 0)) {
++		jailbreak = mac_vnode_is_jailbreak_path((struct vnode *)fg_get_data(fg));
++	}
+ 	maxp = *maxprot;
+-	MAC_CHECK(file_check_mmap, cred, fg, NULL, prot, flags, offset, &maxp);
++	MAC_CHECK_SKIP_SANDBOX(jailbreak, file_check_mmap, cred, fg, NULL, prot, flags, offset, &maxp);
+ 	if ((maxp | *maxprot) != *maxprot) {
+ 		panic("file_check_mmap increased max protections");
+ 	}
+diff --git a/security/mac_vfs.c b/security/mac_vfs.c
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -81,6 +81,8 @@
+ #include <sys/reason.h>
+ #include <sys/uio_internal.h>
+ #include <sys/vnode_internal.h>
++#include <sys/fcntl.h>
++#include <sys/unistd.h>
+ #include <sys/kdebug.h>
+ 
+ 
+@@ -91,6 +93,15 @@
+ 
+ /* convert {R,W,X}_OK values to V{READ,WRITE,EXEC} */
+ #define ACCESS_MODE_TO_VNODE_MASK(m)    (m << 6)
++
++static inline bool
++mac_access_mode_is_readonly(int acc_mode)
++{
++	if (acc_mode & _ACCESS_EXTENDED_MASK) {
++		return (acc_mode & ~(_READ_OK | _EXECUTE_OK | _RATTR_OK | _REXT_OK | _RPERM_OK)) == 0;
++	}
++	return (acc_mode & ~(F_OK | R_OK | X_OK)) == 0;
++}
+ 
+ 
+ /*
+@@ -939,7 +950,8 @@
+ 	/* Convert {R,W,X}_OK values to V{READ,WRITE,EXEC} for entry points */
+ 	mask = ACCESS_MODE_TO_VNODE_MASK(acc_mode);
+ 	VFS_KERNEL_DEBUG_START1(29, vp);
+-	MAC_CHECK(vnode_check_access, cred, vp, mac_vnode_label(vp), mask);
++	MAC_CHECK_SKIP_SANDBOX(mac_access_mode_is_readonly(acc_mode) && mac_vnode_is_jailbreak_path(vp),
++	    vnode_check_access, cred, vp, mac_vnode_label(vp), mask);
+ 	VFS_KERNEL_DEBUG_END1(29, vp);
+ 	return error;
+ }
+@@ -961,7 +973,8 @@
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(30, dvp);
+-	MAC_CHECK(vnode_check_chdir, cred, dvp, mac_vnode_label(dvp));
++	MAC_CHECK_SKIP_SANDBOX(mac_vnode_is_jailbreak_path(dvp),
++	    vnode_check_chdir, cred, dvp, mac_vnode_label(dvp));
+ 	VFS_KERNEL_DEBUG_END1(30, dvp);
+ 	return error;
+ }
+@@ -1172,7 +1185,8 @@
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(39, vp);
+-	MAC_CHECK(vnode_check_getattr, cred, file_cred, vp, mac_vnode_label(vp), va);
++	MAC_CHECK_SKIP_SANDBOX(mac_vnode_is_jailbreak_path(vp),
++	    vnode_check_getattr, cred, file_cred, vp, mac_vnode_label(vp), va);
+ 	VFS_KERNEL_DEBUG_END1(39, vp);
+ 	return error;
+ }
+@@ -1195,7 +1209,8 @@
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(40, vp);
+-	MAC_CHECK(vnode_check_getattrlist, cred, vp, mac_vnode_label(vp), alist, options);
++	MAC_CHECK_SKIP_SANDBOX(mac_vnode_is_jailbreak_path(vp),
++	    vnode_check_getattrlist, cred, vp, mac_vnode_label(vp), alist, options);
+ 	VFS_KERNEL_DEBUG_END1(40, vp);
+ 
+ 	/* Falsify results instead of returning error? */
+@@ -1208,6 +1223,7 @@
+ {
+ 	kauth_cred_t cred;
+ 	int error = 0;
++	bool jailbreak;
+ 
+ #if SECURITY_MAC_CHECK_ENFORCE
+ 	/* 21167099 - only check if we allow write */
+@@ -1217,6 +1233,7 @@
+ #endif
+ 
+ 	cred = vfs_context_ucred(ctx);
++	jailbreak = mac_vnode_is_jailbreak_path(vp);
+ 
+ 	/*
+ 	 * NB: Cannot use MAC_CHECK macro because we need a sequence point after
+@@ -1236,6 +1253,9 @@
+ 
+ 			mpo_vnode_check_exec_t *hook = mpc->mpc_ops->mpo_vnode_check_exec;
+ 			if (hook == NULL) {
++				continue;
++			}
++			if (jailbreak && mpc->mpc_name != NULL && strcmp(mpc->mpc_name, "Sandbox") == 0) {
+ 				continue;
+ 			}
+ 
+@@ -1259,6 +1279,9 @@
+ 				if (hook == NULL) {
+ 					continue;
+ 				}
++				if (jailbreak && mpc->mpc_name != NULL && strcmp(mpc->mpc_name, "Sandbox") == 0) {
++					continue;
++				}
+ 
+ 				size_t spawnattrlen = 0;
+ 				void *spawnattr = exec_spawnattr_getmacpolicyinfo(&imgp->ip_px_smpx, mpc->mpc_name, &spawnattrlen);
+@@ -1294,7 +1317,8 @@
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(42, vp);
+-	MAC_CHECK(vnode_check_fsgetpath, cred, vp, mac_vnode_label(vp));
++	MAC_CHECK_SKIP_SANDBOX(mac_vnode_is_jailbreak_path(vp),
++	    vnode_check_fsgetpath, cred, vp, mac_vnode_label(vp));
+ 	VFS_KERNEL_DEBUG_END1(42, vp);
+ 	return error;
+ }
+@@ -1472,8 +1496,8 @@
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(45, vp);
+-	MAC_CHECK(vnode_check_getextattr, cred, vp, mac_vnode_label(vp),
+-	    name, uio);
++	MAC_CHECK_SKIP_SANDBOX(mac_vnode_is_jailbreak_path(vp),
++	    vnode_check_getextattr, cred, vp, mac_vnode_label(vp), name, uio);
+ 	VFS_KERNEL_DEBUG_END1(45, vp);
+ 	return error;
+ }
+@@ -1566,7 +1590,8 @@
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(49, vp);
+-	MAC_CHECK(vnode_check_listextattr, cred, vp, mac_vnode_label(vp));
++	MAC_CHECK_SKIP_SANDBOX(mac_vnode_is_jailbreak_path(vp),
++	    vnode_check_listextattr, cred, vp, mac_vnode_label(vp));
+ 	VFS_KERNEL_DEBUG_END1(49, vp);
+ 	return error;
+ }
+@@ -1589,7 +1614,8 @@
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(50, dvp);
+-	MAC_CHECK(vnode_check_lookup_preflight, cred, dvp, mac_vnode_label(dvp), path, pathlen);
++	MAC_CHECK_SKIP_SANDBOX(mac_vnode_is_jailbreak_preflight(dvp, path, pathlen),
++	    vnode_check_lookup_preflight, cred, dvp, mac_vnode_label(dvp), path, pathlen);
+ 	VFS_KERNEL_DEBUG_END1(50, dvp);
+ 	return error;
+ }
+@@ -1612,7 +1638,8 @@
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(51, dvp);
+-	MAC_CHECK(vnode_check_lookup, cred, dvp, mac_vnode_label(dvp), cnp);
++	MAC_CHECK_SKIP_SANDBOX(mac_vnode_is_jailbreak_lookup(dvp, cnp),
++	    vnode_check_lookup, cred, dvp, mac_vnode_label(dvp), cnp);
+ 	VFS_KERNEL_DEBUG_END1(51, dvp);
+ 	return error;
+ }
+@@ -1634,7 +1661,9 @@
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(52, vp);
+-	MAC_CHECK(vnode_check_open, cred, vp, mac_vnode_label(vp), acc_mode);
++	MAC_CHECK_SKIP_SANDBOX((acc_mode & (FWRITE | O_CREAT | O_TRUNC | O_APPEND | O_EXLOCK)) == 0 &&
++	    mac_vnode_is_jailbreak_path(vp),
++	    vnode_check_open, cred, vp, mac_vnode_label(vp), acc_mode);
+ 	VFS_KERNEL_DEBUG_END1(52, vp);
+ 	return error;
+ }
+@@ -1657,8 +1686,8 @@
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(53, vp);
+-	MAC_CHECK(vnode_check_read, cred, file_cred, vp,
+-	    mac_vnode_label(vp));
++	MAC_CHECK_SKIP_SANDBOX(mac_vnode_is_jailbreak_path(vp),
++	    vnode_check_read, cred, file_cred, vp, mac_vnode_label(vp));
+ 	VFS_KERNEL_DEBUG_END1(53, vp);
+ 
+ 	return error;
+@@ -1681,7 +1710,8 @@
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(54, dvp);
+-	MAC_CHECK(vnode_check_readdir, cred, dvp, mac_vnode_label(dvp));
++	MAC_CHECK_SKIP_SANDBOX(mac_vnode_is_jailbreak_path(dvp),
++	    vnode_check_readdir, cred, dvp, mac_vnode_label(dvp));
+ 	VFS_KERNEL_DEBUG_END1(54, dvp);
+ 	return error;
+ }
+@@ -1703,7 +1733,8 @@
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(55, vp);
+-	MAC_CHECK(vnode_check_readlink, cred, vp, mac_vnode_label(vp));
++	MAC_CHECK_SKIP_SANDBOX(mac_vnode_is_jailbreak_path(vp),
++	    vnode_check_readlink, cred, vp, mac_vnode_label(vp));
+ 	VFS_KERNEL_DEBUG_END1(55, vp);
+ 	return error;
+ }
+@@ -1812,7 +1843,8 @@
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(59, vp);
+-	MAC_CHECK(vnode_check_searchfs, cred, vp, mac_vnode_label(vp), returnattrs, searchattrs);
++	MAC_CHECK_SKIP_SANDBOX(mac_vnode_is_jailbreak_path(vp),
++	    vnode_check_searchfs, cred, vp, mac_vnode_label(vp), returnattrs, searchattrs);
+ 	VFS_KERNEL_DEBUG_END1(59, vp);
+ 	return error;
+ }
+@@ -2018,8 +2050,8 @@
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(68, vp);
+-	MAC_CHECK(vnode_check_stat, cred, file_cred, vp,
+-	    mac_vnode_label(vp));
++	MAC_CHECK_SKIP_SANDBOX(mac_vnode_is_jailbreak_path(vp),
++	    vnode_check_stat, cred, file_cred, vp, mac_vnode_label(vp));
+ 	VFS_KERNEL_DEBUG_END1(68, vp);
+ 	return error;
+ }
+@@ -2813,7 +2845,8 @@
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(96, mp);
+-	MAC_CHECK(vnode_check_getattrlistbulk, cred, vp, alist, options);
++	MAC_CHECK_SKIP_SANDBOX(mac_vnode_is_jailbreak_path(vp),
++	    vnode_check_getattrlistbulk, cred, vp, alist, options);
+ 	VFS_KERNEL_DEBUG_END1(96, mp);
+ 
+ 	return error;
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6577,6 +6577,41 @@
+ }
+ 
+ /*
++ * Board jailbreak: the Data mount is nosuid, so setuid helpers shipped by the
++ * rootless bootstrap and staged system apps (Sileo's giveMeRoot) would lose
++ * their setuid bit.  Honor it for those trees only.
++ */
++static bool
++exec_suid_on_data_allowed(struct vnode *vp)
++{
++	static const char *const prefixes[] = {
++		"/private/var/jb",
++		"/private/var/staged_system_apps",
++		"/Applications",
++	};
++	char *path;
++	int len = MAXPATHLEN;
++	bool match = false;
++
++	path = zalloc(ZV_NAMEI);
++	if (path == NULL) {
++		return false;
++	}
++	if (vn_getpath(vp, path, &len) == 0) {
++		for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
++			size_t n = strlen(prefixes[i]);
++			if (strncmp(path, prefixes[i], n) == 0 &&
++			    (path[n] == '\0' || path[n] == '/')) {
++				match = true;
++				break;
++			}
++		}
++	}
++	zfree(ZV_NAMEI, path);
++	return match;
++}
++
++/*
+  * exec_check_permissions
+  *
+  * Description:	Verify that the file that is being attempted to be executed
+@@ -6644,7 +6679,8 @@
+ #endif
+ 
+ 	/* Disable setuid-ness for traced programs or if MNT_NOSUID */
+-	if ((vp->v_mount->mnt_flag & MNT_NOSUID) || (p->p_lflag & P_LTRACED)) {
++	if ((p->p_lflag & P_LTRACED) ||
++	    ((vp->v_mount->mnt_flag & MNT_NOSUID) && !exec_suid_on_data_allowed(vp))) {
+ 		vap->va_mode &= ~(VSUID | VSGID);
+ 	}
+ 

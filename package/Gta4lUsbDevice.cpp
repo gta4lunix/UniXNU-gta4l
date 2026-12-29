@@ -56,6 +56,7 @@ extern "C" void IOSleep(unsigned int milliseconds);
 extern "C" OSKext *gta4l_osk_lookup(const char *identifier)
     __asm__("__ZN6OSKext24lookupKextWithIdentifierEPKc");
 extern "C" void gta4l_log_flush_now(void);
+extern "C" __attribute__((weak)) void thread_soft_bind_cluster_type(thread_t thread, char cluster_type);
 
 #define USBDEV_LOGF(...) do { \
 	IOLog(__VA_ARGS__); \
@@ -840,7 +841,7 @@ u4_device_event(IOUSBDeviceController *self, uint32_t raw)
 	}
 }
 
-static void
+static bool
 u4_poll_events(IOUSBDeviceController *self)
 {
 	uint32_t count;
@@ -850,7 +851,7 @@ u4_poll_events(IOUSBDeviceController *self)
 
 	count = gta4l_usb_u4_read32(U4_DWC3_GEVNTCOUNT) & 0xfffcu;
 	if (count == 0u) {
-		return;
+		return false;
 	}
 	if (count > U4_DWC3_EVENT_SIZE) {
 		count = U4_DWC3_EVENT_SIZE;
@@ -874,15 +875,28 @@ u4_poll_events(IOUSBDeviceController *self)
 	if (done != 0u) {
 		gta4l_usb_u4_write32(U4_DWC3_GEVNTCOUNT, done);
 	}
+	return true;
 }
 
 static void
 u4_timer_action(OSObject *owner, IOTimerEventSource *sender)
 {
 	IOUSBDeviceController *self = (IOUSBDeviceController *)owner;
+	static uint8_t u4_ebound;
+	static uint32_t u4_idle_polls;
 
-	(void)sender->setTimeoutMS(1);
-	u4_poll_events(self);
+	if (!u4_ebound) {
+		u4_ebound = 1;
+		if (&thread_soft_bind_cluster_type) {
+			thread_soft_bind_cluster_type(current_thread(), 'E');
+		}
+	}
+	if (u4_poll_events(self)) {
+		u4_idle_polls = 0u;
+	} else if (u4_idle_polls < 200u) {
+		u4_idle_polls++;
+	}
+	(void)sender->setTimeoutMS(u4_idle_polls >= 200u ? 4u : 1u);
 }
 
 static int

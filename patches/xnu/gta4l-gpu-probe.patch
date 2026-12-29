@@ -1,0 +1,13 @@
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -839,6 +839,10 @@
+ 	extern void gta4l_wifi_probe_start(void);
+ 	gta4l_wifi_probe_start();
+ 
++	/* Read-only G1 GCC/GPUCC/SMMU/TZ-PAS GPU probe via gta4l-gpu=1. */
++	extern void gta4l_gpu_probe_start(void);
++	gta4l_gpu_probe_start();
++
+ 	/*
+ 	 * Initialize the calendar.
+ 	 */

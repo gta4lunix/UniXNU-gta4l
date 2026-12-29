@@ -51,6 +51,8 @@ archives = [
   # W5 Wi-Fi probe/station archive (17.7.11 21H461 IONetworkingFamily ABI);
   # inert until the default-off diagnostic gta4l-wifi boot argument.
   "build-gta4l-wifi.py",
+  # G1 Adreno 610 read-only GPU probe; inert unless gta4l-gpu=1.
+  "build-gta4l-gpu.py",
   # T2: the vendored ShengHidInput consumer and its board probe, force-loaded
   # by gta4l_defconfig. Inert unless gta4l-touch-hid=1.
   "build-gta4l-hid-input.py",
@@ -343,8 +345,9 @@ unique_chip_id = "required"
 # The UniXNU checkout, relative to this repository: scripts/package.sh reads it.
 unixnu = "../UniXNU"
 # BOOT partition size of the captured SM-T505N layout. The diagnostic images and
-# both partition snapshots are exactly this size. The release payload is
-# 80 MiB, so boot.img fits BOOT; see docs/building.md.
+# both partition snapshots are exactly this size. Keep the payload at 80 MiB:
+# the ramdisk loads at 0x41000000 and 80 MiB ends at the SMEM reservation
+# 0x46000000; a larger payload makes Samsung ABL enter Download Mode.
 boot_partition_bytes = 100663296
 
 [package.defconfig]
@@ -367,6 +370,9 @@ kernel_args = [
   "gta4l-boot-logo=1",
   "cpus=8",
   "gta4l-data-persist=3",
+  # Persistent Data lets usermanagerd/keybagd run their --init session and
+  # persona provisioning; the unencrypted key-store fixture stays opt-in.
+  "gta4l-key-fixture=1",
   "debug=0x14e",
   "keepsym=1",
   "-no_corpses",
@@ -381,12 +387,25 @@ kernel_args = [
 # (323.0 portrait / 416.0 landscape, matching keyboardSizeBasis).
 text_fixups = [
   "dyld_shared_cache_arm64.01,532a9ac,090540fd,4941601e",
+  # 22H390 Display Zoom table pair (MobileGestalt subtype 569, libMobileGestalt
+  # 0x19cf928a0/0x19cf928b0 -> file .09 0x21828a0/0x21828b0): Standard 1200x2000
+  # and Balanced/Zoomed 804x1340, both 3:5 portrait canvases.
+  "dyld_shared_cache_arm64.09,21828a0,0200000077010000020000009b020000,020000005802000002000000e8030000",
+  "dyld_shared_cache_arm64.09,21828b0,02000000400100000200000038020000,0200000092010000020000009e020000",
+  # 22H390 userland IOMobileFramebuffer setter (0x1b705d138): derive canvas
+  # height from the width (w9 * 5 / 3) so the 3:5 panel cannot persist a stale
+  # height; the 20-byte cave lives in image 376 Mach-O header padding.
+  "dyld_shared_cache_arm64.17,1439138,2800791e,aaedff17",
+  "dyld_shared_cache_arm64.17,14347e0,00000000000000000000000000000000,aa008052287d0a1b6a0080520809ca1a",
+  "dyld_shared_cache_arm64.17,14347f0,00000000,53120014",
 ]
 # The probe rebases by entry PC and finds the 22H390 SCTLR sequence; the
 # panic screen draws through the kernel vinfo and uses the larger zero cave
-# after the entry padding.
+# after the entry padding. The cave moves when an xnu patch or board archive
+# changes the kernel text before it (the swap-path fixes moved it back from
+# 0xfffffff0074d504c); its 0xfb5-byte zero run is unchanged.
 panic_screen = true
-entry_probe_panic_cave = "0xfffffff0074ca04c"
+entry_probe_panic_cave = "0xfffffff0074d904c"
 entry_probe_no_bars = true
 
 [os_overrides."ipados-18.7.12-22H390".userdata]
@@ -396,11 +415,26 @@ objects = [
   { name = "SystemOS.vroot", path = "out/gta4l/s5-policies-18/objects/SystemOS.vroot" },
 ]
 
+[os_overrides."ipados-18.7.12-22H390".adt.product.u32]
+# Select the 22H390 libMobileGestalt Display Zoom table pair patched above:
+# subtype 569 offers Standard and Zoomed (iPadOS Settings Display Zoom).
+artwork-device-subtype = 569
+
 [os_overrides."ipados-18.7.12-22H390".payload.adt]
 # 22H390 OS volume on the rebuilt userdata; the board-wide value is the 17.7.11 volume.
 root_match_volume_uuid = "C14D385C-1CEA-4BB7-A6CB-67A37F310C92"
 # iPad7,11 (j171ap) chip-id measured from the 22H390 DeviceTree.
 chip_id = "8010"
+# Treat Data as persistent so usermanagerd/keybagd run their initialization;
+# the key-store stand-in is explicitly gated by gta4l-key-fixture=1.
+persistent_data = true
+
+[os_overrides."ipados-18.7.12-22H390".device_tree]
+# The 22H390 kernel runs the A53s (cpu0-3) as an E cluster and the A73s
+# (cpu4-7) as a P cluster (patches/xnu-11417/gta4l-amp-topology.patch); this
+# DTS adds the cluster tags to dts/gta4l.dts. The 17.7.11 kernel keeps the
+# untagged tree: it has one cluster and asserts on a CPU tagged P.
+source = "device:dts/gta4l-amp.dts"
 
 [os_overrides."ipados-18.7.12-22H390".components]
 include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "AppleKeyStoreState", "RamBlock", "XnuPrelink", "DarwinBoot", "GopFramebuffer", "QcomGeniSpi"]
@@ -430,6 +464,10 @@ archives = [
   "build-gta4l-battery.py",
   "build-gta4l-reboot-probe.py",
   "build-gta4l-wifi.py",
+  "build-gta4l-gpu.py",
+  # Rung 6: NativeAdreno (NativeMetal's kernel driver) for the A610,
+  # 22H390 only; inert unless gta4l-gpu=6.
+  "build-gta4l-native-adreno.py",
   "build-gta4l-reset.py",
   "build-gta4l-usb.py",
   "build-gta4l-usb-device.py",

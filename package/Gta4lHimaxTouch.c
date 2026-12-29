@@ -234,6 +234,7 @@ extern int snprintf(char *string, size_t size, const char *format, ...);
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern thread_t current_thread(void);
 extern void thread_terminate(thread_t thread);
+extern void thread_soft_bind_cluster_type(thread_t thread, char cluster_type) __attribute__((weak));
 
 static uint64_t
 gta4l_himax_counter(void)
@@ -304,12 +305,34 @@ gta4l_himax_geni_write(void *context, uint32_t reg, uint32_t value)
 	gta4l_himax_write32(gta4l_se0, reg, value);
 }
 
+static int gta4l_geni_failure_logged;
+
 static void
-gta4l_himax_record_geni_failure(void)
+gta4l_himax_record_geni_failure(const uint8_t *tx, const uint8_t *rx,
+    uint32_t len, int result)
 {
 	gta4l_himax.geni_irq = gta4l_spi.snap_irq;
 	gta4l_himax.geni_status = gta4l_spi.snap_status;
 	gta4l_himax.geni_snap = (gta4l_spi.snap_valid != 0) ? 1u : 0u;
+	if ((gta4l_geni_failure_logged == 0) && (gta4l_spi.snap_valid != 0)) {
+		gta4l_geni_failure_logged = 1;
+		IOLog("GTA4L-HIMAX: spi fail tx=%u rx=%u len=%u rc=%d "
+		    "irq=%08x st=%08x txfs=%08x rxfs=%08x rcg=%08x/%08x "
+		    "mc=%08x cc=%08x/%08x tr=%u/%u\n",
+		    (tx != NULL) ? 1u : 0u, (rx != NULL) ? 1u : 0u,
+		    (unsigned int)len, result,
+		    (unsigned int)gta4l_spi.snap_irq,
+		    (unsigned int)gta4l_spi.snap_status,
+		    (unsigned int)gta4l_spi.snap_txfs,
+		    (unsigned int)gta4l_spi.snap_rxfs,
+		    (unsigned int)gta4l_himax.rcg_cfg,
+		    (unsigned int)gta4l_himax.rcg_cmd,
+		    (unsigned int)gta4l_himax.main_crc,
+		    (unsigned int)gta4l_himax.cfg_crc_sw,
+		    (unsigned int)gta4l_himax.cfg_crc_hw,
+		    (unsigned int)gta4l_himax.main_tries,
+		    (unsigned int)gta4l_himax.cfg_tries);
+	}
 }
 
 static int
@@ -324,11 +347,12 @@ gta4l_himax_spi_transfer(const uint8_t *tx, uint8_t *rx, uint32_t len,
 	gta4l_spi.snap_valid = 0;
 	result = geni_spi_transfer(&gta4l_spi, tx, rx, len, keep_cs);
 	if (gta4l_delay_fault != 0u) {
-		gta4l_himax_record_geni_failure();
+		gta4l_himax_record_geni_failure(tx, rx, len,
+		    GENI_ERR_TIMEOUT);
 		return GENI_ERR_TIMEOUT;
 	}
 	if (result != 0) {
-		gta4l_himax_record_geni_failure();
+		gta4l_himax_record_geni_failure(tx, rx, len, result);
 	}
 	return result;
 }
@@ -1004,6 +1028,9 @@ gta4l_himax_poll_thread(void *parameter, wait_result_t result)
 
 	(void)parameter;
 	(void)result;
+	if (&thread_soft_bind_cluster_type) {
+		thread_soft_bind_cluster_type(current_thread(), 'E');
+	}
 	while (gta4l_poll_run != 0u) {
 		if (gta4l_himax_events_service() != 0) {
 			idle = 0u;
@@ -1150,12 +1177,23 @@ gta4l_himax_thread(void *parameter, wait_result_t result)
 	IOSleep(60000u);
 	gta4l_himax_run();
 	IOLog("GTA4L-HIMAX: exit st=%u err=%d id=%02x%02x%02x%02x "
-	    "hid=%d/%d/%u\n",
+	    "hid=%d/%d/%u mc=%08x cc=%08x/%08x tr=%u/%u "
+	    "gs=%08x/%08x/%u rcg=%08x/%08x\n",
 	    (unsigned int)gta4l_himax.stage, (int)gta4l_himax.error,
 	    (unsigned int)gta4l_himax.id[0], (unsigned int)gta4l_himax.id[1],
 	    (unsigned int)gta4l_himax.id[2], (unsigned int)gta4l_himax.id[3],
 	    gta4l_hid_state[0], gta4l_hid_state[7],
-	    (unsigned int)gta4l_hid_driver);
+	    (unsigned int)gta4l_hid_driver,
+	    (unsigned int)gta4l_himax.main_crc,
+	    (unsigned int)gta4l_himax.cfg_crc_sw,
+	    (unsigned int)gta4l_himax.cfg_crc_hw,
+	    (unsigned int)gta4l_himax.main_tries,
+	    (unsigned int)gta4l_himax.cfg_tries,
+	    (unsigned int)gta4l_himax.geni_irq,
+	    (unsigned int)gta4l_himax.geni_status,
+	    (unsigned int)gta4l_himax.geni_snap,
+	    (unsigned int)gta4l_himax.rcg_cfg,
+	    (unsigned int)gta4l_himax.rcg_cmd);
 	thread_terminate(current_thread());
 }
 

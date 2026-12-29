@@ -54,6 +54,9 @@ PROFILE = os.environ.get('UNIXNU_OS_PROFILE', '')
 BUILD_ID = '21H461' if (
     os.environ.get('UNIXNU_IPSW_BUILD') == '21H461' or
     'ipados-17.7.11-21H461' in PROFILE) else '22H390'
+# W5 is the confirmed 22H390 station path; the untested 17.7.11 backport
+# stays inert unless gta4l-wifi is passed explicitly.
+DEFINES = ['-DGTA4L_WIFI_DEFAULT_MODE=5u'] if BUILD_ID == '22H390' else []
 FIXTURES = {
     '21H461': ('network-original-21H461-bindings.S',
                'OriginalIONetworkingABI.h',
@@ -115,7 +118,7 @@ for source, header, obj in SOURCES:
         args[args.index('-o') + 1] = str(OUT / obj)
     except (ValueError, IndexError):
         raise SystemExit('compile record has no output path')
-    args += ['-I', str(DEVICE), '-Wall', '-Wextra', '-Werror',
+    args += ['-I', str(DEVICE), *DEFINES, '-Wall', '-Wextra', '-Werror',
              '-Wno-missing-include-dirs', '-Wno-cast-qual',
              '-Wno-unsafe-buffer-usage', '-Wno-shadow-header']
     subprocess.run(args, cwd=record['directory'], check=True)
@@ -142,7 +145,7 @@ for source, header, obj in CXX_SOURCES:
         args[args.index(cxx_record['output'])] = str(OUT / obj)
     except ValueError:
         raise SystemExit('Objective-C++ compile record has no output path')
-    args += ['-I', str(DEVICE), '-Wno-missing-include-dirs']
+    args += ['-I', str(DEVICE), *DEFINES, '-Wno-missing-include-dirs']
     subprocess.run(args, cwd=cxx_record['directory'], check=True)
     subprocess.run(['llvm-objcopy',
                     '--remove-section=__DATA,__mod_init_func',

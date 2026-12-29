@@ -645,6 +645,46 @@ gta4l_emmc_platform_delay_us(struct gta4l_emmc_platform *platform,
 	gta4l_test.now_ms += microseconds / 1000u;
 }
 
+/* The adapter harness runs the fake core, which never waits on the SDHC
+ * interrupt; gta4l-emmc-irq=1 therefore reports a refused attach here. */
+int
+gta4l_emmc_platform_irq_attach(struct gta4l_emmc_platform *platform,
+    uint32_t *readback, uint64_t *router)
+{
+	(void)platform;
+	(void)readback;
+	(void)router;
+	return -1;
+}
+
+int
+gta4l_emmc_platform_irq_begin(struct gta4l_emmc_platform *platform,
+    uint32_t *sequence)
+{
+	(void)platform;
+	(void)sequence;
+	return 0;
+}
+
+int
+gta4l_emmc_platform_irq_wait(struct gta4l_emmc_platform *platform,
+    uint32_t sequence, uint32_t timeout_us)
+{
+	(void)platform;
+	(void)sequence;
+	(void)timeout_us;
+	return 0;
+}
+
+void
+gta4l_emmc_platform_irq_stats(uint64_t *count, uint32_t *normal,
+    uint32_t *error)
+{
+	*count = 0u;
+	*normal = 0u;
+	*error = 0u;
+}
+
 void
 gta4l_emmc_capture_diag_regs(struct gta4l_emmc_host *host)
 {
