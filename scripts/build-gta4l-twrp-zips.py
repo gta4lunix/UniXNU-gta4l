@@ -339,7 +339,11 @@ block_size_bytes() {{
 }}
 
 sha256_stdin() {{
-  sha256sum | awk '{{print $1}}'
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{{print $1}}'
+  else
+    shasum -a 256 | awk '{{print $1}}'
+  fi
 }}
 
 read_aligned_part() {{
