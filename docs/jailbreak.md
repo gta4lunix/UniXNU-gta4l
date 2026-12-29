@@ -299,7 +299,7 @@ protected/EFS/vroots/RECOVERY unchanged, battery 94% Charging); tablet left
 in TWRP, not booted. Next boot must log `GTA4L-JB entries=1107 ... failed=0`
 and create the v3 marker; then Sileo updates should install.
 
-Tweak-injection support (`jb14` built, gated and flashed, hardware boot
+Tweak-injection support (`jb15` built, gated and flashed, hardware boot
 pending) ships ElleKit 1.2 (`iphoneos-arm64`, SHA-256 `e21dc91b…`, 331,444 B, providing
 `mobilesubstrate (= 99)` and `org.coolstar.libhooker (= 1.6.9)`) thinned to
 its `arm64` slice (preserving every arm64 Mach-O CodeDirectory/CDHash while
@@ -340,16 +340,37 @@ arm64 CDHashes and re-signed `xpc/launchd.plist` `a75ddb51…`); both 18
 series apply cleanly and all 7 modified XNU C files compile cleanly with
 22H390 flags. jb14 rebuilt the kernel with `gta4l-jailbreak-tweak.patch`
 (kernel input `50544941…`, AMFI-stack `373e2ed1…`), payload `4ae4cd42…`
-(83,886,080 B, 172,032 B FAT free, `unixnu.toml` entry present) and BOOT
-`bf16e121…` (85,700,608 B); 21/21 host gates passed. jb14 was flashed
-BOOT-only with full readback (pre full p69 `f9449efa…`/jb13 `ab10099d…` ->
-post full p69 `64e66e6b…`, image region `bf16e121…`, tail `38f3660c…`,
-protected/EFS/vroots/RECOVERY unchanged, battery 99% Charging); tablet left
-in TWRP, not booted. The prior jb13 image (our path-scoped AMFI bypass and
-ElleKit 0.4.3) flashed but did not reach XNU: the owner boot reached the
-UniXNU menu with only its built-in "Return to firmware" entry instead of the
-payload boot entry; the device log stayed at generation 470 (jb12). jb14
-replaces that attempt with the subagent design above. Next boot: confirm the
-payload menu appears, check `GTA4L-JB entries=1134 ... failed=0` and the
+(83,886,080 B, 172,032 B FAT free) and BOOT `bf16e121…` (85,700,608 B);
+21/21 host gates passed. jb14 was flashed BOOT-only (post full p69
+`64e66e6b…`), left in TWRP, not booted.
+
+The jb13/jb14 owner boot reached UniXNU but found no payload boot entry
+(`Return to firmware` / `No boot entry found`); the device log stayed at
+generation 470 (jb12). Root cause (reproduced in QEMU with EDK II
+PartitionDxe + EnhancedFatDxe): `mformat` wrote a CHS-rounded legacy MBR
+partition record at FAT boot-sector offset 446 (`OSIndicator 0x06`,
+`StartingLBA 0`, `SizeInLBA 0x27de0` = 163,296 sectors, 544 sectors shorter
+than the 163,840-sector volume). PartitionDxe exposed a truncated child
+BlockIo ending at `0x04fbc000`; the 64 KiB EnhancedFatDxe DataCache page at
+`RootPos 0x28200` fails past `0x04fb8200`. jb12's `unixnu.toml` at
+`0x04f7ca00` stayed below that; jb13/jb14 moved it to `0x04fd8200` /
+`0x04fd5200` after ElleKit grew the addon. The 80 MiB ramdisk itself is
+loaded by ABL at `0x406ff000..0x456ff000` inside the 87 MiB `Kernel`
+reservation, so this was not an overwrite of SMEM or a RAM tail region.
+
+jb15 fixes the image: local `UniXNU/scripts/unixnu/payload.py` zeroes boot
+sector bytes 446..510 after `mformat` (making the FAT volume a full-size
+superfloppy) and `verify_volume` rejects nonzero MBR partition entries;
+`scripts/check-gta4l-payload.py` now gates `no_mbr_partition_table` and
+`fat_boot_sector_present`. QEMU with the jb14 payload reproduced the failure
+and the zeroed boot sector loaded `\EFI\UniXNU\unixnu.toml`. Rebuilt jb15
+keeps the jb14 kernel/addon (`50544941`/`373e2ed1`, `4391a6e0`/`92749b1d`)
+with payload `2de753bc…` (`payload.json` `f9043a89…`, 83,886,080 B) and
+BOOT `9d246f9a…` (85,700,608 B, first 4K `945f6fe2…`); 21/21 host gates
+passed. jb15 was flashed BOOT-only with full readback (pre full p69
+`64e66e6b…`/jb14 `bf16e121…` -> post full p69 `882b3a18…`, image region
+`9d246f9a…`, tail `38f3660c…`, protected/EFS/vroots/RECOVERY unchanged,
+battery 99% Charging); tablet left in TWRP, not booted. Next boot: confirm
+the payload menu appears, check `GTA4L-JB entries=1134 ... failed=0` and the
 v4 marker, then check `/var/jb/var/log/ellekit-loader.out` and install
 SnowBoard from Chariz and test theming/respring.

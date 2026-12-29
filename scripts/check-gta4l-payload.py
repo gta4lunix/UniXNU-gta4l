@@ -858,6 +858,15 @@ def check(image, expected='any'):
             raise ValueError(name)
 
     try:
+        boot_sector = image.read_bytes()[:512]
+        require('fat_boot_sector_present',
+                len(boot_sector) == 512 and boot_sector[510:512] == b'\x55\xaa')
+        has_mbr_entry = any(
+            boot_sector[offset + 4] != 0 and
+            int.from_bytes(boot_sector[offset + 12:offset + 16], 'little') != 0
+            for offset in range(446, 510, 16)
+        )
+        require('no_mbr_partition_table', not has_mbr_entry)
         files = list_payload(image)
         with tempfile.TemporaryDirectory(prefix='gta4l-payload-check-') as tmp:
             tmp = Path(tmp)
