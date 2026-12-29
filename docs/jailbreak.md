@@ -16,6 +16,13 @@ Pinned public inputs live in the ignored `out/gta4l/jb-18/inputs/` directory
 | Sileo 2.5.1 `iphoneos-arm64` | SHA-256 `8e3c90e5…7bc97a`, 2,909,972 B |
 | TrollStore Lite 2.1.1 `iphoneos-arm64` | SHA-256 `61ffce07…7b33`, 212,938 B |
 | ldid `v2.1.5-procursus7-new` | SHA-256 `b6aa4018…f52a`, 2,630,205 B |
+| Procursus `libkrw0-tfp0` 1.1.1-2 | SHA-256 `be27d936…f15ec80`, 3,924 B |
+
+The builder also seeds the Procursus virtual packages that
+`prep_bootstrap.sh` would install through `/var/jb/usr/libexec/firmware`
+(`firmware`, `cy+os.ios`, `cy+cpu.arm64`, `cy+model.ipad`,
+`cy+kernel.darwin`) and installs `libkrw0-tfp0` so `libkrw0`'s
+`libkrw0-plugin` dependency is satisfied in dpkg status.
 
 The builder verifies each pin, trims non-essential bootstrap paths
 (`usr/share/locale`, `man`, `dict`, `zoneinfo`, `info`, `vim`, `emacs`,
@@ -248,3 +255,22 @@ p69 `3f5bc111…`, image region `a1cf240f…`, tail `38f3660c…`,
 protected/EFS/vroots/RECOVERY unchanged, battery 88% -> 89% Charging);
 tablet left in TWRP, not booted. Next boot should create `pwd.db`/`spwd.db`
 before Sileo launch; then test Sileo updates and Files local browsing.
+
+jb10 booted to Sileo's Update sheet with dependency errors instead of the
+sileolists permission error: `libkrw0` ("Depends libkrw0-plugin"),
+`org.coolstar.sileo`, `shshd` and `snaputil` (missing `firmware`/`cy+`
+virtual packages). Procursus already provides the plugin via `libkrw0-tfp0`;
+the bootstrap builder had skipped `prep_bootstrap.sh`, so neither the
+firmware helper virtual packages nor a plugin provider reached dpkg status.
+jb11 seeds the `firmware`/`cy+` virtual packages in host-built dpkg status
+and installs pinned `libkrw0-tfp0` 1.1.1-2 (provides `libkrw0-plugin`, its
+dylib CDHash added to trust); static status/Packages checking reports zero
+missing dependencies. Addon `07872827…` (24,995,280 B, 1,107 entries), trust
+`6d223bf0…` (77,512 B), kernel input `252db861…`/AMFI `a592c3a9…` unchanged,
+payload `ffcef05c…` (83,886,080 B, 507,904 B FAT free), BOOT `5f65f391…`
+(85,700,608 B); 21/21 host gates passed. jb11 was flashed BOOT-only with full
+readback (pre full p69 `3f5bc111…`/jb10 `a1cf240f…` -> post full p69
+`5e461640…`, image region `5f65f391…`, tail `38f3660c…`,
+protected/EFS/vroots/RECOVERY unchanged, battery 90% Charging); tablet left
+in TWRP, not booted. Next boot test: Sileo updates should resolve without
+missing-dependency errors, then install/update and Files local browsing.
