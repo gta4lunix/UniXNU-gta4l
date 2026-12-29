@@ -246,11 +246,11 @@ def demangle(names):
     commands = []
     xcrun = shutil.which('xcrun')
     if xcrun is not None:
-        commands.append([xcrun, 'c++filt'])
+        commands.append([xcrun, 'c++filt', '-n'])
     for candidate in ('llvm-cxxfilt', 'c++filt'):
         executable = shutil.which(candidate)
         if executable is not None:
-            commands.append([executable])
+            commands.append([executable, '-n'])
     if not commands:
         raise SystemExit('no c++filt tool for the eMMC block archive build')
     text = '\n'.join(name[1:] for name in names) + '\n'
