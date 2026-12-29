@@ -202,3 +202,26 @@ protected/EFS/vroots/RECOVERY unchanged, battery 87% -> 88% Charging); the
 tablet is left in TWRP, not booted. Next: owner boot, check
 `GTA4L-PERSONA-DATA: ok=4 ... failed=0`, then test Sileo package updates and
 Files/picker access.
+
+jb8 booted with `GTA4L-PERSONA-DATA: ok=4 changed=2 failed=0`, but Files
+still missed FileProvider/DocumentManager app groups and Sileo still failed.
+Astra found Data still declared ephemeral in the payload ADT
+(`/chosen/ephemeral-storage = 1`), so `usermanagerd --init` and `keybagd
+--init` return early with `DEVICE HAS EPHEMERAL DATA VOLUME, SKIP INIT`;
+no system/default persona exists (launchd records `kpersona_find_by_type`
+`ESRCH`), and persona 99 is absent for Sileo's root-persona spawn. jb9 sets
+`persistent_data = true` on the 18.7.12 payload ADT (no ephemeral property)
+and adds the explicit `gta4l-key-fixture=1` boot arg for the unencrypted
+AppleKeyStoreState stand-in on persistent Data; 17.x behavior and the
+key-store refusal boundary are unchanged. Kernel input `252db861…`, AMFI
+`a592c3a9…`, addon `e9043d99…` and trust `dbe51a4c…` unchanged, payload
+`453853ba…` (83,886,080 B, 507,904 B FAT free), BOOT `20284bc4…`
+(85,700,608 B); payload ADT checked free of `ephemeral-storage` and carrying
+`gta4l-key-fixture=1`; 21/21 gates plus the persona-data/boot-arg/pairing
+gates passed. jb9 was flashed BOOT-only with full readback (pre full p69
+`dc436f07…`/jb8 `590e9ddc…` -> post full p69 `cf8ca9c3…`, image region
+`20284bc4…`, tail `38f3660c…`, protected/EFS/vroots/RECOVERY unchanged,
+battery 86% Charging); tablet left in TWRP, not booted. Next boot should
+create `keybags/usersession.kb`/`persona.kb`, `keybagd_init.log` and
+`usermanagerd_init.log`; a keybagd fatality can request recovery if system
+bag loading fails.
