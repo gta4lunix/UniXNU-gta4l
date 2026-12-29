@@ -172,7 +172,7 @@ if not xnu_osfmk.is_dir():
 warnings = ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
             '-Wno-incompatible-sysroot', '-Wno-c99-designator',
             '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
-            '-Wno-unnecessary-virtual-specifier',
+            '-Wno-unknown-warning-option', '-Wno-unnecessary-virtual-specifier',
             '-Wno-missing-designated-field-initializers']
 includes = ['-I', str(pm4), '-I', str(smmu), '-I', str(driver)]
 if xnu_osfmk.is_dir():

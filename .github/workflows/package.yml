@@ -132,6 +132,7 @@ jobs:
 
           P="$CI_ROOT/UniXNU-gta4l/patches/components"
           apply_if_needed "$CI_ROOT/UniXNU" "$P/UniXNU/gta4l-payload-ngpuadd3-mbr.patch"
+          apply_if_needed "$CI_ROOT/UniXNU" "$P/UniXNU/gta4l-xcode26-warning-flags.patch"
           apply_if_needed "$CI_ROOT/UniXNU/drivers/DarwinBoot" "$P/DarwinBoot/gta4l-ngpuadd3.patch"
           apply_if_needed "$CI_ROOT/UniXNU/drivers/ArmCpu" "$P/ArmCpu/gta4l-spi-route.patch"
           apply_if_needed "$CI_ROOT/Mu-Silicium" "$P/Mu-Silicium/gta4l-panel-args-dxe.patch"

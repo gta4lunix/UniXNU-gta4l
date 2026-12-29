@@ -529,7 +529,7 @@ while index < len(probe_arguments):
         cleaned.append(value)
     index += 1
 cleaned += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
-            '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
+            '-Wno-unknown-warning-option', '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
             '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
             '-Wno-missing-designated-field-initializers',
             '-Wno-unused-but-set-global',

@@ -79,7 +79,7 @@ def compile_cxx(source, obj):
     cleaned += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
                 '-Wno-c99-designator', '-Wno-reorder-init-list',
                 '-Wno-deprecated-enum-enum-conversion',
-                '-Wno-unnecessary-virtual-specifier',
+                '-Wno-unknown-warning-option', '-Wno-unnecessary-virtual-specifier',
                 '-Wno-missing-designated-field-initializers',
                 '-Wno-cast-qual', '-Wno-unsafe-buffer-usage',
                 '-Wno-unknown-warning-option', '-Wno-shadow-header', '-Wno-unused-private-field',

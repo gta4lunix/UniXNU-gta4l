@@ -115,7 +115,7 @@ def compile_source(source, obj):
     command += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
                 '-Wno-c99-designator', '-Wno-reorder-init-list',
                 '-Wno-deprecated-enum-enum-conversion',
-                '-Wno-unnecessary-virtual-specifier',
+                '-Wno-unknown-warning-option', '-Wno-unnecessary-virtual-specifier',
                 '-Wno-missing-designated-field-initializers', '-I',
                 ROOT / '.cache/xnu-work/osfmk', '-I', OUT]
     run(command, cwd=record['directory'])
