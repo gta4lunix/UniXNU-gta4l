@@ -17,16 +17,19 @@ Pinned public inputs live in the ignored `out/gta4l/jb-18/inputs/` directory
 | TrollStore Lite 2.1.1 `iphoneos-arm64` | SHA-256 `61ffce07…7b33`, 212,938 B |
 | ldid `v2.1.5-procursus7-new` | SHA-256 `b6aa4018…f52a`, 2,630,205 B |
 | Procursus `libkrw0-tfp0` 1.1.1-2 | SHA-256 `be27d936…f15ec80`, 3,924 B |
-| ElleKit 0.4.3 `iphoneos-arm64` | SHA-256 `19e8423b…1d6941`, 377,858 B |
+| ElleKit 1.2 `iphoneos-arm64` | SHA-256 `e21dc91b…b1f43906dc`, 331,444 B |
 
 The builder also seeds the Procursus virtual packages that
 `prep_bootstrap.sh` would install through `/var/jb/usr/libexec/firmware`
 (`firmware`, `cy+os.ios`, `cy+cpu.arm64`, `cy+model.ipad`,
-`cy+kernel.darwin`) and installs `libkrw0-tfp0` so `libkrw0`'s
-`libkrw0-plugin` dependency is satisfied in dpkg status.  ElleKit is
-installed as the `mobilesubstrate` provider; its fat arm64/arm64e Mach-Os
-are thinned to arm64 and their CodeDirectory CDHashes are added to the trust
-bundle.
+`cy+kernel.darwin`), installs `libkrw0-tfp0` so `libkrw0`'s
+`libkrw0-plugin` dependency is satisfied in dpkg status, and installs
+ElleKit 1.2 (providing `mobilesubstrate (= 99)` and
+`org.coolstar.libhooker (= 1.6.9)`) thinned to its `arm64` slice (leaving
+its arm64 code signature and CDHash unchanged while staying within the
+80 MiB payload budget), along with `/var/jb/bin/bash -> /var/jb/usr/bin/dash`
+symlinks for tweak maintainer scripts and a `501:501`
+`/var/jb/var/mobile/Library/Preferences` directory.
 
 The builder verifies each pin, trims non-essential bootstrap paths
 (`usr/share/locale`, `man`, `dict`, `zoneinfo`, `info`, `vim`, `emacs`,
@@ -296,27 +299,57 @@ protected/EFS/vroots/RECOVERY unchanged, battery 94% Charging); tablet left
 in TWRP, not booted. Next boot must log `GTA4L-JB entries=1107 ... failed=0`
 and create the v3 marker; then Sileo updates should install.
 
-jb12 booted; Sileo updates succeeded, confirming the virtual packages and
-`libkrw0-tfp0` fix. Installing SnowBoard then failed with
-`com.spark.snowboard` depending `mobilesubstrate` and `preferenceloader`;
-`preferenceloader` is in Procursus but also depends `mobilesubstrate`,
-which Procursus/Chariz/Havoc do not provide. jb13 installs ElleKit 0.4.3
-(`Provides: mobilesubstrate (= 99)`) in the addon, stages its arm64-only
-slices from the fat package, adds their CDHashes to the trust bundle, and adds
-`org.unixnu.gta4l-tweak-loader` to the launchd cache to run
-`/var/jb/usr/libexec/ellekit/loader` as root at boot. A new
-`gta4l-jailbreak-amfi.patch` makes MACF skip only the AMFI policy for
-`/private/var/jb` paths (signature check, exec, mmap and library
-validation) and lets the root `/private/var/jb` loader get a task port;
-core code-signing blob parsing and page hashes stay active. The addon marker
-is bumped to `.gta4l-jb-18-v4`. Addon `0594c5cc…` (25,360,688 B, 1,129
-entries), trust `87d77bc8…` (77,632 B), kernel input `7cb6de43…`, AMFI
-`ee8d9820…`, payload `df9d7267…` (83,886,080 B), BOOT `ab10099d…`
-(85,700,608 B); 21/21 host gates passed. jb13 was flashed BOOT-only with full
-readback (pre full p69 `6770dd54…`/jb12 `0e174bac…` -> post full p69
-`f9449efa…`, image region `ab10099d…`, tail `38f3660c…`,
-protected/EFS/vroots/RECOVERY unchanged, battery 95% -> 96% Charging);
-tablet left in TWRP, not booted. Next boot: check
-`GTA4L-JB entries=1129 ... failed=0`, `/var/jb/var/log/ellekit-loader.out`
-shows `got task` and `using path`, then install SnowBoard from Chariz and
-test theming/respring.
+Tweak-injection support (`jb14` built, gated and flashed, hardware boot
+pending) ships ElleKit 1.2 (`iphoneos-arm64`, SHA-256 `e21dc91b…`, 331,444 B, providing
+`mobilesubstrate (= 99)` and `org.coolstar.libhooker (= 1.6.9)`) thinned to
+its `arm64` slice (preserving every arm64 Mach-O CodeDirectory/CDHash while
+saving ~356 KiB compressed so the 80 MiB payload retains ~153 KiB FAT free),
+adds `org.unixnu.gta4l-ellekit-loader` (`RunAtLoad`, root, running
+`/var/jb/usr/libexec/ellekit/loader`) to the re-signed merged launchd cache,
+aliases `/var/jb/bin/bash` and `/var/jb/usr/bin/bash` to
+`/var/jb/usr/bin/dash` for tweak maintainer scripts (such as SnowBoard
+`postinst`), pre-creates `/var/jb/var/mobile/Library/Preferences` (`501:501`),
+bumps the install marker to `/private/var/db/.gta4l-jb-18-v4`, and adds
+`patches/xnu-11417/gta4l-jailbreak-tweak.patch` to both `series-18` and
+`series-18-core`:
+
+- **Dynamic trust under `/private/var/jb`:** `trust_cache_runtime_init`
+  enables `allow_legacy_caches` so `gta4l_jb_trust_cdhash` can admit
+  single-entry version-2 trust cache modules (capped at 2,048 entries) into
+  `trust_cache_mut_rt->loadableTCHead` right before AMFI's
+  `mac_vnode_check_signature` runs for vnodes under `/private/var/jb`. AMFI
+  still parses entitlements, validates signatures and enforces page hashes,
+  and library validation passes naturally for tweaks downloaded later via
+  Sileo without a global AMFI bypass.
+- **Scoped `task_for_pid(1)` and remote thread:** `mac_proc_check_get_task`
+  and `mac_proc_check_remote_thread_create` allow PID 1 (`launchd`) only for
+  root `/private/var/jb/usr/libexec/ellekit/loader` holding
+  `task_for_pid-allow`; `task_for_pid` relaxes `cs_enforcement` and
+  `switch_protect` on `launchd`'s `vm_map` when the loader attaches so its
+  remote `dlopen` stub runs without killing PID 1 or stripping `CS_VALID`.
+- **Dyld injection policy and ElleKit hooks:** `__mac_syscall` sets
+  `AMFI_DYLD_OUTPUT_ALLOW_PATH_VARS | AMFI_DYLD_OUTPUT_ALLOW_FAILED_LIBRARY_INSERTION`
+  (`0x22`) on AMFI syscalls 90/91 for non-setugid processes so `dyld` honors
+  `DYLD_INSERT_LIBRARIES` from `pspawn.dylib`, and `mac_file_check_mmap`
+  relaxes `cs_enforcement`/`switch_protect` on the mapping process's `vm_map`
+  when mapping ElleKit runtime dylibs executable.
+
+Host build results: `jb.addon` `4391a6e0…` (25,350,064 B, 1,134 entries),
+`jb-trust.bundle` `92749b1d…` (77,632 B, 312 Mach-Os incl. all 5 ElleKit
+arm64 CDHashes and re-signed `xpc/launchd.plist` `a75ddb51…`); both 18
+series apply cleanly and all 7 modified XNU C files compile cleanly with
+22H390 flags. jb14 rebuilt the kernel with `gta4l-jailbreak-tweak.patch`
+(kernel input `50544941…`, AMFI-stack `373e2ed1…`), payload `4ae4cd42…`
+(83,886,080 B, 172,032 B FAT free, `unixnu.toml` entry present) and BOOT
+`bf16e121…` (85,700,608 B); 21/21 host gates passed. jb14 was flashed
+BOOT-only with full readback (pre full p69 `f9449efa…`/jb13 `ab10099d…` ->
+post full p69 `64e66e6b…`, image region `bf16e121…`, tail `38f3660c…`,
+protected/EFS/vroots/RECOVERY unchanged, battery 99% Charging); tablet left
+in TWRP, not booted. The prior jb13 image (our path-scoped AMFI bypass and
+ElleKit 0.4.3) flashed but did not reach XNU: the owner boot reached the
+UniXNU menu with only its built-in "Return to firmware" entry instead of the
+payload boot entry; the device log stayed at generation 470 (jb12). jb14
+replaces that attempt with the subagent design above. Next boot: confirm the
+payload menu appears, check `GTA4L-JB entries=1134 ... failed=0` and the
+v4 marker, then check `/var/jb/var/log/ellekit-loader.out` and install
+SnowBoard from Chariz and test theming/respring.

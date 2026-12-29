@@ -1,0 +1,409 @@
+diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
+index 060913a..76c643e 100644
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -5540,6 +5540,21 @@ task_for_pid(
+ 		error = KERN_FAILURE;
+ 		goto tfpout;
+ 	}
++	/*
++	 * Board jailbreak: when ElleKit's root loader attaches to launchd
++	 * (PID 1) to inject pspawn.dylib, relax cs_enforcement/switch_protect
++	 * on launchd's map so its remote dlopen stub executes without killing
++	 * PID 1 or stripping CS_VALID.
++	 */
++	if (pid == 1 && kauth_cred_issuser(kauth_cred_get()) &&
++	    current_proc()->p_textvp != NULL &&
++	    mac_vnode_is_ellekit_loader(current_proc()->p_textvp)) {
++		vm_map_t target_map = get_task_map(task);
++		if (target_map != VM_MAP_NULL) {
++			vm_map_cs_enforcement_set(target_map, FALSE);
++			vm_map_switch_protect(target_map, FALSE);
++		}
++	}
+ #endif
+ 
+ 	/* If we aren't root and target's task access port is set... */
+diff --git a/bsd/kern/kern_trustcache.c b/bsd/kern/kern_trustcache.c
+index e10a7fe..060ea17 100644
+--- a/bsd/kern/kern_trustcache.c
++++ b/bsd/kern/kern_trustcache.c
+@@ -578,6 +578,11 @@ trust_cache_runtime_init(void)
+ #ifdef XNU_PLATFORM_BridgeOS
+ 	allow_legacy_caches = true;
+ #endif
++	/*
++	 * Board jailbreak: permit runtime-admitted /private/var/jb trust cache
++	 * modules in the mutable loadable trust cache chain.
++	 */
++	allow_legacy_caches = true;
+ 
+ 	/* Image4 interface needs to be available */
+ 	if (img4if == NULL) {
+@@ -797,8 +802,108 @@ xnu_check_trust_cache_runtime_for_uuid(
+ 	return ret;
+ }
+ 
++#define GTA4L_JB_DYNAMIC_TC_MAX 2048U
++static uint32_t gta4l_jb_dynamic_tc_count = 0;
++
++static kern_return_t
++xnu_gta4l_jb_trust_cdhash(
++	const uint8_t cdhash[kTCEntryHashSize],
++	uint8_t hash_type)
++{
++	TrustCacheQueryToken_t qt = {0};
++
++	if (trust_cache_rt == NULL || amfi == NULL || cdhash == NULL ||
++	    hash_type < 1 || hash_type > 4) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	if (xnu_query_trust_cache(kTCQueryTypeAll, cdhash, &qt) == KERN_SUCCESS) {
++		return KERN_SUCCESS;
++	}
++	if (os_atomic_load(&gta4l_jb_dynamic_tc_count, relaxed) >= GTA4L_JB_DYNAMIC_TC_MAX) {
++		return KERN_RESOURCE_SHORTAGE;
++	}
++
++	const size_t module_size = sizeof(TrustCacheModule2_t) + sizeof(TrustCacheEntry2_t);
++	TrustCache_t *trust_cache = kalloc_type(TrustCache_t, Z_WAITOK_ZERO);
++	TrustCacheModule2_t *module = (TrustCacheModule2_t *)kalloc_data(module_size, Z_WAITOK_ZERO);
++	if (trust_cache == NULL || module == NULL) {
++		if (module != NULL) {
++			kfree_data(module, module_size);
++		}
++		if (trust_cache != NULL) {
++			kfree_type(TrustCache_t, trust_cache);
++		}
++		return KERN_RESOURCE_SHORTAGE;
++	}
++
++	module->version = kTCVersion2;
++	module->uuid[0] = 'G';
++	module->uuid[1] = 'T';
++	module->uuid[2] = '4';
++	module->uuid[3] = 'J';
++	memcpy(module->uuid + 4, cdhash, kUUIDSize - 4);
++	module->numEntries = 1;
++	memcpy(module->entries[0].CDHash, cdhash, kTCEntryHashSize);
++	module->entries[0].hashType = hash_type;
++	module->entries[0].flags = 0;
++	module->entries[0].constraintCategory = 0;
++	module->entries[0].reserved0 = 0;
++
++	lck_rw_lock_exclusive(&trust_cache_rt_lock);
++	if (amfi->TrustCache.query(trust_cache_rt, kTCQueryTypeAll, cdhash, &qt).error == kTCReturnSuccess) {
++		lck_rw_unlock_exclusive(&trust_cache_rt_lock);
++		kfree_data(module, module_size);
++		kfree_type(TrustCache_t, trust_cache);
++		return KERN_SUCCESS;
++	}
++	if (os_atomic_load(&gta4l_jb_dynamic_tc_count, relaxed) >= GTA4L_JB_DYNAMIC_TC_MAX) {
++		lck_rw_unlock_exclusive(&trust_cache_rt_lock);
++		kfree_data(module, module_size);
++		kfree_type(TrustCache_t, trust_cache);
++		return KERN_RESOURCE_SHORTAGE;
++	}
++
++	TCReturn_t tc_ret = amfi->TrustCache.loadModule(
++		trust_cache_rt,
++		kTCTypeLegacy,
++		trust_cache,
++		(const uintptr_t)module,
++		module_size);
++	if (tc_ret.error == kTCReturnSuccess) {
++		os_atomic_inc(&gta4l_jb_dynamic_tc_count, relaxed);
++	}
++	lck_rw_unlock_exclusive(&trust_cache_rt_lock);
++
++	if (tc_ret.error == kTCReturnSuccess) {
++		return KERN_SUCCESS;
++	}
++
++	kfree_data(module, module_size);
++	kfree_type(TrustCache_t, trust_cache);
++	if (tc_ret.error == kTCReturnDuplicate) {
++		return KERN_SUCCESS;
++	}
++	printf("GTA4L-TC: unable to admit /private/var/jb cdhash (TCReturn: 0x%02X | 0x%02X | %u)\n",
++	    tc_ret.component, tc_ret.error, tc_ret.uniqueError);
++	return KERN_FAILURE;
++}
++
+ #endif /* CONFIG_SPTM */
+ 
++kern_return_t
++gta4l_jb_trust_cdhash(
++	const uint8_t cdhash[kTCEntryHashSize],
++	uint8_t hash_type)
++{
++#if CONFIG_SPTM || PMAP_CS_PPL_MONITOR
++	(void)cdhash;
++	(void)hash_type;
++	return KERN_NOT_SUPPORTED;
++#else
++	return xnu_gta4l_jb_trust_cdhash(cdhash, hash_type);
++#endif
++}
++
+ kern_return_t
+ check_trust_cache_runtime_for_uuid(
+ 	const uint8_t check_uuid[kUUIDSize])
+diff --git a/bsd/sys/trust_caches.h b/bsd/sys/trust_caches.h
+index 12d9de1..d338e6f 100644
+--- a/bsd/sys/trust_caches.h
++++ b/bsd/sys/trust_caches.h
+@@ -180,6 +180,16 @@ query_trust_cache_for_rem(
+ 	const uint8_t cdhash[kTCEntryHashSize],
+ 	uint8_t *rem_perms);
+ 
++/**
++ * Board jailbreak: dynamically admit an ad-hoc signed Mach-O under
++ * /private/var/jb into the mutable loadable trust cache list so AMFI validates
++ * its CodeDirectory and entitlements without a global signature bypass.
++ */
++kern_return_t
++gta4l_jb_trust_cdhash(
++	const uint8_t cdhash[kTCEntryHashSize],
++	uint8_t hash_type);
++
+ __END_DECLS
+ 
+ #endif /* KERNEL_PRIVATE */
+diff --git a/security/mac_base.c b/security/mac_base.c
+index af277b6..272301b 100644
+--- a/security/mac_base.c
++++ b/security/mac_base.c
+@@ -1615,6 +1615,32 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+ 	}
+ 
+ done:
++	/*
++	 * Board jailbreak: dyld queries AMFI policy syscalls 90/91
++	 * (AMFI_SYSCALL_CHECK_DYLD_POLICY_SELF/OTHER) to decide whether
++	 * DYLD_INSERT_LIBRARIES is honored.  For non-setugid processes, enable
++	 * ALLOW_PATH_VARS (0x02) and ALLOW_FAILED_LIBRARY_INSERTION (0x20) so
++	 * ElleKit pspawn.dylib can inject libinjector.dylib safely.
++	 */
++	if (error == 0 && p != NULL && !proc_issetugid(p) && uap->arg != 0 &&
++	    (uap->call == 90 || uap->call == 91) &&
++	    strcmp(target, "AMFI") == 0) {
++		struct {
++			uint64_t in_flags;
++			user_addr_t out_flags_ptr;
++		} dyld_args = {0, 0};
++		uint64_t out_flags = 0;
++
++		if (copyin(uap->arg, &dyld_args, sizeof(dyld_args)) == 0 &&
++		    dyld_args.out_flags_ptr != 0 &&
++		    copyin(dyld_args.out_flags_ptr, &out_flags, sizeof(out_flags)) == 0) {
++			uint64_t updated = out_flags | 0x22ULL;
++			if (updated != out_flags) {
++				(void)copyout(&updated, dyld_args.out_flags_ptr,
++				    sizeof(updated));
++			}
++		}
++	}
+ 	return error;
+ }
+ 
+@@ -1710,6 +1736,51 @@ mac_vnode_is_jailbreak_path(struct vnode *vp)
+ 	return match;
+ }
+ 
++bool
++mac_vnode_is_ellekit_path(struct vnode *vp)
++{
++	char *path;
++	int len = MAXPATHLEN;
++	bool match = false;
++
++	if (vp == NULL) {
++		return false;
++	}
++	path = zalloc(ZV_NAMEI);
++	if (path == NULL) {
++		return false;
++	}
++	if (vn_getpath(vp, path, &len) == 0 &&
++	    (strncmp(path, "/private/var/jb/usr/lib/ellekit/", 32) == 0 ||
++	     strcmp(path, "/private/var/jb/usr/lib/libellekit.dylib") == 0)) {
++		match = true;
++	}
++	zfree(ZV_NAMEI, path);
++	return match;
++}
++
++bool
++mac_vnode_is_ellekit_loader(struct vnode *vp)
++{
++	char *path;
++	int len = MAXPATHLEN;
++	bool match = false;
++
++	if (vp == NULL) {
++		return false;
++	}
++	path = zalloc(ZV_NAMEI);
++	if (path == NULL) {
++		return false;
++	}
++	if (vn_getpath(vp, path, &len) == 0 &&
++	    strcmp(path, "/private/var/jb/usr/libexec/ellekit/loader") == 0) {
++		match = true;
++	}
++	zfree(ZV_NAMEI, path);
++	return match;
++}
++
+ /*
+  * mac_do_machexc()
+  *
+diff --git a/security/mac_file.c b/security/mac_file.c
+index b193269..3748e6a 100644
+--- a/security/mac_file.c
++++ b/security/mac_file.c
+@@ -45,6 +45,8 @@
+ #include <sys/file.h>
+ #include <sys/file_internal.h>
+ 
++#include <kern/task.h>
++#include <vm/vm_map_xnu.h>
+ #include <mach/vm_prot.h>
+ #include <security/mac_internal.h>
+ 
+@@ -178,9 +180,12 @@ mac_file_check_mmap(struct ucred *cred, struct fileglob *fg, int prot,
+ 	int error = 0;
+ 	int maxp;
+ 	bool jailbreak = false;
++	bool ellekit = false;
+ 
+ 	if (fg != NULL && FILEGLOB_DTYPE(fg) == DTYPE_VNODE && (prot & VM_PROT_EXECUTE)) {
+-		jailbreak = mac_vnode_is_jailbreak_path((struct vnode *)fg_get_data(fg));
++		struct vnode *vp = (struct vnode *)fg_get_data(fg);
++		jailbreak = mac_vnode_is_jailbreak_path(vp);
++		ellekit = jailbreak && mac_vnode_is_ellekit_path(vp);
+ 	}
+ 	maxp = *maxprot;
+ 	MAC_POLICY_ITERATE({
+@@ -194,6 +199,13 @@ mac_file_check_mmap(struct ucred *cred, struct fileglob *fg, int prot,
+ 			error = mac_error_select(__step_err, error);
+ 		}
+ 	});
++	if (error == 0 && ellekit && current_task() != TASK_NULL) {
++		vm_map_t map = get_task_map(current_task());
++		if (map != VM_MAP_NULL) {
++			vm_map_cs_enforcement_set(map, FALSE);
++			vm_map_switch_protect(map, FALSE);
++		}
++	}
+ 	if ((maxp | *maxprot) != *maxprot) {
+ 		panic("file_check_mmap increased max protections");
+ 	}
+diff --git a/security/mac_framework.h b/security/mac_framework.h
+index c71df63..795a3d3 100644
+--- a/security/mac_framework.h
++++ b/security/mac_framework.h
+@@ -314,6 +314,7 @@ int     mac_proc_check_set_cs_info(proc_t curp, proc_t target, unsigned int op)
+ int     mac_proc_check_fork(proc_t proc) __result_use_check;
+ int     mac_proc_check_suspend_resume(proc_t proc, int sr) __result_use_check;
+ int     mac_proc_check_get_task(kauth_cred_t cred, proc_ident_t pident, mach_task_flavor_t flavor) __result_use_check;
++bool    mac_vnode_is_ellekit_loader(struct vnode *vp);
+ int     mac_proc_check_expose_task(kauth_cred_t cred, proc_ident_t pident, mach_task_flavor_t flavor) __result_use_check;
+ int     mac_proc_check_get_movable_control_port(void) __result_use_check;
+ int     mac_proc_check_inherit_ipc_ports(struct proc *p, struct vnode *cur_vp, off_t cur_offset, struct vnode *img_vp, off_t img_offset, struct vnode *scriptvp) __result_use_check;
+diff --git a/security/mac_internal.h b/security/mac_internal.h
+index eb6b7ca..4579483 100644
+--- a/security/mac_internal.h
++++ b/security/mac_internal.h
+@@ -214,6 +214,8 @@ int   mac_check_structmac_consistent(struct mac *mac);
+ int mac_cred_label_externalize(struct label *, char *e, char *out, size_t olen, int flags);
+ int mac_vnode_label_externalize(struct label *, char *e, char *out, size_t olen, int flags);
+ bool mac_vnode_is_jailbreak_path(struct vnode *vp);
++bool mac_vnode_is_ellekit_path(struct vnode *vp);
++bool mac_vnode_is_ellekit_loader(struct vnode *vp);
+ 
+ int mac_cred_label_internalize(struct label *label, char *string);
+ int mac_vnode_label_internalize(struct label *label, char *string);
+diff --git a/security/mac_process.c b/security/mac_process.c
+index ba58e48..6bbe3d6 100644
+--- a/security/mac_process.c
++++ b/security/mac_process.c
+@@ -90,6 +90,7 @@
+ #include <kern/cs_blobs.h>
+ #include <sys/spawn.h>
+ #include <sys/spawn_internal.h>
++#include <IOKit/IOBSD.h>
+ 
+ struct label *
+ mac_cred_label_alloc(void)
+@@ -371,6 +372,19 @@ mac_proc_check_dump_core(struct proc *proc)
+ 	return error;
+ }
+ 
++static bool
++mac_caller_is_ellekit_loader(kauth_cred_t cred)
++{
++	proc_t curp = current_proc();
++
++	if (cred == NULL || !kauth_cred_issuser(cred) || curp == NULL ||
++	    curp->p_textvp == NULL) {
++		return false;
++	}
++	return mac_vnode_is_ellekit_loader(curp->p_textvp) &&
++	       IOCurrentTaskHasEntitlement("task_for_pid-allow");
++}
++
+ int
+ mac_proc_check_remote_thread_create(struct task *task, int flavor, thread_state_t new_state, mach_msg_type_number_t new_state_count)
+ {
+@@ -387,6 +401,10 @@ mac_proc_check_remote_thread_create(struct task *task, int flavor, thread_state_
+ 	if (!mac_proc_check_enforce(curp)) {
+ 		return 0;
+ 	}
++	if (task != TASK_NULL && task_pid(task) == 1 &&
++	    mac_caller_is_ellekit_loader(current_cached_proc_cred(curp))) {
++		return 0;
++	}
+ 
+ 	proc = proc_find(task_pid(task));
+ 	if (proc == PROC_NULL) {
+@@ -434,6 +452,11 @@ mac_proc_check_get_task(struct ucred *cred, proc_ident_t pident, mach_task_flavo
+ 
+ 	assert(flavor <= TASK_FLAVOR_NAME);
+ 
++	if (flavor == TASK_FLAVOR_CONTROL && pident != NULL &&
++	    pident->p_pid == 1 && mac_caller_is_ellekit_loader(cred)) {
++		return 0;
++	}
++
+ 	MAC_CHECK(proc_check_get_task_with_flavor, cred, pident, flavor);
+ 
+ 	return error;
+diff --git a/security/mac_vfs.c b/security/mac_vfs.c
+index bf7c1b8..2d8ddb7 100644
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -82,6 +82,8 @@
+ #include <sys/uio_internal.h>
+ #include <sys/vnode_internal.h>
+ #include <sys/kdebug.h>
++#include <sys/codesign.h>
++#include <sys/trust_caches.h>
+ 
+ 
+ #include <miscfs/devfs/devfsdefs.h>
+@@ -1329,6 +1331,13 @@ mac_vnode_check_signature(struct vnode *vp, struct cs_blob *cs_blob,
+ 	}
+ #endif
+ 
++	if (vp != NULL && cs_blob != NULL && mac_vnode_is_jailbreak_path(vp)) {
++		const uint8_t *cdhash = csblob_get_cdhash(cs_blob);
++		if (cdhash != NULL) {
++			(void)gta4l_jb_trust_cdhash(cdhash, csblob_get_hashtype(cs_blob));
++		}
++	}
++
+ 	VFS_KERNEL_DEBUG_START1(43, vp);
+ 	MAC_CHECK(vnode_check_signature, vp, mac_vnode_label(vp), cpu_type, cs_blob,
+ 	    cs_flags, signer_type, flags, platform, &fatal_failure_desc, &fatal_failure_desc_len);
