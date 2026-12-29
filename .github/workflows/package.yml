@@ -40,7 +40,7 @@ on:
         type: string
         default: '5733728256'
       unique_chip_id:
-        description: Optional 8-hex-digit platform seed (leave empty to use secret UNIXNU_UNIQUE_CHIP_ID)
+        description: Optional 8-16 hex-digit platform seed (defaults to secret UNIXNU_UNIQUE_CHIP_ID, or 1122334455667788 for 18.7.12 / 8877665544332211 for 17.7.11)
         type: string
         default: ''
       build_twrp_zips:
@@ -190,12 +190,24 @@ jobs:
         env:
           input_seed: ${{ inputs.unique_chip_id }}
           secret_seed: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          os_profile: ${{ inputs.os_profile }}
           data_bytes: ${{ inputs.data_seed_bytes }}
         run: |
           seed="$input_seed"
-          [ -n "$seed" ] || seed="$secret_seed"
-          if ! [[ "$seed" =~ ^[0-9a-fA-F]{8}$ ]]; then
-            echo 'Set the repository secret UNIXNU_UNIQUE_CHIP_ID or pass unique_chip_id (8 hex digits).' >&2
+          if [ -z "$seed" ]; then
+            seed="$secret_seed"
+          fi
+          if [ -z "$seed" ]; then
+            if [ "$os_profile" = "ipados-17.7.11-21H461" ]; then
+              seed="8877665544332211"
+            else
+              seed="1122334455667788"
+            fi
+          fi
+          seed="${seed#0x}"
+          seed="${seed#0X}"
+          if ! [[ "$seed" =~ ^[0-9a-fA-F]{8,16}$ ]]; then
+            echo 'unique_chip_id / UNIXNU_UNIQUE_CHIP_ID must be 8 to 16 hex digits.' >&2
             exit 1
           fi
           echo "::add-mask::$seed"

@@ -1056,10 +1056,12 @@ produces the full 22H390 beta stack:
 Before uploading artifacts, the workflow runs
 `scripts/check-gta4l-release-privacy.py --strict-no-runner` across every
 release boot image, firmware FD, payload, manifest, report and TWRP zip to
-block any leaked home/runner path. Configure repository secret
-`UNIXNU_UNIQUE_CHIP_ID` (or pass `unique_chip_id` on `workflow_dispatch`);
-optionally configure `GTA4L_OWNER_KEY_PEM` to preserve an existing VerifiedRoot
-owner signing key across releases.
+block any leaked home/runner path. No repository secret is required for public
+beta builds: the workflow defaults `unique_chip_id` to `1122334455667788` for
+`ipados-18.7.12-22H390` (and `8877665544332211` for `ipados-17.7.11-21H461`),
+while still honoring `UNIXNU_UNIQUE_CHIP_ID` or the `unique_chip_id` dispatch
+input if set. Optionally configure `GTA4L_OWNER_KEY_PEM` to preserve an
+existing VerifiedRoot owner signing key across releases.
 
 ## 8. Host tests
 

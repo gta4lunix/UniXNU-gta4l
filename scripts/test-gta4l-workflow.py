@@ -167,7 +167,9 @@ class WorkflowTests(unittest.TestCase):
     def test_seed_is_validated_and_masked_without_being_echoed(self):
         seed = self.step('Validate the platform seed and inputs')
         self.assertEqual(seed['env']['secret_seed'], '${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}')
-        self.assertIn('^[0-9a-fA-F]{8}$', seed['run'])
+        self.assertIn('1122334455667788', seed['run'])
+        self.assertIn('8877665544332211', seed['run'])
+        self.assertIn('^[0-9a-fA-F]{8,16}$', seed['run'])
         self.assertIn('::add-mask::$seed', seed['run'])
         self.assertNotIn('echo "$seed"', seed['run'])
         self.assertNotIn('echo $seed', seed['run'])
