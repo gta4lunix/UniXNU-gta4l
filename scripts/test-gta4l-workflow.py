@@ -99,7 +99,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(inputs['os_profile']['options'], [PROFILE_18, PROFILE_17])
         self.assertTrue(inputs['build_twrp_zips']['default'])
         self.assertTrue(inputs['upload_userdata_zip']['default'])
-        self.assertEqual(self.data['permissions'], {'contents': 'read'})
+        self.assertEqual(self.data['permissions'], {'contents': 'read', 'actions': 'read'})
         self.assertEqual(self.data['concurrency'], {
             'group': 'package-${{ github.ref }}', 'cancel-in-progress': False})
 

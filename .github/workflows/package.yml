@@ -58,9 +58,14 @@ on:
         description: Upload the large (~5 GiB) first-boot + userdata TWRP zip artifact
         type: boolean
         default: true
+      reuse_seed_run_id:
+        description: Optional previous workflow run ID to reuse its exact Data seed (.dbr + UUID) so existing testers only need second-boot
+        type: string
+        default: ''
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: package-${{ github.ref }}
@@ -258,6 +263,8 @@ jobs:
         env:
           OWNER_KEY_PEM: ${{ secrets.GTA4L_OWNER_KEY_PEM }}
           DATA_SEED_BYTES: ${{ inputs.data_seed_bytes }}
+          REUSE_SEED_RUN_ID: ${{ inputs.reuse_seed_run_id }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           DEV="$CI_ROOT/UniXNU-gta4l"
@@ -326,16 +333,47 @@ jobs:
           cd "$UX"
           ./unixnu build userdata --os ipados-18.7.12-22H390 -D "$DEV"
 
-          # Build clean 22H390 APFS Data seed and bind its UUID into gta4l_18_defconfig.
-          OS_DMG="$UX/out/ipsw/22H390/094-32804-046.dmg"
-          test -f "$OS_DMG"
+          # Build clean 22H390 APFS Data seed (or reuse an exact pinned seed from a
+          # previous CI run so existing testers keep their SHNGDATA with no first boot)
+          # and bind its UUID into gta4l_18_defconfig.
           cd "$DEV"
-          python3 -B scripts/build-gta4l-data-seed-18.py \
-            --os-dmg "$OS_DMG" \
-            --output out/gta4l/seed-22H390/data-22H390-max.dbr \
-            --unixnu "$UX" --bytes "$DATA_SEED_BYTES" \
-            --report out/gta4l/seed-22H390/seed-info.json \
-            --update-defconfig configs/gta4l_18_defconfig
+          if [ -n "$REUSE_SEED_RUN_ID" ]; then
+            echo "Reusing Data seed from CI run $REUSE_SEED_RUN_ID"
+            SEED_DL="$CI_ROOT/reused-seed"
+            rm -rf "$SEED_DL" out/gta4l/seed-22H390
+            mkdir -p "$SEED_DL" out/gta4l/seed-22H390
+            gh run download "$REUSE_SEED_RUN_ID" -R "${{ github.repository }}" \
+              -p 'gta4l-ipados18-data-seed-*' -D "$SEED_DL"
+            SEED_SRC="$(find "$SEED_DL" -name 'data-22H390-max.dbr' -print -quit)"
+            test -f "$SEED_SRC"
+            SEED_DIR="$(dirname "$SEED_SRC")"
+            (cd "$SEED_DIR" && shasum -a 256 -c SHA256SUMS.txt)
+            cp "$SEED_DIR/data-22H390-max.dbr" "$SEED_DIR/seed-info.json" out/gta4l/seed-22H390/
+            python3 - out/gta4l/seed-22H390/seed-info.json configs/gta4l_18_defconfig <<'PY'
+          import json, re, sys
+          from pathlib import Path
+          info = json.loads(Path(sys.argv[1]).read_text())
+          vol_uuid = info['volume_uuid']
+          defcfg = Path(sys.argv[2])
+          text = defcfg.read_text()
+          new_text, n = re.subn(
+              r'^CONFIG_XNU_OWNER_DATA_VOLUME_UUID=.*$',
+              f'CONFIG_XNU_OWNER_DATA_VOLUME_UUID="{vol_uuid}"',
+              text, count=1, flags=re.M)
+          assert n == 1, 'CONFIG_XNU_OWNER_DATA_VOLUME_UUID not found in defconfig'
+          defcfg.write_text(new_text)
+          print(f'Bound reused Data seed UUID {vol_uuid} (dbr sha256={info["dbr_sha256"]})')
+          PY
+          else
+            OS_DMG="$UX/out/ipsw/22H390/094-32804-046.dmg"
+            test -f "$OS_DMG"
+            python3 -B scripts/build-gta4l-data-seed-18.py \
+              --os-dmg "$OS_DMG" \
+              --output out/gta4l/seed-22H390/data-22H390-max.dbr \
+              --unixnu "$UX" --bytes "$DATA_SEED_BYTES" \
+              --report out/gta4l/seed-22H390/seed-info.json \
+              --update-defconfig configs/gta4l_18_defconfig
+          fi
           cd "$UX"
           ./unixnu defconfig gta4l_18_defconfig --os ipados-18.7.12-22H390 -D "$DEV"
           df -h
