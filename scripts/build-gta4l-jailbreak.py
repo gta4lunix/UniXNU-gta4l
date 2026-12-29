@@ -58,7 +58,23 @@ PINS = {
         'size': 2630205,
         'sha256': 'b6aa4018e7ef3df9ee3fee5889d162649719109521c5a2136ca98a81fccdf52a',
     },
+    'libkrw0_tfp0': {
+        'url': 'https://apt.procurs.us/pool/main/iphoneos-arm64-rootless/1900/libkrw/libkrw0-tfp0_1.1.1-2_iphoneos-arm64.deb',
+        'file': 'libkrw0-tfp0_1.1.1-2_iphoneos-arm64.deb',
+        'size': 3924,
+        'sha256': 'be27d936f73ee220160058cac7f7360988232da1053979ffaa7651a14f15ec80',
+    },
 }
+# Procursus prep_bootstrap.sh runs /var/jb/usr/libexec/firmware, which
+# installs these virtual packages into dpkg status.  The builder skips
+# prep_bootstrap.sh, so emit the same entries on the host.
+VIRTUAL_PACKAGES = (
+    ('firmware', '18.7.12', 'almost impressive Apple frameworks'),
+    ('cy+os.ios', '18.7.12', 'virtual operating system dependency'),
+    ('cy+cpu.arm64', '0', 'virtual CPU dependency'),
+    ('cy+model.ipad', '7.11', 'virtual model dependency'),
+    ('cy+kernel.darwin', '24.6.0', 'virtual kernel dependency'),
+)
 BASE_TRUST_SHA256 = 'f88df9c3b2fe529b49097a143ca53969a2de188ffbce6f3e6688693bbd740b74'
 MAX_ENTRIES = 8192
 MAX_NAME = 223
@@ -417,6 +433,94 @@ def parse_deb(data, label):
             key, value = line.split(':', 1)
             fields[key.strip()] = value.strip()
     return fields, control, data_tar
+
+
+def append_status_package(entries, package_names, control):
+    status_name = 'jb/Library/dpkg/status'
+    if status_name not in entries:
+        raise JailbreakError('bootstrap lacks dpkg status')
+    prefixes = {'Package: ' + package + '\n' for package in package_names}
+    stanzas = control.rstrip('\n') + '\n'
+    old_text = entries[status_name]['data'].decode('utf-8', 'replace')
+    blocks = [b for b in old_text.split('\n\n')
+              if b.strip() and not any(b.startswith(p) for p in prefixes)]
+    text = '\n\n'.join(blocks).rstrip('\n') + '\n\n' + stanzas
+    entries[status_name]['data'] = text.encode()
+    entries[status_name]['size'] = len(entries[status_name]['data'])
+    entries[status_name]['packed'] = None
+
+
+def add_virtual_packages(entries):
+    stanzas = []
+    for package, version, description in VIRTUAL_PACKAGES:
+        stanzas.append(
+            f'Package: {package}\n'
+            'Essential: yes\n'
+            'Status: install ok installed\n'
+            'Priority: required\n'
+            'Section: System\n'
+            'Installed-Size: 0\n'
+            'Architecture: all\n'
+            f'Version: {version}\n'
+            f'Description: {description}\n'
+            'Maintainer: Procursus Team\n'
+            'Tag: role::cydia\n')
+        add_entry(entries, f'jb/Library/dpkg/info/{package}.list', TYPE_FILE,
+                  0o644, b'.\n')
+    append_status_package(entries, [name for name, _, _ in VIRTUAL_PACKAGES],
+                          '\n\n'.join(stanzas))
+
+
+def collect_deb_package(entries, machos, deb_path, expected):
+    fields, control, data_tar = parse_deb(deb_path.read_bytes(), expected['label'])
+    if (fields.get('Package'), fields.get('Version'), fields.get('Architecture')) != expected['control']:
+        raise JailbreakError('unexpected %s control metadata: %r' % (
+            expected['label'], fields))
+    package = fields['Package']
+    package_paths = ['/.']
+    md5s = []
+    for item in data_tar:
+        name = item.name
+        if name.startswith('./'):
+            name = name[2:]
+        name = name.rstrip('/')
+        if name in ('', '.', 'var', 'var/jb'):
+            continue
+        if not name.startswith('var/jb/'):
+            raise JailbreakError('unexpected %s archive entry: %s' % (
+                expected['label'], item.name))
+        relative = name[len('var/jb/'):]
+        addon_name = 'jb/' + relative
+        mode = item.mode & 0o7777
+        if item.isdir():
+            if addon_name not in entries:
+                add_entry(entries, addon_name, TYPE_DIR, mode)
+            package_paths.append('/var/jb/' + relative)
+        elif item.issym():
+            add_entry(entries, addon_name, TYPE_SYMLINK, 0o777,
+                      item.linkname.encode())
+            package_paths.append('/var/jb/' + relative)
+        elif item.isfile():
+            body = data_tar.extractfile(item).read()
+            add_entry(entries, addon_name, TYPE_FILE, mode, body)
+            cd = macho_cdhash(body, addon_name)
+            if cd:
+                machos[addon_name] = cd
+            package_paths.append('/var/jb/' + relative)
+            md5s.append(f'{hashlib.md5(body).hexdigest()}  var/jb/{relative}')
+        else:
+            raise JailbreakError('unsupported %s entry: %s' % (
+                expected['label'], item.name))
+    info_dir = 'jb/Library/dpkg/info'
+    add_entry(entries, info_dir + '/' + package + '.list', TYPE_FILE, 0o644,
+              ('\n'.join(package_paths) + '\n').encode())
+    add_entry(entries, info_dir + '/' + package + '.md5sums', TYPE_FILE, 0o644,
+              ('\n'.join(md5s) + '\n').encode())
+    lines = control.rstrip('\n').split('\n')
+    lines.insert(1, 'Status: install ok installed')
+    append_status_package(entries, [package], '\n'.join(lines))
+    return {'package': package, 'version': fields['Version'],
+            'files': len(package_paths)}
 
 
 def collect_sileo(entries, machos, deb_path):
@@ -853,10 +957,16 @@ def build(args):
     sileo = verify_input('sileo', args.sileo_deb)
     troll = verify_input('trollstorelite', args.trollstorelite_deb)
     ldid = verify_input('ldid', args.ldid)
+    verify_input('libkrw0_tfp0', args.libkrw0_tfp0_deb)
     entries = {}
     machos = {}
     add_entry(entries, 'jb', TYPE_DIR, 0o755)
     trimmed = collect_bootstrap(bootstrap, entries, machos)
+    add_virtual_packages(entries)
+    krw_info = collect_deb_package(entries, machos, args.libkrw0_tfp0_deb, {
+        'label': 'libkrw0-tfp0',
+        'control': ('libkrw0-tfp0', '1.1.1-2', 'iphoneos-arm64'),
+    })
     # Sileo identifies the Procursus rootless bootstrap through a jailbreak marker; without it it
     # falls back to rootful paths (/bin/mkdir etc., absent on iOS 18) and cannot create sileolists.
     add_entry(entries, 'jb/.installed_dopamine', TYPE_FILE, 0o644, b'')
@@ -901,6 +1011,8 @@ def build(args):
         'trimmed_entries': trimmed,
         'sileo': sileo_info,
         'trollstorelite': troll_info,
+        'libkrw0_tfp0': krw_info,
+        'virtual_packages': [name for name, _, _ in VIRTUAL_PACKAGES],
         'extra_addons': extras,
         'machos': len(machos),
         'added_cdhashes': new_hashes,
@@ -926,6 +1038,18 @@ def self_test():
     assert len(parsed) == len(entries)
     assert any(p['type'] == TYPE_SYMLINK and p['name'] == 'jb/usr/bin/sh' for p in parsed)
     assert any(p['mode'] == 0o4755 and p['name'] == 'jb/usr/bin/su' for p in parsed)
+    # Virtual packages from prep_bootstrap's firmware helper must land in dpkg status.
+    status_entries = {}
+    add_entry(status_entries, 'jb', TYPE_DIR, 0o755)
+    add_entry(status_entries, 'jb/Library', TYPE_DIR, 0o755)
+    add_entry(status_entries, 'jb/Library/dpkg', TYPE_DIR, 0o755)
+    add_entry(status_entries, 'jb/Library/dpkg/info', TYPE_DIR, 0o755)
+    add_entry(status_entries, 'jb/Library/dpkg/status', TYPE_FILE, 0o644,
+              b'Package: dummy\nVersion: 1\nStatus: install ok installed\n', keep=True)
+    add_virtual_packages(status_entries)
+    status = status_entries['jb/Library/dpkg/status']['data'].decode()
+    assert 'Package: firmware\n' in status and 'Version: 18.7.12\n' in status
+    assert 'Package: cy+cpu.arm64\n' in status and 'Package: dummy\n' in status
     # Synthetic ad-hoc signed Mach-O: the page patch must update the
     # CodeDirectory page hash so macho_cdhash returns a new digest.
     page = bytearray(4096)
@@ -957,6 +1081,7 @@ def main():
     parser.add_argument('--bootstrap', type=Path, default=INPUTS / PINS['bootstrap']['file'])
     parser.add_argument('--sileo-deb', type=Path, default=ROOT / 'out/gta4l/apps-18/inputs' / PINS['sileo']['file'])
     parser.add_argument('--trollstorelite-deb', type=Path, default=INPUTS / PINS['trollstorelite']['file'])
+    parser.add_argument('--libkrw0-tfp0-deb', type=Path, default=INPUTS / PINS['libkrw0_tfp0']['file'])
     parser.add_argument('--ldid', type=Path, default=INPUTS / PINS['ldid']['file'])
     parser.add_argument('--base-trust', type=Path,
                         default=ROOT / 'out/gta4l/original-static-system-trust-22H390/original-static-system.bundle')

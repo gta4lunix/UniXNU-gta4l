@@ -52,6 +52,10 @@ def main():
             'patch_macho_page', 'signature_cdhash', 'TROLLSTORE_PATCH_OFFSET = 0x4580',
             'jb/.installed_dopamine', 'add_pwd_mkdb_job', 'pwd_mkdb',
             'org.unixnu.gta4l-pwd-mkdb', 'sign_launchd_plist',
+            'libkrw0-tfp0_1.1.1-2_iphoneos-arm64.deb',
+            'be27d936f73ee220160058cac7f7360988232da1053979ffaa7651a14f15ec80',
+            'VIRTUAL_PACKAGES', 'add_virtual_packages', 'collect_deb_package',
+            'libkrw0_tfp0',
             "bytes.fromhex('1f2003d5')"):
         assert needle in builder, needle
     patch = PATCH.read_text()
