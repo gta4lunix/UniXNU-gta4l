@@ -500,26 +500,30 @@ jobs:
           mkdir -p "$STAGE"
 
           cd "$UX"
-          # 1. First boot image (gta4l-data-persist=2: initializes blank Data store).
+          # 1. First boot image (gta4l-data-persist=2: initializes blank Data store,
+          #    gta4l-log=1: keep eMMC boot log ring enabled for beta debugging).
           ./unixnu build payload --os ipados-18.7.12-22H390 -D "$DEV" \
             --uefi "$UEFI" \
             --kernel "$OUT/kernel/kernel.amfi.macho" \
             --data-ramdisk "$DEV/out/gta4l/seed-22H390/data-22H390-max.dbr" \
             --gpu-addon "$DEV/out/gta4l/jb-18/jb.addon" \
             --owner-trust-cache "$DEV/out/gta4l/jb-18/jb-trust.bundle" \
+            --kernel-arg gta4l-log=1 \
             --kernel-arg gta4l-data-persist=2
           cp "$OUT/payload/payload.img" "$STAGE/payload-first.img"
           cp "$OUT/payload/payload.json" "$STAGE/payload-first.json"
           ./unixnu bootimg --os ipados-18.7.12-22H390 --uefi "$UEFI" -D "$DEV" \
             --ramdisk "$STAGE/payload-first.img" -o "$STAGE/boot-first.img"
 
-          # 2. Second boot image (gta4l-data-persist=3: resumes persistent Data store).
+          # 2. Second boot image (gta4l-data-persist=3: resumes persistent Data store,
+          #    gta4l-log=1: keep eMMC boot log ring enabled for beta debugging).
           ./unixnu build payload --os ipados-18.7.12-22H390 -D "$DEV" \
             --uefi "$UEFI" \
             --kernel "$OUT/kernel/kernel.amfi.macho" \
             --data-ramdisk "$DEV/out/gta4l/seed-22H390/data-22H390-max.dbr" \
             --gpu-addon "$DEV/out/gta4l/jb-18/jb.addon" \
             --owner-trust-cache "$DEV/out/gta4l/jb-18/jb-trust.bundle" \
+            --kernel-arg gta4l-log=1 \
             --kernel-arg gta4l-data-persist=3
           cp "$OUT/payload/payload.img" "$STAGE/payload-second.img"
           cp "$OUT/payload/payload.json" "$STAGE/payload-second.json"
