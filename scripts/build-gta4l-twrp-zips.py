@@ -264,11 +264,12 @@ OUTFD="$2"
 ZIPFILE="$3"
 
 ui_print() {{
-  if [ -n "$OUTFD" ] && [ "$OUTFD" != "0" ]; then
-    printf 'ui_print %s\\nui_print\\n' "$1" >&"$OUTFD" 2>/dev/null || echo "$1"
-  else
-    echo "$1"
-  fi
+  # Android mksh only accepts a single digit in a descriptor duplication.
+  case "$OUTFD" in
+    ''|0|*[!0-9]*) echo "$1" ;;
+    1) printf 'ui_print %s\\nui_print\\n' "$1" ;;
+    *) printf 'ui_print %s\\nui_print\\n' "$1" >>"/proc/self/fd/$OUTFD" || echo "$1" ;;
+  esac
 }}
 
 abort() {{
@@ -336,6 +337,14 @@ block_size_bytes() {{
     return 0
   fi
   blockdev --getsize64 "$dev"
+}}
+
+userdata_blocks() {{
+  # Keep the byte count out of mksh's signed 32-bit arithmetic. Round down
+  # before printing and require the block count to fit signed 32 bits.
+  printf '%s\\n' "$1" | awk '
+    /^[0-9]+$/ && $1 / 4096 < 2147483648 {{ printf "%.0f", int($1 / 4096); next }}
+    {{ exit 1 }}'
 }}
 
 sha256_stdin() {{
@@ -424,7 +433,7 @@ BOOT_PART_BYTES="$(block_size_bytes "$BOOT_DEV")"
 USERDATA_PART_BYTES="$(block_size_bytes "$USERDATA_DEV")"
 [ "$BOOT_PART_BYTES" -ge "$BOOT_BYTES" ] || abort "BOOT partition ($BOOT_PART_BYTES B) smaller than boot image ($BOOT_BYTES B)."
 
-USABLE_4K=$((USERDATA_PART_BYTES / 4096))
+USABLE_4K="$(userdata_blocks "$USERDATA_PART_BYTES")" || abort "Invalid userdata partition size."
 NEEDED_4K=$((USERDATA_ROOT_4K + GUARD_BLOCKS + STORE_BLOCKS + RESERVE_BLOCKS))
 [ "$USABLE_4K" -ge "$NEEDED_4K" ] || abort "userdata partition ($USABLE_4K 4K blocks) is too small (needs $NEEDED_4K 4K blocks)."
 STORE_FIRST_4K=$((USABLE_4K - RESERVE_BLOCKS - STORE_BLOCKS))
@@ -566,7 +575,7 @@ magic="$(dd if="$USERDATA_DEV" bs=8 count=1 2>/dev/null || true)"
 [ "$magic" = "SHNGROOT" ] || abort "userdata does not carry SHNGROOT. Flash gta4l-ipados18-first-boot-and-userdata.zip first."
 ui_print "Verified SHNGROOT on userdata."
 
-USABLE_4K=$((USERDATA_PART_BYTES / 4096))
+USABLE_4K="$(userdata_blocks "$USERDATA_PART_BYTES")" || abort "Invalid userdata partition size."
 NEEDED_4K=$((USERDATA_ROOT_4K + GUARD_BLOCKS + STORE_BLOCKS + RESERVE_BLOCKS))
 [ "$USABLE_4K" -ge "$NEEDED_4K" ] || abort "userdata partition ($USABLE_4K 4K blocks) is too small."
 STORE_FIRST_4K=$((USABLE_4K - RESERVE_BLOCKS - STORE_BLOCKS))

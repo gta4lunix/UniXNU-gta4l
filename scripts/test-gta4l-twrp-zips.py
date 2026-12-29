@@ -11,6 +11,7 @@ garbage in the Data store area and all safety refusal cases).
 import hashlib
 import json
 import os
+import shutil
 import stat
 import struct
 import subprocess
@@ -134,6 +135,31 @@ class TwrpZipTests(unittest.TestCase):
         ], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
+    @unittest.skipUnless(Path('/proc/self/fd').exists(), 'Linux recovery descriptors')
+    def test_recovery_pipe_and_large_partition(self):
+        # Run generated preflight helpers with a real high-numbered UI pipe.
+        # Redirect stdout separately so a logging fallback cannot pass.
+        shell = shutil.which('mksh') or 'sh'
+        for zpath in (self.first_zip, self.second_zip):
+            script = self.extract_updater(zpath, 'updater.sh').read_text()
+            helper = script.split('\nVERSION_LABEL=', 1)[0]
+            self.assertIn('USABLE_4K="$(userdata_blocks "$USERDATA_PART_BYTES")"', script)
+            helper += '''
+ui_print "$(userdata_blocks 23484415488)"
+ui_print "$(userdata_blocks 23484411903)"
+if userdata_blocks invalid; then exit 1; fi
+'''
+            run = subprocess.run([
+                sys.executable, '-c',
+                'import os, sys; os.dup2(1, 52); os.dup2(2, 1); '
+                'os.execvp(sys.argv[1], sys.argv[1:])',
+                shell, '-c', helper, 'updater', '3', '52', str(zpath)
+            ], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(run.stderr, '')
+            self.assertEqual(run.stdout, 'ui_print 5733499\nui_print\n'
+                                         'ui_print 5733498\nui_print\n')
+
     def test_end_to_end_first_and_second_boot_flash(self):
         u1 = self.extract_updater(self.first_zip, 'update1.sh')
         u2 = self.extract_updater(self.second_zip, 'update2.sh')
@@ -142,9 +168,9 @@ class TwrpZipTests(unittest.TestCase):
 
         boot_dev = self.work / 'fake-boot.img'
         boot_dev.write_bytes(b'\xaa' * (16 * BLOCK))
-        # Sparse 1100 MiB fake userdata device with non-zero "Android garbage"
+        # Sparse 32 GB model userdata partition with non-zero "Android garbage"
         # written at the exact Data store header + record area offset.
-        ud_size = 1100 * (1 << 20)
+        ud_size = 23_484_415_488
         ud_dev = self.work / 'fake-userdata.img'
         with ud_dev.open('wb') as f:
             f.truncate(ud_size)
