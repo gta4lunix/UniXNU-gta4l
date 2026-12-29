@@ -21,6 +21,7 @@ UNIXNU = ROOT.parent / 'UniXNU'
 PACKAGE_BYTES = 100_663_296
 SCRIPT_SHA256 = 'f7b8e3ea043058b9c61d5b45c32b8e7669a85737c89d55d404957c3b43ec4aab'
 PROFILE = 'ipados-17.7.11-21H461'
+PROFILE_18 = 'ipados-18.7.12-22H390'
 XNU_REVISION = 'd8b80295118ef25ac3a784134bcf95cd8e88109f'
 KERNELCACHE_SHA256 = 'f18b4df865405f2a287b84977d7aca745e056d656d9fc9df1662970ce2969de7'
 COMPONENTS = ('ArmDTPlatform', 'ArmCpu', 'SoftwareAES', 'XnuPrelink', 'DarwinBoot')
@@ -79,7 +80,10 @@ def check_identity():
     package = board.get('package', {})
     need(package.get('unixnu') == '../UniXNU', 'package.unixnu')
     need(package.get('boot_partition_bytes') == PACKAGE_BYTES, 'package.boot_partition_bytes')
-    need(package.get('defconfig') == {PROFILE: 'gta4l_defconfig'}, 'package.defconfig mapping')
+    need(package.get('defconfig') == {
+        PROFILE: 'gta4l_defconfig',
+        PROFILE_18: 'gta4l_18_defconfig',
+    }, 'package.defconfig mapping')
     need(board.get('board', {}).get('os_profile') == PROFILE, 'board.os_profile')
 
     config = board.get('firmware', {}).get('config')
@@ -90,6 +94,7 @@ def check_identity():
 
     installed = sorted(path.name for path in (UNIXNU / 'profiles/os').iterdir() if path.is_dir())
     need(PROFILE in installed, f'{PROFILE} is not among the installed OS profiles {installed}')
+    need(PROFILE_18 in installed, f'{PROFILE_18} is not among the installed OS profiles {installed}')
 
     profile = tomllib.loads((UNIXNU / 'profiles/os' / PROFILE / 'profile.toml').read_text())
     need(profile['os']['name'] == PROFILE, 'profile os name')

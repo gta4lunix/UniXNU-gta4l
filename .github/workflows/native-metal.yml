@@ -13,7 +13,7 @@ name: native-metal
 # dispatch only works once this file is also on the default branch.
 on:
   push:
-    branches: [bringup/gpu]
+    branches: [bringup/gpu, 'release/**']
     paths:
       - patches/components/NativeMetal/**
       - patches/components/mesa/**

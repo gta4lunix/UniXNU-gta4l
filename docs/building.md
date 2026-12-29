@@ -1016,13 +1016,50 @@ No Data or preference write was made: the device was only read, and the
 reconstructed image stayed on the attached host. This confirms the uniform
 4/3 Zoom and the pixelation explanation above.
 
-`.github/workflows/package.yml` runs the same script on a `macos-26` runner,
-as described in UniXNU [packaging](https://unixnu.com/porting/packaging), and
-pins UniXNU `46dfb8c`. It has never been dispatched. The runner still lacks
-the private inputs (Data seed, trust cache, storage-ABI audit, staged board
-inputs), so expect it to stop at `build`; it has no upload step and publishes
-no artifacts. A Linux release run is now qualified on this host; the runner
-choice is not a requirement recorded here.
+### 7a. GitHub Actions beta release pipeline (`.github/workflows/package.yml`)
+
+`.github/workflows/package.yml` builds the iPadOS 18.7.12 (22H390) beta release
+from clean public checkouts on `macos-26` inside the neutral directory
+`/tmp/gta4l-ci` so no local user directory, hostname or runner workspace path
+appears in the firmware PE/PDB debug data, kernel, payloads, manifests or TWRP
+zips.
+
+The workflow pins `gta4lunix/UniXNU` (`e6176d38ad6b5d05decaba19cd2b764ef0876ee2`)
+and `gta4lunix/Mu-Silicium` (`4a6084d995c1f60f371ba621d592d864eb737b8a`),
+applies the tracked component patches under `patches/components/`
+(`DarwinBoot/gta4l-ngpuadd3.patch`, `UniXNU/gta4l-payload-ngpuadd3-mbr.patch`,
+`Mu-Silicium/gta4l-panel-args-dxe.patch`, `ArmCpu/gta4l-spi-route.patch`), and
+produces the full 22H390 beta stack:
+
+- **Seven Apple staged apps** (`AppStore`, `Camera`, `Files`, `MobileSafari`,
+  `MobileSMS`, `Photos`, `VoiceMemos`) via `gta4l-staged-apps.patch` and
+  `staged-apps=1`.
+- **NativeMetal Adreno 610 GPU bundle** (`scripts/build-gta4l-native-metal.py`)
+  and **Wi-Fi userspace `wpa_supplicant` 2.12** (`scripts/build-gta4l-wifi-supplicant.py`).
+- **Rootless jailbreak environment** (`scripts/build-gta4l-jailbreak.py --fetch`):
+  Procursus bootstrap 1900, Sileo 2.5.1, patched TrollStore Lite 2.1.1,
+  `ldid`, `libkrw0-tfp0`, ElleKit 1.2 and PreferenceLoader 2.2.8 merged into
+  an 80 MiB-fitting `NGPUADD3` addon (`jb.addon`) and trust bundle
+  (`jb-trust.bundle`).
+- **Clean 22H390 max-size APFS Data seed** (`scripts/build-gta4l-data-seed-18.py`,
+  5,733,728,256 B / 1,399,836 pages) with Skip-Setup, SpringBoard sleep-off
+  keys and persona/keybag directories.
+- **Two-pass 22H390 kernel** with QEMU TCG storage-ABI audit
+  (`scripts/audit-gta4l-storage-interface.py`) and AMFI CE stack patch
+  (`scripts/patch-amfi-ce-stack.py`).
+- **First-boot (`gta4l-data-persist=2`) and second-boot (`gta4l-data-persist=3`)
+  boot images** plus **flashable TWRP zip installers**
+  (`scripts/build-gta4l-twrp-zips.py`):
+  `gta4l-ipados18-first-boot-and-userdata.zip` and
+  `gta4l-ipados18-second-boot.zip` (see [flashing.md](flashing.md)).
+
+Before uploading artifacts, the workflow runs
+`scripts/check-gta4l-release-privacy.py --strict-no-runner` across every
+release boot image, firmware FD, payload, manifest, report and TWRP zip to
+block any leaked home/runner path. Configure repository secret
+`UNIXNU_UNIQUE_CHIP_ID` (or pass `unique_chip_id` on `workflow_dispatch`);
+optionally configure `GTA4L_OWNER_KEY_PEM` to preserve an existing VerifiedRoot
+owner signing key across releases.
 
 ## 8. Host tests
 
