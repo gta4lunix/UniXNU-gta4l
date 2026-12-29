@@ -26,6 +26,7 @@ import plistlib
 import struct
 import subprocess
 import tarfile
+import urllib.request
 import uuid
 import zlib
 from pathlib import Path
@@ -140,8 +141,40 @@ def pad8(data):
     return data + bytes(-len(data) % 8)
 
 
-def verify_input(name, path):
+def fetch_input(name, path):
     path = Path(path)
+    pin = PINS[name]
+    if path.is_file():
+        data = path.read_bytes()
+        if len(data) == pin['size'] and sha256(data) == pin['sha256']:
+            return data
+        raise JailbreakError(f'{name}: existing file SHA-256/size mismatch ({path})')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + '.partial')
+    request = urllib.request.Request(
+        pin['url'], headers={'User-Agent': 'UniXNU-gta4l-builder/1.0'})
+    try:
+        with urllib.request.urlopen(request, timeout=180) as response, tmp.open('wb') as out:
+            while True:
+                chunk = response.read(1 << 20)
+                if not chunk:
+                    break
+                out.write(chunk)
+        data = tmp.read_bytes()
+        if len(data) != pin['size'] or sha256(data) != pin['sha256']:
+            raise JailbreakError(
+                f'{name}: downloaded file SHA-256/size mismatch '
+                f'(got {len(data)} B {sha256(data)}, expected {pin["size"]} B {pin["sha256"]})')
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return data
+
+
+def verify_input(name, path, fetch=False):
+    path = Path(path)
+    if fetch:
+        return fetch_input(name, path)
     pin = PINS[name]
     data = path.read_bytes()
     if len(data) != pin['size'] or sha256(data) != pin['sha256']:
@@ -1016,13 +1049,14 @@ def parse_addon_v3(data):
 
 
 def build(args):
-    bootstrap = verify_input('bootstrap', args.bootstrap)
-    sileo = verify_input('sileo', args.sileo_deb)
-    troll = verify_input('trollstorelite', args.trollstorelite_deb)
-    ldid = verify_input('ldid', args.ldid)
-    verify_input('libkrw0_tfp0', args.libkrw0_tfp0_deb)
-    verify_input('ellekit', args.ellekit_deb)
-    verify_input('preferenceloader', args.preferenceloader_deb)
+    fetch = bool(getattr(args, 'fetch', False))
+    bootstrap = verify_input('bootstrap', args.bootstrap, fetch=fetch)
+    sileo = verify_input('sileo', args.sileo_deb, fetch=fetch)
+    troll = verify_input('trollstorelite', args.trollstorelite_deb, fetch=fetch)
+    ldid = verify_input('ldid', args.ldid, fetch=fetch)
+    verify_input('libkrw0_tfp0', args.libkrw0_tfp0_deb, fetch=fetch)
+    verify_input('ellekit', args.ellekit_deb, fetch=fetch)
+    verify_input('preferenceloader', args.preferenceloader_deb, fetch=fetch)
     entries = {}
     machos = {}
     add_entry(entries, 'jb', TYPE_DIR, 0o755)
@@ -1219,6 +1253,8 @@ def main():
     parser.add_argument('--extra-addon', action='append', type=Path, default=[],
                         help='NGPUADD2 addon to merge (repeatable: GPU, Wi-Fi supplicant)')
     parser.add_argument('--output-dir', type=Path, default=ROOT / 'out/gta4l/jb-18')
+    parser.add_argument('--fetch', action='store_true',
+                        help='download missing pinned public inputs before building')
     parser.add_argument('--self-test', action='store_true')
     args = parser.parse_args()
     if args.self_test:

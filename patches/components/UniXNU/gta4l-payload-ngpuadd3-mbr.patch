@@ -1,0 +1,55 @@
+diff --git a/scripts/qemu-entry/gdb-stop.py b/scripts/qemu-entry/gdb-stop.py
+index c7310c4..d1ca62c 100755
+--- a/scripts/qemu-entry/gdb-stop.py
++++ b/scripts/qemu-entry/gdb-stop.py
+@@ -402,7 +402,7 @@ for name in ('gdb-stop.json', 'gdb-failure.json'):
+ with (fixture / 'gdb-stderr.log').open('w') as errors:
+     process = subprocess.Popen(command, stdout=errors, stderr=errors)
+     try:
+-        deadline = time.monotonic() + 2
++        deadline = time.monotonic() + 15
+         while True:
+             try:
+                 connection = socket.create_connection(('127.0.0.1', port), timeout=args.timeout)
+diff --git a/scripts/unixnu/payload.py b/scripts/unixnu/payload.py
+index dcabfd1..407d5ed 100644
+--- a/scripts/unixnu/payload.py
++++ b/scripts/unixnu/payload.py
+@@ -115,6 +115,15 @@ def verify_volume(image):
+         raise Error(f'{image}: invalid sector size or cluster size')
+     if reserved == 0 or fats == 0:
+         raise Error(f'{image}: no reserved sectors or FAT copies')
++    # mformat writes a CHS-rounded MBR partition entry at 0x1be..0x1fe (e.g.
++    # 163,296 instead of 163,840 sectors for an 80 MiB volume). EDK II
++    # PartitionDxe (Mbr.c:PartitionValidMbr) then publishes a truncated child
++    # BlockIo and EnhancedFatDxe fails with EFI_INVALID_PARAMETER when any
++    # 64 KiB data-cache read crosses the truncated end.
++    for offset in range(446, 510, 16):
++        if data[offset + 4] and int.from_bytes(data[offset + 12:offset + 16], 'little'):
++            raise Error(f'{image}: superfloppy FAT boot sector has an MBR partition entry at {offset:#x}; '
++                        f'EDK II PartitionDxe would bind a truncated child volume')
+     # Same fields EDK II reads: the 16-bit total wins, and a zero 16-bit FAT size means FAT32.
+     sectors = total16 or total32
+     if sectors == 0:
+@@ -152,6 +161,12 @@ def write_volume(stage, image, label, size_mib):
+     with tempfile.TemporaryDirectory(prefix='.payload-', dir=image.parent) as scratch:
+         candidate = Path(scratch) / image.name
+         run(['mformat', '-C', '-T', str(sectors), '-v', label, '-N', '53484e47', '-i', candidate, '::'], env=env, capture=True)
++        # Clear any legacy MBR partition table mformat wrote into the boot
++        # sector (0x1be..0x1fe) so EDK II PartitionDxe treats this as a full
++        # unpartitioned FAT volume rather than a CHS-truncated MBR partition.
++        with candidate.open('r+b') as handle:
++            handle.seek(446)
++            handle.write(b'\x00' * 64)
+         try:
+             for entry in sorted(stage.iterdir()):
+                 run(['mcopy', '-i', candidate, '-s', '-Q', '-m', entry, '::/'], env=env, capture=True)
+@@ -252,7 +267,7 @@ def build(ctx, kernel=None):
+             raise Error('board.toml [payload] has no skip_setup_tool')
+         data = skip_setup_seed(ctx, data, spec['skip_setup_tool'], [str(arg) for arg in spec.get('skip_setup_args', [])])
+     addon = expand(args.gpu_addon) if getattr(args, 'gpu_addon', None) else None
+-    if addon and (not addon.is_file() or addon.read_bytes()[:8] != b'NGPUADD2'):
++    if addon and (not addon.is_file() or addon.read_bytes()[:8] not in (b'NGPUADD2', b'NGPUADD3')):
+         raise Error(f'GPU addon not found or not made by scripts/make-gpu-addon.py: {addon}')
+     policy_path = spec.get('root_policies')
+     policies = expand(policy_path.format(tree=ctx.tree, out=ctx.work)) if policy_path else None

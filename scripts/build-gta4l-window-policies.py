@@ -19,6 +19,7 @@ import importlib.util
 import io
 import json
 import os
+import platform
 import shutil
 import struct
 import subprocess
@@ -148,11 +149,25 @@ def load_manifest_tool(unixnu):
 def host_library(unixnu, work):
     kit = unixnu / 'kits' / 'VerifiedRoot'
     work.mkdir(parents=True, exist_ok=True)
-    library = work / 'libverifiedroot-host.so'
+    is_darwin = platform.system() == 'Darwin'
+    library = work / ('libverifiedroot-host.dylib' if is_darwin else 'libverifiedroot-host.so')
     sources = [kit / 'src' / 'verified_root.c', kit / 'tests' / 'openssl_provider.c']
     if not library.is_file() or any(library.stat().st_mtime < source.stat().st_mtime for source in sources):
-        subprocess.run(['gcc', '-std=c11', '-O2', '-fPIC', '-shared', '-Wall', '-Wextra',
-                        '-Werror', '-I', str(kit / 'include'), *map(str, sources),
+        compiler = 'clang' if is_darwin else 'gcc'
+        extra = []
+        if is_darwin:
+            prefix = os.environ.get('OPENSSL_ROOT_DIR')
+            if not prefix:
+                for candidate in ('/opt/homebrew/opt/openssl@3', '/usr/local/opt/openssl@3'):
+                    if Path(candidate).is_dir():
+                        prefix = candidate
+                        break
+            if prefix:
+                extra += ['-I', str(Path(prefix) / 'include'),
+                          '-L', str(Path(prefix) / 'lib'),
+                          f'-Wl,-rpath,{Path(prefix) / "lib"}']
+        subprocess.run([compiler, '-std=c11', '-O2', '-fPIC', '-shared', '-Wall', '-Wextra',
+                        '-Werror', '-I', str(kit / 'include'), *extra, *map(str, sources),
                         '-lcrypto', '-o', str(library)], check=True)
     native = ctypes.CDLL(str(library))
 
@@ -231,7 +246,7 @@ def sign(image, key_dir, unixnu, output, generation, generate, self_test=False):
     output.mkdir(parents=True, exist_ok=True)
     OBJECTS.mkdir(parents=True, exist_ok=True)
     policies, report = [], {
-        'image': str(image), 'image_sha256': file_sha256(image),
+        'image': Path(image).name, 'image_sha256': file_sha256(image),
         'generation': generation, 'trusted_key_sha256': key_fingerprint(anchor),
         'windows': [],
     }

@@ -311,6 +311,12 @@ def diagnostic_contract(args, expected='any'):
                       if item.startswith(ROOT_RAMDISK_TOKENS)]
     slow_tokens = [item for item in tokens
                    if item.startswith(SLOW_PREFIX)]
+    if expected == 'release':
+        return {
+            'no_diagnostic_argument_in_release': not found,
+            'no_ramdisk_override_in_release': not ramdisk_tokens,
+            'unixnu_toml_has_xnu_args': bool(args),
+        }
     checks = {'exactly_one_diagnostic_argument':
               (len(found) == 1) or
               ((expected in SCRATCH_DIAGNOSTICS) and (len(found) == 2)) or
@@ -890,6 +896,13 @@ def check(image, expected='any'):
                 require('root_data_uses_packed_layout',
                         'PackedRAMDisk' in memory_map and
                         'RAMDisk' not in memory_map)
+            if expected == 'release':
+                require('release_has_ramdisk', data_present)
+                require('release_uses_packed_layout',
+                        'PackedRAMDisk' in memory_map and
+                        'RAMDisk' not in memory_map)
+                require('release_has_trustcache', trust_present)
+                require('release_has_gpuaddon', addon_present)
             if data_present:
                 ramdisk = extract(image, RAMDISK_MEMBER,
                                   tmp / 'scratch-data.img').read_bytes()
@@ -918,7 +931,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--payload')
     parser.add_argument('--expect-diagnostic',
-                        choices=('any', *DIAGNOSTIC_NAMES,
+                        choices=('any', 'release', *DIAGNOSTIC_NAMES,
                                  *COMBINED_DIAGNOSTICS,
                                  *PARTOBS_DIAGNOSTICS,
                                  *PARTCMP_DIAGNOSTICS,

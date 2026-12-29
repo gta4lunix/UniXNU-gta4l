@@ -2927,6 +2927,28 @@ __attribute__((naked)) void @CONCRETE@::opaque@INDEX@()
 '''
 
 
+def write_bootstrap_stub(out: Path) -> None:
+    """First-pass bootstrap archive before a prelinked kernel exists."""
+    out.mkdir(parents=True, exist_ok=True)
+    stub = out / 'FirstPassStub.c'
+    stub.write_text(
+        '/* Bootstrap only: the next kernel build derives the 22H390 fixture. */\n'
+        'void native_legacy_display_probe(void);\n'
+        'void native_legacy_display_late_probe(void);\n'
+        'void native_legacy_display_probe(void) {}\n'
+        'void native_legacy_display_late_probe(void) {}\n')
+    obj = out / 'FirstPassStub.o'
+    subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-arch', 'arm64',
+                    '-mkernel', '-miphoneos-version-min=18.0', '-Os', '-c',
+                    str(stub), '-o', str(obj)], check=True)
+    archive = ROOT / ARCHIVE
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    archive.unlink(missing_ok=True)
+    subprocess.run(['ar', 'rcs', str(archive), str(obj)], check=True)
+    print('gta4l legacy display 22H390: no reference kernel yet; linked a '
+          'no-op bootstrap archive')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('fixture', type=Path, nargs='?')
@@ -2936,6 +2958,10 @@ def main():
         out = args.out or ROOT / WORK
         if args.fixture is None:
             kernel = ROOT.parent / 'kernel/kernel.macho'
+            if (os.environ.get('XNU_BOOTSTRAP') == '1' or
+                    not kernel.is_file() or not (ROOT / CXX_RECORD).is_file()):
+                write_bootstrap_stub(out)
+                return 0
             fixture_path = out / 'fixture.json'
             subprocess.run([sys.executable,
                             str(ROOT / 'scripts/derive-gta4l-legacy-display-abi.py'),

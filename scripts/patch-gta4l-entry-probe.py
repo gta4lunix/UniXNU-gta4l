@@ -376,6 +376,38 @@ def assemble(source, va, symbols, workdir):
     return binary.read_bytes()
 
 
+def find_zero_cave(data, min_bytes, anchor_vas):
+    """Locate the first 4-byte-aligned zero run >= min_bytes in __TEXT_EXEC within +/-120 MiB of anchor_vas."""
+    max_delta = 120 << 20
+    # SEGMENTS entries are (vmaddr, vmsize, fileoff, filesize) loaded by load_segments().
+    for vm, _vs, fo, fs in SEGMENTS:
+        if not fs or fo + fs > len(data):
+            continue
+        if not all(abs(vm - va) <= max_delta or abs((vm + fs) - va) <= max_delta for va in anchor_vas):
+            continue
+        # Require the segment to be executable (__TEXT_EXEC holds PANIC_VA).
+        if not any(vm <= va < vm + fs for va in anchor_vas):
+            continue
+        blob = data[fo:fo + fs]
+        # Scan for an aligned zero run >= min_bytes starting after a non-zero boundary.
+        run_start = None
+        for off in range(0, fs - 3, 4):
+            if blob[off] == 0 and blob[off + 1] == 0 and blob[off + 2] == 0 and blob[off + 3] == 0:
+                if run_start is None:
+                    run_start = off
+                if off + 4 - run_start >= min_bytes:
+                    # Leave 4 zero bytes of padding at the start if preceded by non-zero code.
+                    cave_off = run_start + 4 if run_start > 0 else run_start
+                    end_off = cave_off
+                    while end_off < fs and end_off - cave_off < 0x4000 and blob[end_off] == 0:
+                        end_off += 1
+                    if end_off - cave_off >= min_bytes:
+                        return vm + cave_off, vm + end_off
+            else:
+                run_start = None
+    return None, None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('kernel', type=Path, help='the COPY of the kernel to patch in place')
@@ -484,8 +516,14 @@ _start:
             # Measure the zero run: the cave moves with the kernel build.
             PANIC_END = PANIC_CAVE
             while (PANIC_END - PANIC_CAVE < 0x4000 and
+                   file_offset(PANIC_END) < len(data) and
                    data[file_offset(PANIC_END)] == 0):
                 PANIC_END += 1
+            if PANIC_END - PANIC_CAVE < 0xb00:
+                found_cave, found_end = find_zero_cave(data, 0xc00, [PANIC_VA])
+                if found_cave is not None:
+                    print(f'note: panic cave {PANIC_CAVE:#x} moved on this build; using {found_cave:#x} ({found_end - found_cave:#x} B zero run)')
+                    PANIC_CAVE, PANIC_END = found_cave, found_end
         else:
             PANIC_END = PANIC_CAVE_END
         if word(PANIC_VA) in (0, 0xFFFFFFFF) or any(data[file_offset(PANIC_CAVE):file_offset(PANIC_END)]):
