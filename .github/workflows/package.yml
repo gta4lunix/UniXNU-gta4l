@@ -163,7 +163,7 @@ jobs:
           # Pin LLVM/LLD 22: LLVM 23 splits -ffunction-sections .text.* into 100+
           # separate 64 KiB PE sections under CLANGPDB, exhausting Mu-Silicium's
           # UEFI memory pool at boot (ArmCpuDxe CpuExceptionHandlerLib assert).
-          brew install bash dtc llvm@22 lld@22 cmake mtools ninja unifdef zstd qemu openssl@3 pigz blacktop/tap/ipsw
+          brew install bash cairo dtc llvm@22 lld@22 cmake mtools ninja unifdef zstd qemu openssl@3 pigz blacktop/tap/ipsw
           llvm="$(brew --prefix llvm@22)"
           lld="$(brew --prefix lld@22)"
           openssl="$(brew --prefix openssl@3)"
@@ -181,7 +181,7 @@ jobs:
           done
           [ "$ok" = 1 ]
           python3 -m venv "$HOME/venvs/nativemetal"
-          "$HOME/venvs/nativemetal/bin/pip" -q install meson mako packaging pyyaml ply
+          "$HOME/venvs/nativemetal/bin/pip" -q install meson mako packaging pyyaml ply cairosvg pillow
           rustup target add aarch64-apple-ios
           rustc --version
           df -h
@@ -402,7 +402,22 @@ jobs:
           OUT="$UX/out/gta4l/ipados-18.7.12-22H390/gta4l_18"
           cd "$UX"
 
+          # Generate the Apple boot splash header into UniXNU's gitignored
+          # UniXNUPkg/Include/ so UniXNU.efi, DarwinBoot.efi and the XNU
+          # kernel all draw the centred boot logo (docs/boot-splash.md).
+          SPLASH_DIR="$UX/package/UniXNUPkg/Include"
+          LOGO_SVG="$CI_ROOT/apple-logo-white.svg"
+          curl -fLsS -A 'UniXNU-gta4l-CI/1.0' \
+            'https://upload.wikimedia.org/wikipedia/commons/3/31/Apple_logo_white.svg' \
+            -o "$LOGO_SVG"
+          echo "45321f5f3f9e1acac993347b855af8021526c5f7e929b9c15b7d6cd033cd9626  $LOGO_SVG" | shasum -a 256 -c -
+          DYLD_FALLBACK_LIBRARY_PATH="$(brew --prefix cairo)/lib:${DYLD_FALLBACK_LIBRARY_PATH:-}" \
+            "$HOME/venvs/nativemetal/bin/python" "$DEV/scripts/generate-gta4l-boot-logo.py" \
+            "$LOGO_SVG" "$SPLASH_DIR/Gta4lBootLogoData.h"
+          test -s "$SPLASH_DIR/Gta4lBootLogoData.h"
+
           # Pass 1 bootstrap kernel (produces compile records + prelinked reference).
+          GTA4L_BOOT_SPLASH_DIR="$SPLASH_DIR" \
           GTA4L_POLICY_DIR="$DEV/out/gta4l/s5-policies-18" \
             ./unixnu build kernel --os ipados-18.7.12-22H390 -D "$DEV"
 
@@ -456,6 +471,7 @@ jobs:
 
           # Pass 2 final kernel with real PMGR, eMMC block, LegacyDisplay22,
           # NativeAdreno, Wi-Fi, USB, 7 Apple apps and rootless jailbreak patches.
+          GTA4L_BOOT_SPLASH_DIR="$SPLASH_DIR" \
           GTA4L_STORAGE_ABI_DIR="$DEV/out/gta4l/storage-abi-18" \
           GTA4L_POLICY_DIR="$DEV/out/gta4l/s5-policies-18" \
             ./unixnu build kernel --os ipados-18.7.12-22H390 -D "$DEV"
