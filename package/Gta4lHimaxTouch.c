@@ -1431,8 +1431,13 @@ gta4l_himax_run(void)
 	gta4l_himax.fw_version = fw;
 	gta4l_himax.cid_version = cid;
 	gta4l_himax.panel_version = panel;
-	if ((fw != 0x8403u) || (cid != 0x3307u) || (panel != 0x34u) ||
-	    (strcmp(customer, "DJ-JDI") != 0)) {
+	if ((fw != blob.fw_version) || (cid != blob.cid_version) ||
+	    (panel != blob.panel_version) ||
+	    (strcmp(customer, (const char *)blob.customer) != 0)) {
+		IOLog("GTA4L-HIMAX: version mismatch read=%04x/%04x/%02x/%s "
+		    "blob=%04x/%04x/%02x/%s\n", fw, cid, panel, customer,
+		    (unsigned)blob.fw_version, (unsigned)blob.cid_version,
+		    (unsigned)blob.panel_version, (const char *)blob.customer);
 		gta4l_himax.error = HIMAX_ERR_STATE;
 		return;
 	}
