@@ -18,6 +18,7 @@ Pinned public inputs live in the ignored `out/gta4l/jb-18/inputs/` directory
 | ldid `v2.1.5-procursus7-new` | SHA-256 `b6aa4018…f52a`, 2,630,205 B |
 | Procursus `libkrw0-tfp0` 1.1.1-2 | SHA-256 `be27d936…f15ec80`, 3,924 B |
 | ElleKit 1.2 `iphoneos-arm64` | SHA-256 `e21dc91b…b1f43906dc`, 331,444 B |
+| PreferenceLoader 2.2.8 `iphoneos-arm64` | SHA-256 `a22e3a24…c756c2046671dd`, 19,180 B |
 
 The builder also seeds the Procursus virtual packages that
 `prep_bootstrap.sh` would install through `/var/jb/usr/libexec/firmware`
@@ -66,7 +67,7 @@ and `wifi-bin/` routes to `/private/var/ngpu`; `jb/` routes to
 `/private/var/jb` and `staged/` routes to `/private/var/staged_system_apps`.
 Directories, regular files and symlinks carry mode/uid/gid. The first
 successful install writes a versioned marker under `/private/var/db/` (now
-`.gta4l-jb-18-v4`), so later boots skip the tree until the marker is bumped
+`.gta4l-jb-18-v5`), so later boots skip the tree until the marker is bumped
 for a new addon. The patch also sets the
 SpringBoard `SBShowNonDefaultSystemApps` preference once (the bounded binary
 plist mutator is carried from the Gen150 work) and the staged-apps marker is
@@ -450,3 +451,64 @@ hardware verification: confirm `GTA4L-JB: preserving live dpkg/status`,
 zero `Sandbox: ... deny ... /private/var/jb` read denials, automatic cold-boot
 `sbreload` into tweak-injected `SpringBoard`, and SnowBoard pane in Settings +
 active theming.
+
+jb16 booted cleanly to iPadOS (`log` generation 472 slot 0, 2,022 blocks /
+628,207 B, 0 missing/torn): `GTA4L-JB: preserving live dpkg/status`,
+`GTA4L-JB: migrated dir /private/var/jb/Library/MobileSubstrate/DynamicLibraries -> /private/var/jb/usr/lib/TweakInject`,
+`GTA4L-JB: entries=1123 files=851 dirs=185 links=87 failed=0 err=0 prefs=0`,
+zero `/private/var/jb` Sandbox denials, zero `GTA4L-TC` errors, and automatic
+cold-boot respawn of `SpringBoard[157]` at 212.51 s with SnowBoard theming
+active on SpringBoard. However, SnowBoard's preference pane was absent in
+Settings.
+
+Root cause confirmed by disassembling installed `PreferenceLoader.dylib`
+(`2.2.6-1` pulled from Procursus by Sileo) against the 22H390 `Preferences.app`
+binary and dyld shared cache (`PreferencesUI.framework`,
+`GeneralSettingsUI.framework`), plus read-only APFS inspection of live Data
+(`xid=59537`):
+
+- `Preferences.app` is unsandboxed (`com.apple.private.security.no-sandbox`)
+  and ran without crashing or Sandbox/AMFI errors (launching `AppSSODaemon`,
+  `GSSCred`, `VideoSubscriberAccount.DeveloperService` and `progressd` at
+  635–640 s; `SnowboardPrefs.plist`, `SnowboardPrefs.bundle`,
+  `CydiaSubstrate.framework/CydiaSubstrate`, and `501:501`
+  `/var/jb/var/mobile/Library/Preferences/com.spark.snowboardprefs.plist`
+  were all intact).
+- Apple's iPadOS 18 Swift Settings rewrite removed both
+  `PSUIPrefsListController` and `PrefsListController` (`Preferences.app` has
+  neither symbol and `PreferencesUI.framework` exports only 11
+  Passcode/Biometrics/PearlID classes). `PreferenceLoader 2.2.6-1` queries
+  only those two classes and passed `NULL` to `MSHookMessageEx`, making it a
+  complete no-op on 22H390.
+
+jb17 stages Dhinak G's iOS/iPadOS 18 rootless `preferenceloader_2.2.8_iphoneos-arm64.deb`
+(SHA-256 `a22e3a24…`, 19,180 B) in `scripts/build-gta4l-jailbreak.py`, thinned
+to its `arm64` slices (`PreferenceLoader.dylib` 71,888 B / 7,305 B zlib9,
+CDHash `73035c61…`; `libprefs.dylib` 94,224 B / 12,151 B zlib9, CDHash
+`69cfd11b…`), remapping `Library/MobileSubstrate/DynamicLibraries/` entries
+into `jb/usr/lib/TweakInject/` (matching ElleKit's symlink while preserving
+dpkg `.list`/`.md5sums` paths) and trimming `usr/include/`. `PreferenceLoader
+2.2.8` falls back from `PSUIPrefsListController`/`PrefsListController` to
+`PSGGeneralController` (directly linked via `GeneralSettingsUI.framework` in
+22H390 `Preferences.app`) and mutably copies `_specifiers` on iOS 18+, placing
+tweak preference panes (including SnowBoard) at the bottom of **Settings ->
+General**. `patches/xnu-11417/gta4l-jailbreak-addon.patch` bumps
+`native_jb_addon_marker` to `/private/var/db/.gta4l-jb-18-v5` so existing jb16
+Data volumes install `PreferenceLoader 2.2.8` and `libprefs.dylib` in place
+while `jb_preserve_dpkg_status` preserves live Sileo packages (SnowBoard).
+
+Host jb17 results (built, gated and flashed): `jb.addon`
+`e21e58eb…` (25,370,584 B, 1,142 entries: 867 files, 188 dirs, 87 symlinks),
+`jb-trust.bundle` `5e07a4dc…` (77,680 B, 314 Mach-Os), kernel input
+`2ebba149…`, AMFI-stack `19ed1d40…`, embedded kernel `2f6e16b7…`, payload
+`5afbc9d5…` (83,886,080 B, `payload.json` `7f1cb95b…`), BOOT `95431716…`
+(85,700,608 B, first 4K `3ba16e5f…`, DTB `dc4c719d…`, firmware `0c387300…`);
+21/21 host gates pass (`/tmp/opencode/variants/preflight-jb17.json`). jb17 was
+flashed BOOT-only with full readback (pre full p69 `bfd0ba1e…`/jb16 `be5b8cb2…`
+-> post full p69 `449b9664…`, image region `95431716…`, tail `38f3660c…`,
+protected/EFS/vroots/RECOVERY unchanged, battery 98% Full); tablet left in
+TWRP, not booted. Next hardware verification: confirm
+`GTA4L-JB: preserving live dpkg/status` and
+`GTA4L-JB: entries=1131 files=856 dirs=188 links=87 failed=0 err=0 prefs=0`,
+`.gta4l-jb-18-v5` written, SnowBoard active on SpringBoard, and SnowBoard's
+pane visible and configurable under **Settings -> General** (at the bottom).

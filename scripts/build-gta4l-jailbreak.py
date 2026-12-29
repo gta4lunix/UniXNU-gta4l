@@ -70,6 +70,12 @@ PINS = {
         'size': 331444,
         'sha256': 'e21dc91bdc1be193dc915daecfff45256239b4fe583a36861e662ab1f43906dc',
     },
+    'preferenceloader': {
+        'url': 'https://dhinakg.github.io/repo/pool/preferenceloader_2.2.8_iphoneos-arm64.deb',
+        'file': 'preferenceloader_2.2.8_iphoneos-arm64.deb',
+        'size': 19180,
+        'sha256': 'a22e3a248ea18a6fae3ea0ae8f55f5f31f246cd63041cf3ed0c756c2046671dd',
+    },
 }
 # Procursus prep_bootstrap.sh runs /var/jb/usr/libexec/firmware, which
 # installs these virtual packages into dpkg status.  The builder skips
@@ -495,7 +501,8 @@ def add_virtual_packages(entries):
                           '\n\n'.join(stanzas))
 
 
-def collect_deb_package(entries, machos, deb_path, expected, thin_arm64=False):
+def collect_deb_package(entries, machos, deb_path, expected, thin_arm64=False,
+                        remap_prefixes=(), skip_prefixes=()):
     fields, control, data_tar = parse_deb(deb_path.read_bytes(), expected['label'])
     if (fields.get('Package'), fields.get('Version'), fields.get('Architecture')) != expected['control']:
         raise JailbreakError('unexpected %s control metadata: %r' % (
@@ -514,7 +521,15 @@ def collect_deb_package(entries, machos, deb_path, expected, thin_arm64=False):
             raise JailbreakError('unexpected %s archive entry: %s' % (
                 expected['label'], item.name))
         relative = name[len('var/jb/'):]
-        addon_name = 'jb/' + relative
+        if any(relative == p.rstrip('/') or relative.startswith(p)
+               for p in skip_prefixes):
+            continue
+        staged_relative = relative
+        for src_prefix, dst_prefix in remap_prefixes:
+            if staged_relative.startswith(src_prefix):
+                staged_relative = dst_prefix + staged_relative[len(src_prefix):]
+                break
+        addon_name = 'jb/' + staged_relative
         mode = item.mode & 0o7777
         if item.isdir():
             if addon_name not in entries:
@@ -1007,6 +1022,7 @@ def build(args):
     ldid = verify_input('ldid', args.ldid)
     verify_input('libkrw0_tfp0', args.libkrw0_tfp0_deb)
     verify_input('ellekit', args.ellekit_deb)
+    verify_input('preferenceloader', args.preferenceloader_deb)
     entries = {}
     machos = {}
     add_entry(entries, 'jb', TYPE_DIR, 0o755)
@@ -1020,6 +1036,20 @@ def build(args):
         'label': 'ElleKit',
         'control': ('ellekit', '1.2', 'iphoneos-arm64'),
     }, thin_arm64=True)
+    # iPadOS 18's Swift Settings rewrite removed PSUIPrefsListController and
+    # PrefsListController; stage Dhinak G's PreferenceLoader 2.2.8 (which hooks
+    # PSGGeneralController in Settings -> General and mutably copies _specifiers).
+    if 'jb/usr/lib/TweakInject' not in entries:
+        add_entry(entries, 'jb/usr/lib/TweakInject', TYPE_DIR, 0o755)
+    pl_info = collect_deb_package(
+        entries, machos, args.preferenceloader_deb, {
+            'label': 'PreferenceLoader',
+            'control': ('preferenceloader', '2.2.8', 'iphoneos-arm64'),
+        },
+        thin_arm64=True,
+        remap_prefixes=(('Library/MobileSubstrate/DynamicLibraries/', 'usr/lib/TweakInject/'),),
+        skip_prefixes=('usr/include/',),
+    )
     # Tweak maintainer scripts (e.g. SnowBoard postinst) use #!/bin/bash; keep
     # bash trimmed for the 80 MiB payload budget and alias it to dash.
     if 'jb/bin/bash' not in entries:
@@ -1077,6 +1107,7 @@ def build(args):
         'trollstorelite': troll_info,
         'libkrw0_tfp0': krw_info,
         'ellekit': ellekit_info,
+        'preferenceloader': pl_info,
         'virtual_packages': [name for name, _, _ in VIRTUAL_PACKAGES],
         'extra_addons': extras,
         'machos': len(machos),
@@ -1181,6 +1212,7 @@ def main():
     parser.add_argument('--trollstorelite-deb', type=Path, default=INPUTS / PINS['trollstorelite']['file'])
     parser.add_argument('--libkrw0-tfp0-deb', type=Path, default=INPUTS / PINS['libkrw0_tfp0']['file'])
     parser.add_argument('--ellekit-deb', type=Path, default=INPUTS / PINS['ellekit']['file'])
+    parser.add_argument('--preferenceloader-deb', type=Path, default=INPUTS / PINS['preferenceloader']['file'])
     parser.add_argument('--ldid', type=Path, default=INPUTS / PINS['ldid']['file'])
     parser.add_argument('--base-trust', type=Path,
                         default=ROOT / 'out/gta4l/original-static-system-trust-22H390/original-static-system.bundle')
