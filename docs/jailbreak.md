@@ -374,3 +374,79 @@ battery 99% Charging); tablet left in TWRP, not booted. Next boot: confirm
 the payload menu appears, check `GTA4L-JB entries=1134 ... failed=0` and the
 v4 marker, then check `/var/jb/var/log/ellekit-loader.out` and install
 SnowBoard from Chariz and test theming/respring.
+
+jb15 booted cleanly to iPadOS (`log` generation 471 slot 1, 1,899 blocks /
+825,837 B, 0 missing/torn), Sileo resolved and installed SnowBoard 2.0.6 and
+PreferenceLoader 2.2.6-1, and ElleKit's `loader` injected `pspawn.dylib` into
+`launchd` (~218.5 s; `SpringBoard[718]` after respring at 533.35 s loaded
+`libinjector.dylib` and `MobileSafety.dylib`, evidenced by `logd_helper(92)`
+reading `/private/var/jb/usr/lib/ellekit/MobileSafety.dylib` at 541.91 s).
+However, SnowBoard took no effect and Settings had no SnowBoard pane due to
+three root causes confirmed across the jb15 log and read-only APFS inspection
+of the live Data volume (xid 59291):
+
+1. **Colliding `DynamicLibraries` directory (`GTA4L-JB ... links=86 failed=1 err=1`):**
+   `/private/var/jb/Library/MobileSubstrate/DynamicLibraries` already existed
+   on Data as a real directory (inode 700158) containing all 6 installed tweak
+   files (`AAASnowBoardStub.{dylib,plist}`, `PreferenceLoader.{dylib,plist}`,
+   `Snowboard.{dylib,plist}`), while `/private/var/jb/usr/lib/TweakInject` was
+   empty (0 entries). `native_jb_addon_symlink` called `unlink()` on the
+   existing directory after `EEXIST`, which fails with `EPERM` (`err=1`) on
+   XNU; the v4 marker was never written (so each pass retried and doubled
+   cumulative counters), and `libinjector.dylib` scanned empty
+   `/var/jb/usr/lib/TweakInject/`.
+2. **Seatbelt read denials on `/private/var/jb`:** jb15 logged 1,192 Sandbox
+   denials (`983` `file-read-data`, `209` `file-read-metadata`) across 153
+   processes on `/private/var/jb/usr/lib/ellekit/libinjector.dylib`,
+   `/private/var/jb/usr/lib/ellekit`, `MobileSafety.dylib`, `libiosexec.1.dylib`
+   and `libintl.8.dylib`. Because `dyld` must `stat`/`open`/`mmap`
+   `libinjector.dylib` before its constructor can call
+   `sandbox_extension_consume()`, `gta4l-jailbreak-sandbox.patch` needed
+   read-only vnode and non-shared-write `mmap` exemptions under
+   `/private/var/jb`.
+3. **Cold-boot `SpringBoard` race:** `SpringBoard[27]` started at ~196 s,
+   ~22 s before `org.unixnu.gta4l-ellekit-loader` finished injecting
+   `pspawn.dylib` into `launchd` (~218.5 s), so cold-boot `SpringBoard` lacked
+   `libinjector.dylib` until a manual respring.
+
+jb16 fixes all three:
+- `patches/xnu-11417/gta4l-jailbreak-addon.patch`: when `native_jb_addon_symlink`
+  hits `EEXIST` on a `VDIR`, it removes an empty directory or migrates a
+  non-empty directory into its canonical `/private/var/jb/...` target (fast
+  `rmdir`+`rename` when target is empty, or `VNOP_READDIR`+per-entry `rename`
+  fallback), preserves live `/private/var/jb/Library/dpkg/status` when
+  `/private/var/jb/Library/dpkg/info/ellekit.list` already exists on Data so
+  reinstall does not wipe user-installed tweaks from Sileo's database, switches
+  to per-pass counters, and logs per-entry failures (`GTA4L-JB: fail kind=...`).
+- `patches/xnu-11417/gta4l-jailbreak-sandbox.patch` (with context rebased in
+  `gta4l-jailbreak-tweak.patch`): adds `MAC_CHECK_SKIP_SANDBOX` plus
+  `..`-guarded `mac_vnode_is_jailbreak_lookup` and
+  `mac_vnode_is_jailbreak_preflight`, skipping only the `"Sandbox"` MAC policy
+  for read-only vnode hooks (`access` read/exec/existence, `chdir`,
+  `fsgetpath`, `getattr`, `getattrlist`, `getattrlistbulk`, `getextattr`,
+  `listextattr`, `lookup`, `lookup_preflight`, `open` without write/create/
+  trunc/append/exlock, `read`, `readdir`, `readlink`, `searchfs`, `stat`,
+  `exec`) and non-`MAP_SHARED`-writable `mmap` (`!(prot & VM_PROT_WRITE) ||
+  (flags & MAP_PRIVATE)`) under `/private/var/jb`. Writes, non-`/private/var/jb`
+  paths, and all AMFI signature/trustcache checks remain enforced.
+- `scripts/build-gta4l-jailbreak.py`: updates `org.unixnu.gta4l-ellekit-loader`
+  to run `/var/jb/usr/bin/dash -c '/var/jb/usr/libexec/ellekit/loader && /var/jb/usr/bin/sbreload'`
+  so `SpringBoard` automatically respawns with `pspawn.dylib` active on cold
+  boot.
+
+Host jb16 results (built, gated and flashed): `jb.addon`
+`9ac97d93…` (25,350,048 B, 1,134 entries), `jb-trust.bundle` `8aa24237…`
+(77,632 B, 312 Mach-Os), kernel input `69d4404b…`, AMFI-stack `1497c582…`,
+embedded kernel `54cab353…`, payload `e556db98…` (83,886,080 B, `payload.json`
+`e632ae0d…`), BOOT `be5b8cb2…` (85,700,608 B, first 4K `b67fe0ba…`, DTB
+`dc4c719d…`, firmware `0c387300…`); 21/21 host gates pass
+(`/tmp/opencode/variants/preflight-jb16.json`). jb16 was flashed BOOT-only
+with full readback (pre full p69 `882b3a18…`/jb15 `9d246f9a…` -> post full p69
+`bfd0ba1e…`, image region `be5b8cb2…`, tail `38f3660c…`, protected/EFS/vroots/
+RECOVERY unchanged, battery 98% Full); tablet left in TWRP, not booted. Next
+hardware verification: confirm `GTA4L-JB: preserving live dpkg/status`,
+`GTA4L-JB: migrated dir /private/var/jb/Library/MobileSubstrate/DynamicLibraries -> /private/var/jb/usr/lib/TweakInject`,
+`GTA4L-JB: entries=1123 files=851 dirs=185 links=87 failed=0 err=0 prefs=0`,
+zero `Sandbox: ... deny ... /private/var/jb` read denials, automatic cold-boot
+`sbreload` into tweak-injected `SpringBoard`, and SnowBoard pane in Settings +
+active theming.

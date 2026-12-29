@@ -769,7 +769,8 @@ ELLEKIT_LOADER_JOB_KEY = '/System/Library/LaunchDaemons/org.unixnu.gta4l-ellekit
 ELLEKIT_LOADER_JOB = {
     'Label': 'org.unixnu.gta4l-ellekit-loader',
     'ProgramArguments': [
-        '/var/jb/usr/libexec/ellekit/loader'
+        '/var/jb/usr/bin/dash', '-c',
+        '/var/jb/usr/libexec/ellekit/loader && /var/jb/usr/bin/sbreload',
     ],
     'RunAtLoad': True,
     'UserName': 'root',

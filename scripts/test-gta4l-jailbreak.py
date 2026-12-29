@@ -55,6 +55,7 @@ def main():
             'org.unixnu.gta4l-pwd-mkdb', 'sign_launchd_plist',
             'org.unixnu.gta4l-ellekit-loader', 'add_ellekit_loader_job',
             'ELLEKIT_LOADER_JOB', 'thin_arm64_macho',
+            '/var/jb/usr/bin/sbreload',
             'ellekit_1.2_iphoneos-arm64.deb',
             'e21dc91bdc1be193dc915daecfff45256239b4fe583a36861e662ab1f43906dc',
             'jb/bin/bash', 'jb/var/mobile/Library/Preferences',
@@ -72,13 +73,18 @@ def main():
             '/private/var/jb', '/private/var/staged_system_apps',
             'gta4l-jb-18-v4', 'staged/', 'native_gpu_addon_install_v3',
             'GTA4L-JB:', 'struct symlink_args request = {.path = scratch, .link = scratch + 0x800};',
-            'copyout(target_buf, request.path,', 'copyout(path, request.link,'):
+            'copyout(target_buf, request.path,', 'copyout(path, request.link,',
+            'native_jb_addon_rmdir', 'native_jb_addon_rename',
+            'native_jb_addon_migrate_dir', 'preserving live dpkg/status',
+            'GTA4L-JB: fail kind=%u err=%d path=%s'):
         assert needle in patch, needle
     sandbox = SANDBOX.read_text()
     for needle in (
             'mac_vnode_is_jailbreak_path', '/private/var/jb',
-            'mpo_file_check_mmap', 'exec_spawnattr_getmacpolicyinfo', '"Sandbox"',
-            'exec_suid_on_data_allowed', '/private/var/staged_system_apps',
+            'mac_vnode_is_jailbreak_lookup', 'mac_vnode_is_jailbreak_preflight',
+            'MAC_CHECK_SKIP_SANDBOX', 'mac_access_mode_is_readonly',
+            'MAP_PRIVATE', 'file_check_mmap', 'exec_spawnattr_getmacpolicyinfo',
+            '"Sandbox"', 'exec_suid_on_data_allowed', '/private/var/staged_system_apps',
             'MNT_NOSUID', 'com.apple.sandbox.executable'):
         assert needle in sandbox, needle
     persona = PERSONA.read_text()

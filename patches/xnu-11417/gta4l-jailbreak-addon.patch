@@ -1,11 +1,12 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -7517,9 +7517,779 @@
+@@ -7517,9 +7517,952 @@
  	}
  	return 0;
  }
 +
++#include <sys/dirent.h>
 +/* NGPUADD3 addon support for the gta4l rootless jailbreak tree.  NGPUADD2
 + * remains the GPU/Wi-Fi format; NGPUADD3 adds type, uid, gid and symlink
 + * entries and routes "jb/" to /private/var/jb, "staged/" to
@@ -405,6 +406,140 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	return error;
 +}
 +static int
++native_jb_addon_rmdir(proc_t p, user_addr_t scratch, const char *path)
++{
++	if (strlen(path) + 1 > 0x800) {
++		return ENAMETOOLONG;
++	}
++	struct rmdir_args request = {.path = scratch + 0x800};
++	int32_t result = 0;
++	int error = copyout(path, request.path, strlen(path) + 1);
++	if (!error) {
++		error = rmdir(p, &request, &result);
++	}
++	return error;
++}
++static int
++native_jb_addon_rename(proc_t p, user_addr_t scratch, const char *from, const char *to)
++{
++	if (strlen(from) + 1 > 0x800 || strlen(to) + 1 > 0x800) {
++		return ENAMETOOLONG;
++	}
++	struct rename_args request = {.from = scratch, .to = scratch + 0x800};
++	int32_t result = 0;
++	int error = copyout(from, request.from, strlen(from) + 1);
++	if (!error) {
++		error = copyout(to, request.to, strlen(to) + 1);
++	}
++	if (!error) {
++		error = rename(p, &request, &result);
++	}
++	return error;
++}
++static int
++native_jb_addon_resolve_jb_target(const char *target, char *out, size_t out_size)
++{
++	if (!strcmp(target, "/var/jb") || !strncmp(target, "/var/jb/", 8)) {
++		int len = snprintf(out, out_size, "/private%s", target);
++		return len > 0 && len < (int)out_size;
++	}
++	if (!strcmp(target, "/private/var/jb") || !strncmp(target, "/private/var/jb/", 16)) {
++		int len = snprintf(out, out_size, "%s", target);
++		return len > 0 && len < (int)out_size;
++	}
++	return 0;
++}
++static int
++native_jb_addon_migrate_dir(proc_t p, user_addr_t scratch, const char *from, const char *to, vfs_context_t ctx)
++{
++	int error = native_jb_addon_rmdir(p, scratch, to);
++	if (error == 0 || error == ENOENT) {
++		error = native_jb_addon_rename(p, scratch, from, to);
++		if (!error) {
++			kprintf("GTA4L-JB: migrated dir %s -> %s\n", from, to);
++		}
++		return error;
++	}
++	if (error != ENOTEMPTY) {
++		return error;
++	}
++	char *buffer = kalloc_data(4096, Z_WAITOK);
++	uio_t uio = buffer ? uio_create(1, 0, UIO_SYSSPACE, UIO_READ) : NULL;
++	if (!buffer || !uio) {
++		if (uio) {
++			uio_free(uio);
++		}
++		if (buffer) {
++			kfree_data(buffer, 4096);
++		}
++		return ENOMEM;
++	}
++	error = 0;
++	for (unsigned pass = 0; pass < 1024; ++pass) {
++		vnode_t dvp = NULLVP;
++		error = vnode_lookup(from, VNODE_LOOKUP_NOFOLLOW, &dvp, ctx);
++		if (error) {
++			break;
++		}
++		char moved_name[256];
++		int found = 0;
++		int eof = 0;
++		uio_reset(uio, 0, UIO_SYSSPACE, UIO_READ);
++		while (!eof && !found) {
++			uio_reset(uio, uio_offset(uio), UIO_SYSSPACE, UIO_READ);
++			uio_addiov(uio, CAST_USER_ADDR_T(buffer), 4096);
++			int entries = 0;
++			error = VNOP_READDIR(dvp, uio, 0, &eof, &entries, ctx);
++			if (error) {
++				break;
++			}
++			const size_t used = 4096 - (size_t)uio_resid(uio);
++			if (!used) {
++				break;
++			}
++			for (size_t at = 0; at + sizeof(struct dirent) - sizeof(((struct dirent *)0)->d_name) <= used;) {
++				const struct dirent *entry = (const struct dirent *)(buffer + at);
++				if (!entry->d_reclen) {
++					break;
++				}
++				if (entry->d_namlen > 0 && entry->d_namlen < sizeof(moved_name) &&
++				    !(entry->d_namlen == 1 && entry->d_name[0] == '.') &&
++				    !(entry->d_namlen == 2 && entry->d_name[0] == '.' && entry->d_name[1] == '.')) {
++					memcpy(moved_name, entry->d_name, entry->d_namlen);
++					moved_name[entry->d_namlen] = 0;
++					found = 1;
++					break;
++				}
++				at += entry->d_reclen;
++			}
++		}
++		vnode_put(dvp);
++		if (error || !found) {
++			break;
++		}
++		char src[320], dst[320];
++		int slen = snprintf(src, sizeof(src), "%s/%s", from, moved_name);
++		int dlen = snprintf(dst, sizeof(dst), "%s/%s", to, moved_name);
++		if (slen <= 0 || slen >= (int)sizeof(src) || dlen <= 0 || dlen >= (int)sizeof(dst)) {
++			error = ENAMETOOLONG;
++			break;
++		}
++		error = native_jb_addon_rename(p, scratch, src, dst);
++		if (error) {
++			break;
++		}
++	}
++	uio_free(uio);
++	kfree_data(buffer, 4096);
++	if (!error) {
++		error = native_jb_addon_rmdir(p, scratch, from);
++		if (!error) {
++			kprintf("GTA4L-JB: migrated dir %s -> %s\n", from, to);
++		}
++	}
++	return error;
++}
++static int
 +native_jb_addon_mkdir(proc_t p, user_addr_t scratch, const char *path, uint32_t mode, uint32_t uid, uint32_t gid, vfs_context_t ctx)
 +{
 +	if (strlen(path) + 1 > 0x800) {
@@ -502,8 +637,6 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +native_jb_addon_symlink(proc_t p, user_addr_t scratch, const char *path, const uint8_t *target, uint64_t target_size,
 +    vfs_context_t ctx)
 +{
-+	(void)p;
-+	(void)ctx;
 +	if (!target_size || target_size > 512 || memchr(target, 0, (size_t)target_size) || strlen(path) + 1 > 0x800) {
 +		return EINVAL;
 +	}
@@ -521,7 +654,24 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	}
 +	error = symlink(p, &request, &result);
 +	if (error == EEXIST) {
-+		error = native_jb_addon_unlink(p, scratch, path);
++		vnode_t vp = NULLVP;
++		int lookup_err = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++		int is_dir = !lookup_err && vnode_vtype(vp) == VDIR;
++		if (!lookup_err) {
++			vnode_put(vp);
++		}
++		if (is_dir) {
++			error = native_jb_addon_rmdir(p, scratch, path);
++			if (error == ENOTEMPTY) {
++				char target_canon[320];
++				if (native_jb_addon_resolve_jb_target(target_buf, target_canon, sizeof(target_canon)) &&
++				    strcmp(path, target_canon) != 0) {
++					error = native_jb_addon_migrate_dir(p, scratch, path, target_canon, ctx);
++				}
++			}
++		} else {
++			error = native_jb_addon_unlink(p, scratch, path);
++		}
 +		if (!error) {
 +			error = copyout(target_buf, request.path, (size_t)target_size + 1);
 +			if (!error) {
@@ -637,7 +787,20 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	if (jb_done) {
 +		vnode_put(marker);
 +	}
++	int jb_preserve_dpkg_status = 0;
++	if (!jb_done) {
++		vnode_t el = NULLVP, st = NULLVP;
++		if (!vnode_lookup("/private/var/jb/Library/dpkg/info/ellekit.list", VNODE_LOOKUP_NOFOLLOW, &el, ctx)) {
++			vnode_put(el);
++			if (!vnode_lookup("/private/var/jb/Library/dpkg/status", VNODE_LOOKUP_NOFOLLOW, &st, ctx)) {
++				vnode_put(st);
++				jb_preserve_dpkg_status = 1;
++				kprintf("GTA4L-JB: preserving live dpkg/status\n");
++			}
++		}
++	}
 +	int jb_staged_root = 0, jb_seen = 0, jb_failed = 0, jb_error = 0;
++	int pass_files = 0, pass_dirs = 0, pass_links = 0;
 +	char path[320];
 +	at = 24;
 +	for (uint32_t i = 0; i < count; ++i) {
@@ -691,29 +854,36 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +						error = native_jb_addon_mkdir(p, scratch, path, mode, uid, gid, ctx);
 +					}
 +					if (!error) {
-+						native_jb_addon_dirs++;
++						pass_dirs++;
 +					}
 +				} else if (!error && kind == 3) {
 +					error = native_jb_addon_symlink(p, scratch, path, payload, size, ctx);
 +					if (!error) {
-+						native_jb_addon_links++;
++						pass_links++;
 +					}
 +				} else if (!error) {
-+					uint8_t *data = kalloc_data(size ? size : 1, Z_WAITOK);
-+					error = data ? native_gpu_addon_inflate(payload, packed, data, size) : ENOMEM;
-+					if (!error) {
-+						error = native_jb_addon_write(p, scratch, path, data, size, mode, uid, gid, ctx);
-+					}
-+					if (data) {
-+						kfree_data(data, size ? size : 1);
-+					}
-+					if (!error) {
-+						native_jb_addon_files++;
++					if (jb_preserve_dpkg_status && !strcmp(name, "jb/Library/dpkg/status")) {
++						pass_files++;
++					} else {
++						uint8_t *data = kalloc_data(size ? size : 1, Z_WAITOK);
++						error = data ? native_gpu_addon_inflate(payload, packed, data, size) : ENOMEM;
++						if (!error) {
++							error = native_jb_addon_write(p, scratch, path, data, size, mode, uid, gid, ctx);
++						}
++						if (data) {
++							kfree_data(data, size ? size : 1);
++						}
++						if (!error) {
++							pass_files++;
++						}
 +					}
 +				}
 +			}
 +			jb_seen++;
 +			if (error) {
++				if (jb_failed < 8) {
++					kprintf("GTA4L-JB: fail kind=%u err=%d path=%s\n", kind, error, path);
++				}
 +				jb_failed++;
 +				jb_error = error;
 +			}
@@ -758,11 +928,14 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +				jb_error = marker_error;
 +			}
 +		}
++		native_jb_addon_files = pass_files;
++		native_jb_addon_dirs = pass_dirs;
++		native_jb_addon_links = pass_links;
 +		native_jb_addon_entries = jb_seen;
 +		native_jb_addon_failed = jb_failed;
 +		native_jb_addon_error = jb_error;
 +		kprintf("GTA4L-JB: entries=%d files=%d dirs=%d links=%d failed=%d err=%d prefs=%d\n",
-+		    jb_seen, (int)native_jb_addon_files, (int)native_jb_addon_dirs, (int)native_jb_addon_links,
++		    jb_seen, pass_files, pass_dirs, pass_links,
 +		    jb_failed, jb_error, (int)native_staged_apps_prefs_status);
 +	} else if (jb_done) {
 +		native_jb_addon_entries = 0;

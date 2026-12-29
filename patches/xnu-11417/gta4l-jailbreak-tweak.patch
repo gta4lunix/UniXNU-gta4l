@@ -171,10 +171,9 @@ index 12d9de1..d338e6f 100644
  
  #endif /* KERNEL_PRIVATE */
 diff --git a/security/mac_base.c b/security/mac_base.c
-index af277b6..272301b 100644
 --- a/security/mac_base.c
 +++ b/security/mac_base.c
-@@ -1615,6 +1615,32 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+@@ -1615,6 +1615,32 @@
  	}
  
  done:
@@ -207,8 +206,8 @@ index af277b6..272301b 100644
  	return error;
  }
  
-@@ -1710,6 +1736,51 @@ mac_vnode_is_jailbreak_path(struct vnode *vp)
- 	return match;
+@@ -1782,6 +1808,51 @@
+ 	return mac_vnode_is_jailbreak_path(dvp);
  }
  
 +bool
@@ -260,36 +259,33 @@ index af277b6..272301b 100644
   * mac_do_machexc()
   *
 diff --git a/security/mac_file.c b/security/mac_file.c
-index b193269..3748e6a 100644
 --- a/security/mac_file.c
 +++ b/security/mac_file.c
-@@ -45,6 +45,8 @@
- #include <sys/file.h>
+@@ -46,6 +46,8 @@
  #include <sys/file_internal.h>
+ #include <sys/mman.h>
  
 +#include <kern/task.h>
 +#include <vm/vm_map_xnu.h>
  #include <mach/vm_prot.h>
  #include <security/mac_internal.h>
  
-@@ -178,9 +180,12 @@ mac_file_check_mmap(struct ucred *cred, struct fileglob *fg, int prot,
+@@ -179,13 +181,24 @@
  	int error = 0;
  	int maxp;
  	bool jailbreak = false;
 +	bool ellekit = false;
  
- 	if (fg != NULL && FILEGLOB_DTYPE(fg) == DTYPE_VNODE && (prot & VM_PROT_EXECUTE)) {
+ 	if (fg != NULL && FILEGLOB_DTYPE(fg) == DTYPE_VNODE &&
+ 	    ((prot & VM_PROT_WRITE) == 0 || (flags & MAP_PRIVATE) != 0)) {
 -		jailbreak = mac_vnode_is_jailbreak_path((struct vnode *)fg_get_data(fg));
 +		struct vnode *vp = (struct vnode *)fg_get_data(fg);
 +		jailbreak = mac_vnode_is_jailbreak_path(vp);
-+		ellekit = jailbreak && mac_vnode_is_ellekit_path(vp);
++		ellekit = jailbreak && (prot & VM_PROT_EXECUTE) != 0 &&
++		    mac_vnode_is_ellekit_path(vp);
  	}
  	maxp = *maxprot;
- 	MAC_POLICY_ITERATE({
-@@ -194,6 +199,13 @@ mac_file_check_mmap(struct ucred *cred, struct fileglob *fg, int prot,
- 			error = mac_error_select(__step_err, error);
- 		}
- 	});
+ 	MAC_CHECK_SKIP_SANDBOX(jailbreak, file_check_mmap, cred, fg, NULL, prot, flags, offset, &maxp);
 +	if (error == 0 && ellekit && current_task() != TASK_NULL) {
 +		vm_map_t map = get_task_map(current_task());
 +		if (map != VM_MAP_NULL) {
@@ -313,13 +309,12 @@ index c71df63..795a3d3 100644
  int     mac_proc_check_get_movable_control_port(void) __result_use_check;
  int     mac_proc_check_inherit_ipc_ports(struct proc *p, struct vnode *cur_vp, off_t cur_offset, struct vnode *img_vp, off_t img_offset, struct vnode *scriptvp) __result_use_check;
 diff --git a/security/mac_internal.h b/security/mac_internal.h
-index eb6b7ca..4579483 100644
 --- a/security/mac_internal.h
 +++ b/security/mac_internal.h
-@@ -214,6 +214,8 @@ int   mac_check_structmac_consistent(struct mac *mac);
- int mac_cred_label_externalize(struct label *, char *e, char *out, size_t olen, int flags);
- int mac_vnode_label_externalize(struct label *, char *e, char *out, size_t olen, int flags);
+@@ -216,6 +216,8 @@
  bool mac_vnode_is_jailbreak_path(struct vnode *vp);
+ bool mac_vnode_is_jailbreak_lookup(struct vnode *dvp, struct componentname *cnp);
+ bool mac_vnode_is_jailbreak_preflight(struct vnode *dvp, const char *path, size_t pathlen);
 +bool mac_vnode_is_ellekit_path(struct vnode *vp);
 +bool mac_vnode_is_ellekit_loader(struct vnode *vp);
  
@@ -381,29 +376,28 @@ index ba58e48..6bbe3d6 100644
  
  	return error;
 diff --git a/security/mac_vfs.c b/security/mac_vfs.c
-index bf7c1b8..2d8ddb7 100644
 --- a/security/mac_vfs.c
 +++ b/security/mac_vfs.c
-@@ -82,6 +82,8 @@
- #include <sys/uio_internal.h>
- #include <sys/vnode_internal.h>
+@@ -84,6 +84,8 @@
+ #include <sys/fcntl.h>
+ #include <sys/unistd.h>
  #include <sys/kdebug.h>
 +#include <sys/codesign.h>
 +#include <sys/trust_caches.h>
  
  
  #include <miscfs/devfs/devfsdefs.h>
-@@ -1329,6 +1331,13 @@ mac_vnode_check_signature(struct vnode *vp, struct cs_blob *cs_blob,
+@@ -1344,6 +1346,13 @@
+ 		return 0;
  	}
  #endif
- 
++
 +	if (vp != NULL && cs_blob != NULL && mac_vnode_is_jailbreak_path(vp)) {
 +		const uint8_t *cdhash = csblob_get_cdhash(cs_blob);
 +		if (cdhash != NULL) {
 +			(void)gta4l_jb_trust_cdhash(cdhash, csblob_get_hashtype(cs_blob));
 +		}
 +	}
-+
+ 
  	VFS_KERNEL_DEBUG_START1(43, vp);
  	MAC_CHECK(vnode_check_signature, vp, mac_vnode_label(vp), cpu_type, cs_blob,
- 	    cs_flags, signer_type, flags, platform, &fatal_failure_desc, &fatal_failure_desc_len);
