@@ -31,6 +31,14 @@ on:
         options:
           - ipados-18.7.12-22H390
           - ipados-17.7.11-21H461
+      runner:
+        description: GitHub macOS runner image (use macos-15-intel if macos-26 arm64 queue is congested)
+        type: choice
+        default: macos-26
+        options:
+          - macos-26
+          - macos-15
+          - macos-15-intel
       version_label:
         description: Release label printed in TWRP installer and manifests
         type: string
@@ -74,7 +82,7 @@ env:
 
 jobs:
   package:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 360
     defaults:
       run:

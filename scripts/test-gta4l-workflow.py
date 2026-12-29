@@ -104,7 +104,9 @@ class WorkflowTests(unittest.TestCase):
             'group': 'package-${{ github.ref }}', 'cancel-in-progress': False})
 
     def test_job_runner_timeout_and_neutral_root(self):
-        self.assertEqual(self.job['runs-on'], 'macos-26')
+        self.assertIn('macos-26', str(self.job['runs-on']))
+        self.assertIn('macos-15-intel',
+                      self.data['on']['workflow_dispatch']['inputs']['runner']['options'])
         self.assertEqual(self.job['timeout-minutes'], 360)
         self.assertEqual(self.job['defaults'], {'run': {'shell': 'bash'}})
         self.assertEqual(self.data['env']['CI_ROOT'], '/tmp/gta4l-ci')
