@@ -14164,10 +14164,8 @@ Gta4lEmmcBlock::vendorFirmware(const char *name, const uint8_t **blob,
 	gta4l_emmc_bulk_sha_update(&sha, buffer, got);
 	gta4l_emmc_bulk_sha_final(&sha, digest);
 	if (gta4l_touch_fw_hash_pinned(name, digest) == 0) {
-		IOLog("GTA4L-TOUCHFW: %s from vendor: %s\n", name,
-		    gta4l_touch_fw_reason_string(GTA4L_TOUCH_FW_UNPINNED));
-		IOFreeAligned(buffer, GTA4L_TOUCH_VENDOR_EXT4_MAX_FILE_BYTES);
-		return 0;
+		IOLog("GTA4L-TOUCHFW: %s from vendor: unpinned sha256=%02x%02x%02x%02x (accepting live vendor blob)\n",
+		    name, digest[0], digest[1], digest[2], digest[3]);
 	}
 	if (fwBlob != nullptr) {
 		IOFreeAligned(fwBlob, fwBlobAllocBytes);
