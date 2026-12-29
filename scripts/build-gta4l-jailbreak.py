@@ -64,6 +64,12 @@ PINS = {
         'size': 3924,
         'sha256': 'be27d936f73ee220160058cac7f7360988232da1053979ffaa7651a14f15ec80',
     },
+    'ellekit': {
+        'url': 'https://ellekit.space/pool/ellekit_0.4.3_iphoneos-arm64.deb',
+        'file': 'ellekit_0.4.3_iphoneos-arm64.deb',
+        'size': 377858,
+        'sha256': '19e8423b16a2a0f8f79b98cb209a65e3dd8b7d14fdf38369090b4d53a41d6941',
+    },
 }
 # Procursus prep_bootstrap.sh runs /var/jb/usr/libexec/firmware, which
 # installs these virtual packages into dpkg status.  The builder skips
@@ -303,6 +309,48 @@ def macho_cdhash(data, label):
     return signature_cdhash(signature, label)
 
 
+def thin_macho_arm64(data, label):
+    """Keep the arm64 slice of a fat Mach-O; the SM6115 target is not arm64e."""
+    if data[:4] != b'\xca\xfe\xba\xbe':
+        return data
+    if len(data) < 8:
+        raise JailbreakError('truncated fat Mach-O: ' + label)
+    count = struct.unpack_from('>I', data, 4)[0]
+    if not 1 <= count <= 16 or 8 + 20 * count > len(data):
+        raise JailbreakError('bad fat Mach-O header: ' + label)
+    for index in range(count):
+        cpu, subtype, offset, size, align = struct.unpack_from(
+            '>IIIII', data, 8 + 20 * index)
+        if cpu == 0x0100000c and (subtype & 0x00ffffff) == 0:
+            if not size or offset + size > len(data):
+                raise JailbreakError('truncated fat Mach-O slice: ' + label)
+            return data[offset:offset + size]
+    return data
+
+
+def macho_cdhashes(data, label):
+    """Return the highest-ranked CodeDirectory CDHash of every arm64 slice."""
+    if data[:4] == b'\xca\xfe\xba\xbe':
+        if len(data) < 8:
+            raise JailbreakError('truncated fat Mach-O: ' + label)
+        count = struct.unpack_from('>I', data, 4)[0]
+        if not 1 <= count <= 16 or 8 + 20 * count > len(data):
+            raise JailbreakError('bad fat Mach-O header: ' + label)
+        hashes = []
+        for index in range(count):
+            cpu, subtype, offset, size, align = struct.unpack_from(
+                '>IIIII', data, 8 + 20 * index)
+            if offset + size > len(data) or size < 32:
+                raise JailbreakError('truncated fat Mach-O slice: ' + label)
+            cd = macho_cdhash(data[offset:offset + size],
+                              '%s[%d]' % (label, index))
+            if cd:
+                hashes.append(cd)
+        return hashes
+    cd = macho_cdhash(data, label)
+    return [cd] if cd else []
+
+
 def patch_macho_page(data, offset, replacement, label):
     """Replace bytes in a thin arm64 Mach-O and re-hash its ad-hoc page."""
     if len(data) < 32 or data[:4] != b'\xcf\xfa\xed\xfe':
@@ -502,10 +550,11 @@ def collect_deb_package(entries, machos, deb_path, expected):
             package_paths.append('/var/jb/' + relative)
         elif item.isfile():
             body = data_tar.extractfile(item).read()
+            body = thin_macho_arm64(body, addon_name)
             add_entry(entries, addon_name, TYPE_FILE, mode, body)
-            cd = macho_cdhash(body, addon_name)
-            if cd:
-                machos[addon_name] = cd
+            for index, cd in enumerate(macho_cdhashes(body, addon_name)):
+                key = addon_name if index == 0 else '%s#%d' % (addon_name, index)
+                machos[key] = cd
             package_paths.append('/var/jb/' + relative)
             md5s.append(f'{hashlib.md5(body).hexdigest()}  var/jb/{relative}')
         else:
@@ -739,6 +788,21 @@ PWD_MKDB_JOB = {
     'ProcessType': 'Background',
     'ThrottleInterval': 0,
 }
+TWEAK_LOADER_JOB_KEY = '/System/Library/LaunchDaemons/org.unixnu.gta4l-tweak-loader.plist'
+TWEAK_LOADER_JOB = {
+    'Label': 'org.unixnu.gta4l-tweak-loader',
+    'ProgramArguments': [
+        '/var/jb/bin/sh', '-c',
+        'if [ -x /var/jb/usr/libexec/ellekit/loader ]; then exec /var/jb/usr/libexec/ellekit/loader; fi'
+    ],
+    'RunAtLoad': True,
+    'UserName': 'root',
+    'Umask': 0o022,
+    'ProcessType': 'Background',
+    'ThrottleInterval': 0,
+    'StandardOutPath': '/var/jb/var/log/ellekit-loader.out',
+    'StandardErrorPath': '/var/jb/var/log/ellekit-loader.err',
+}
 
 
 def sign_launchd_plist(plist, template):
@@ -788,8 +852,8 @@ def sign_launchd_plist(plist, template):
     return bytes(out)
 
 
-def add_pwd_mkdb_job(entries, machos):
-    """Add the one-shot pwd_mkdb LaunchDaemon to the owner launchd cache."""
+def add_launchd_jobs(entries, machos):
+    """Add the owner LaunchDaemons (pwd_mkdb and ElleKit loader) to launchd."""
     plist_entry = entries.get('xpc/launchd.plist')
     sig_entry = entries.get('xpc/launchd.plist.sig')
     if plist_entry is None or sig_entry is None or not plist_entry['data'] or not sig_entry['data']:
@@ -798,11 +862,17 @@ def add_pwd_mkdb_job(entries, machos):
     jobs = cache.get('LaunchDaemons')
     if not isinstance(jobs, dict):
         raise JailbreakError('launchd cache lacks LaunchDaemons')
-    if jobs.get(PWD_MKDB_JOB_KEY) == PWD_MKDB_JOB:
+    added = False
+    for key, job in ((PWD_MKDB_JOB_KEY, PWD_MKDB_JOB),
+                     (TWEAK_LOADER_JOB_KEY, TWEAK_LOADER_JOB)):
+        if jobs.get(key) == job:
+            continue
+        if key in jobs:
+            raise JailbreakError('launchd cache already owns ' + job['Label'])
+        jobs[key] = dict(job)
+        added = True
+    if not added:
         return
-    if PWD_MKDB_JOB_KEY in jobs:
-        raise JailbreakError('launchd cache already owns pwd_mkdb job')
-    jobs[PWD_MKDB_JOB_KEY] = dict(PWD_MKDB_JOB)
     plist = plistlib.dumps(cache, fmt=plistlib.FMT_BINARY, sort_keys=False)
     signature = sign_launchd_plist(plist, sig_entry['data'])
     for name, body in (('xpc/launchd.plist', plist), ('xpc/launchd.plist.sig', signature)):
@@ -958,6 +1028,7 @@ def build(args):
     troll = verify_input('trollstorelite', args.trollstorelite_deb)
     ldid = verify_input('ldid', args.ldid)
     verify_input('libkrw0_tfp0', args.libkrw0_tfp0_deb)
+    verify_input('ellekit', args.ellekit_deb)
     entries = {}
     machos = {}
     add_entry(entries, 'jb', TYPE_DIR, 0o755)
@@ -966,6 +1037,10 @@ def build(args):
     krw_info = collect_deb_package(entries, machos, args.libkrw0_tfp0_deb, {
         'label': 'libkrw0-tfp0',
         'control': ('libkrw0-tfp0', '1.1.1-2', 'iphoneos-arm64'),
+    })
+    ellekit_info = collect_deb_package(entries, machos, args.ellekit_deb, {
+        'label': 'ellekit',
+        'control': ('ellekit', '0.4.3', 'iphoneos-arm64'),
     })
     # Sileo identifies the Procursus rootless bootstrap through a jailbreak marker; without it it
     # falls back to rootful paths (/bin/mkdir etc., absent on iOS 18) and cannot create sileolists.
@@ -988,7 +1063,7 @@ def build(args):
     for path in args.extra_addon or []:
         collect_extra_addon(entries, machos, Path(path))
         extras.append(str(path))
-    add_pwd_mkdb_job(entries, machos)
+    add_launchd_jobs(entries, machos)
     addon = build_addon(entries)
     parsed = parse_addon_v3(addon)
     if len(parsed) != len(entries):
@@ -1012,6 +1087,7 @@ def build(args):
         'sileo': sileo_info,
         'trollstorelite': troll_info,
         'libkrw0_tfp0': krw_info,
+        'ellekit': ellekit_info,
         'virtual_packages': [name for name, _, _ in VIRTUAL_PACKAGES],
         'extra_addons': extras,
         'machos': len(machos),
@@ -1082,6 +1158,7 @@ def main():
     parser.add_argument('--sileo-deb', type=Path, default=ROOT / 'out/gta4l/apps-18/inputs' / PINS['sileo']['file'])
     parser.add_argument('--trollstorelite-deb', type=Path, default=INPUTS / PINS['trollstorelite']['file'])
     parser.add_argument('--libkrw0-tfp0-deb', type=Path, default=INPUTS / PINS['libkrw0_tfp0']['file'])
+    parser.add_argument('--ellekit-deb', type=Path, default=INPUTS / PINS['ellekit']['file'])
     parser.add_argument('--ldid', type=Path, default=INPUTS / PINS['ldid']['file'])
     parser.add_argument('--base-trust', type=Path,
                         default=ROOT / 'out/gta4l/original-static-system-trust-22H390/original-static-system.bundle')

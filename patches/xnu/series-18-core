@@ -94,6 +94,7 @@ device:patches/xnu-11417/gta4l-default-gpu-addon-no-lc.patch
 device:patches/xnu-11417/gta4l-jailbreak-addon.patch
 device:patches/xnu-11417/gta4l-jailbreak-sandbox.patch
 device:patches/xnu-11417/gta4l-jailbreak-persona.patch
+device:patches/xnu-11417/gta4l-jailbreak-amfi.patch
 device:patches/xnu/gta4l-usb.patch
 device:patches/xnu/gta4l-wifi-probe.patch
 device:patches/xnu-11417/gta4l-wifi-network-family.patch

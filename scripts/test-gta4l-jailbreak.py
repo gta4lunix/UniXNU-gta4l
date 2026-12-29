@@ -18,6 +18,7 @@ BUILDER = ROOT / 'scripts' / 'build-gta4l-jailbreak.py'
 PATCH = ROOT / 'patches' / 'xnu-11417' / 'gta4l-jailbreak-addon.patch'
 SANDBOX = ROOT / 'patches' / 'xnu-11417' / 'gta4l-jailbreak-sandbox.patch'
 PERSONA = ROOT / 'patches' / 'xnu-11417' / 'gta4l-jailbreak-persona.patch'
+AMFI = ROOT / 'patches' / 'xnu-11417' / 'gta4l-jailbreak-amfi.patch'
 STAGED = ROOT / 'patches' / 'xnu-11417' / 'gta4l-staged-apps.patch'
 SERIES18 = [ROOT / 'patches' / 'xnu' / 'series-18',
             ROOT / 'patches' / 'xnu' / 'series-18-core']
@@ -28,7 +29,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--require', action='store_true')
     args = parser.parse_args()
-    paths = [BUILDER, PATCH, SANDBOX, PERSONA, STAGED, *SERIES18, SERIES17]
+    paths = [BUILDER, PATCH, SANDBOX, PERSONA, AMFI, STAGED, *SERIES18, SERIES17]
     for path in paths:
         if not path.is_file():
             if args.require:
@@ -50,12 +51,15 @@ def main():
             'parse_addon_v3', 'build_trust', 'MAX_ENTRIES = 8192',
             "'staged/'", 'TYPE_SYMLINK', 'patch_trollstorelite',
             'patch_macho_page', 'signature_cdhash', 'TROLLSTORE_PATCH_OFFSET = 0x4580',
-            'jb/.installed_dopamine', 'add_pwd_mkdb_job', 'pwd_mkdb',
+            'jb/.installed_dopamine', 'add_launchd_jobs', 'pwd_mkdb',
             'org.unixnu.gta4l-pwd-mkdb', 'sign_launchd_plist',
+            'org.unixnu.gta4l-tweak-loader', 'ellekit_0.4.3_iphoneos-arm64.deb',
+            '19e8423b16a2a0f8f79b98cb209a65e3dd8b7d14fdf38369090b4d53a41d6941',
+            'ellekit-loader', '/var/jb/usr/libexec/ellekit/loader',
             'libkrw0-tfp0_1.1.1-2_iphoneos-arm64.deb',
             'be27d936f73ee220160058cac7f7360988232da1053979ffaa7651a14f15ec80',
             'VIRTUAL_PACKAGES', 'add_virtual_packages', 'collect_deb_package',
-            'libkrw0_tfp0',
+            'libkrw0_tfp0', 'ellekit', 'macho_cdhashes', 'thin_macho_arm64',
             "bytes.fromhex('1f2003d5')"):
         assert needle in builder, needle
     patch = PATCH.read_text()
@@ -64,7 +68,7 @@ def main():
             'native_jb_addon_write', 'native_jb_addon_prefs',
             'native_staged_apps_prefs_apply', 'SBShowNonDefaultSystemApps',
             '/private/var/jb', '/private/var/staged_system_apps',
-            'gta4l-jb-18-v3', 'staged/', 'native_gpu_addon_install_v3',
+            'gta4l-jb-18-v4', 'staged/', 'native_gpu_addon_install_v3',
             'GTA4L-JB:', 'struct symlink_args request = {.path = scratch, .link = scratch + 0x800};',
             'copyout(target_buf, request.path,', 'copyout(path, request.link,'):
         assert needle in patch, needle
@@ -80,6 +84,14 @@ def main():
             'px_persona->pspi_uid == 0', 'SPAWN_SUBSYSTEM_ROOT_ENTITLEMENT',
             'IOCurrentTaskHasEntitlement(SPAWN_SUBSYSTEM_ROOT_ENTITLEMENT)'):
         assert needle in persona, needle
+    amfi = AMFI.read_text()
+    for needle in (
+            'mac_policy_is_amfi', 'mac_proc_check_get_task',
+            'mpo_vnode_check_signature',
+            'mpo_file_check_library_validation', 'mpo_file_check_mmap',
+            'mpo_proc_check_get_task_with_flavor',
+            'AppleMobileFileIntegrity'):
+        assert needle in amfi, needle
     staged = STAGED.read_text()
     assert 'gta4l-apps-18-ls-v8' in staged
     for series in SERIES18:
@@ -88,14 +100,17 @@ def main():
         entry = 'device:patches/xnu-11417/gta4l-jailbreak-addon.patch'
         sandbox_entry = 'device:patches/xnu-11417/gta4l-jailbreak-sandbox.patch'
         persona_entry = 'device:patches/xnu-11417/gta4l-jailbreak-persona.patch'
+        amfi_entry = 'device:patches/xnu-11417/gta4l-jailbreak-amfi.patch'
         assert lines.count(entry) == 1, series.name
         assert lines.count(sandbox_entry) == 1, series.name
         assert lines.count(persona_entry) == 1, series.name
-        assert lines.index(entry) < lines.index(sandbox_entry) < lines.index(persona_entry) < lines.index('device:patches/xnu/gta4l-usb.patch')
+        assert lines.count(amfi_entry) == 1, series.name
+        assert lines.index(entry) < lines.index(sandbox_entry) < lines.index(persona_entry) < lines.index(amfi_entry) < lines.index('device:patches/xnu/gta4l-usb.patch')
         assert lines.index('device:patches/xnu-11417/gta4l-staged-apps.patch') < lines.index(entry)
     assert 'gta4l-jailbreak-addon.patch' not in SERIES17.read_text()
     assert 'gta4l-jailbreak-sandbox.patch' not in SERIES17.read_text()
     assert 'gta4l-jailbreak-persona.patch' not in SERIES17.read_text()
+    assert 'gta4l-jailbreak-amfi.patch' not in SERIES17.read_text()
     result = subprocess.run([sys.executable, '-B', str(BUILDER), '--self-test'],
                             capture_output=True, text=True)
     if result.returncode:
