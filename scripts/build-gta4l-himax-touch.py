@@ -140,7 +140,7 @@ def write_generated_firmware():
     embed = os.environ.get('GTA4L_HIMAX_EMBED', '0') == '1'
     for token, sha, required in PANELS:
         path = FIRMWARE_DIR / f'Himax_firmware_{token}.bin'
-        fw, cid, pv, customer, x, y = IDENTITY.get(token, (0, 0, 0, None, 0, 0))
+        fw, cid, pv, customer, x, y = IDENTITY.get(token, (0, 0, 0, None, 1200, 2000))
         cust = f'"{customer}"' if customer else '0'
         if not embed or not path.is_file():
             if embed and required:
