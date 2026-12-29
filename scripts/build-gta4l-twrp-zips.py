@@ -424,6 +424,15 @@ umount /sdcard 2>/dev/null || true
 umount /data/media 2>/dev/null || true
 umount /data 2>/dev/null || true
 
+check_userdata_unmounted() {{
+  if grep -Eq '[[:space:]](/data|/sdcard|/data/media)[[:space:]]' /proc/mounts; then
+    abort "Userdata remains mounted; refusing to overwrite it."
+  else
+    [ "$?" -eq 1 ] || abort "Cannot verify userdata mounts; refusing to overwrite it."
+  fi
+}}
+check_userdata_unmounted
+
 BOOT_DEV="$(resolve_block boot "${{GTA4L_BOOT_DEV:-}}")"
 USERDATA_DEV="$(resolve_block userdata "${{GTA4L_USERDATA_DEV:-}}")"
 ui_print "BOOT:     $BOOT_DEV"
@@ -495,6 +504,7 @@ wipe_userdata() {{
 }}
 
 confirm_wipe
+check_userdata_unmounted
 wipe_userdata
 
 ui_print "Writing iPadOS 18.7.12 SHNGROOT userdata image (~10.15 GiB, takes several minutes)..."

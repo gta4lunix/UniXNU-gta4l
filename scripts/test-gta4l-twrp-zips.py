@@ -11,6 +11,7 @@ garbage in the Data store area and all safety refusal cases).
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import stat
 import struct
@@ -119,7 +120,10 @@ class TwrpZipTests(unittest.TestCase):
             self.assertIsNone(zf.testzip())
             script = zf.read('META-INF/com/google/android/update-binary').decode('utf-8')
         p = self.work / name
-        p.write_text(script)
+        # A fixture keeps recovery mount checks independent of the host OS.
+        self.mounts = self.work / 'mounts'
+        self.mounts.write_text('/dev/card /external_sd exfat rw 0 0\n')
+        p.write_text(script.replace('/proc/mounts', shlex.quote(str(self.mounts))))
         p.chmod(0o755)
         return p
 
@@ -269,12 +273,37 @@ if userdata_blocks invalid; then exit 1; fi
             f.write(b'KEEP_ANDROID_DATA')
         install_shims(bin_dir, 'gta4l', '/dev/input/event1: EV_KEY KEY_VOLUMEDOWN DOWN')
         env_cancel = dict(env, GTA4L_BOOT_DEV=str(boot_dev), GTA4L_USERDATA_DEV=str(ud_dev))
+        for mount in ('/data', '/data/media', '/sdcard', None):
+            with self.subTest(mount=mount):
+                if mount:
+                    self.mounts.write_text(f'/dev/mock {mount} ext4 rw 0 0\n')
+                else:
+                    self.mounts.unlink()
+                result = subprocess.run(['sh', str(u1), '3', '1', str(self.first_zip)],
+                                        env=env_cancel, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('refusing to overwrite', result.stdout)
+                self.assertNotIn('Press VOLUME UP', result.stdout)
+        self.mounts.write_text('/dev/card /external_sd exfat rw 0 0\n')
         r_voldown = subprocess.run(['sh', str(u1), '3', '1', str(self.first_zip)],
                                    env=env_cancel, capture_output=True, text=True)
         self.assertNotEqual(r_voldown.returncode, 0)
         self.assertIn('Volume Down', r_voldown.stdout + r_voldown.stderr)
         with ud_dev.open('rb') as f:
             self.assertEqual(f.read(17), b'KEEP_ANDROID_DATA')
+
+        # Recovery can remount storage while waiting for the confirmation key.
+        (bin_dir / 'getevent').write_text(
+            '#!/bin/sh\necho "/dev/mock /data ext4 rw 0 0" > "$TEST_MOUNTS"\n'
+            'echo "/dev/input/event1: EV_KEY KEY_VOLUMEUP DOWN"\n')
+        result = subprocess.run(['sh', str(u1), '3', '1', str(self.first_zip)],
+                                env=dict(env_cancel, TEST_MOUNTS=str(self.mounts)),
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Userdata remains mounted', result.stdout)
+        with ud_dev.open('rb') as f:
+            self.assertEqual(f.read(17), b'KEEP_ANDROID_DATA')
+        self.mounts.write_text('/dev/card /external_sd exfat rw 0 0\n')
 
         # Timeout (no keypress) cancels wipe without modifying userdata.
         install_shims(bin_dir, 'gta4l', '')
