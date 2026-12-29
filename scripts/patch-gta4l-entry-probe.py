@@ -477,10 +477,6 @@ _start:
     for va, value in expected.items():
         if word(va) != value:
             raise SystemExit(f'{va:#x} holds {word(va):#010x}, expected {value:#010x}: not the kernel these probes are for')
-    for va in CAVES.values():
-        if any(data[file_offset(va):file_offset(va) + CAVE_SIZE]):
-            raise SystemExit(f'Padding at {va:#x} is not empty')
-
     # (site, cave stage, symbols the cave is linked with)
     sites = []
     if not args.no_entry_bars:
@@ -497,6 +493,10 @@ _start:
     else:
         sites.append((AFTER_MMU_VA, 3, {'target': AFTER_MMU_VA + 4}))
         description = f'stage 3 reset {args.reset_delay} s after the MMU is on'
+    for _, stage, _ in sites:
+        va = CAVES[stage]
+        if any(data[file_offset(va):file_offset(va) + CAVE_SIZE]):
+            raise SystemExit(f'Padding at {va:#x} is not empty')
 
     with tempfile.TemporaryDirectory() as tmp:
         for site, stage, symbols in sites:
