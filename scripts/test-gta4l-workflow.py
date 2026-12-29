@@ -30,7 +30,7 @@ PROFILE_17 = 'ipados-17.7.11-21H461'
 ACTIONS = {
     'actions/checkout': '3d3c42e5aac5ba805825da76410c181273ba90b1',
     'actions/setup-python': '6d4fd22b20465ccc0f7354476588e8df7c9ca0e0',
-    'actions/cache': '55cc345863c7cc4c66a329aec7e433d2d1c52a9',
+    'actions/cache': '55cc8345863c7cc4c66a329aec7e433d2d1c52a9',
     'actions/upload-artifact': 'cf430e030ddbb5b0abf93d22962f4752f3646cd9',
 }
 NEUTRAL_STEP = 'Stage neutral workspace and apply component patches'
@@ -133,6 +133,7 @@ class WorkflowTests(unittest.TestCase):
             if uses is not None:
                 action, _, ref = uses.partition('@')
                 self.assertIn(action, ACTIONS, uses)
+                self.assertRegex(ref, r'^[0-9a-f]{40}$', uses)
                 self.assertEqual(ref, ACTIONS[action], uses)
             ref = step.get('with', {}).get('ref')
             if ref is not None:
