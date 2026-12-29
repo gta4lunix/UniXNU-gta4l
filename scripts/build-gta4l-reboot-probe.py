@@ -45,7 +45,7 @@ args = list(record['arguments'])
 args[args.index(record['file'])] = str(MAIN)
 args[args.index('-o') + 1] = str(OUT / 'Gta4lRebootProbe.o')
 args += ['-Wall', '-Wextra', '-Werror', '-Wno-missing-include-dirs',
-         '-Wno-cast-qual', '-Wno-unsafe-buffer-usage', '-Wno-shadow-header']
+         '-Wno-cast-qual', '-Wno-unsafe-buffer-usage', '-Wno-unknown-warning-option', '-Wno-shadow-header']
 subprocess.run(args, cwd=record['directory'], check=True)
 ARCHIVE.unlink(missing_ok=True)
 subprocess.run(['ar', 'rcs', str(ARCHIVE), str(OUT / 'Gta4lRebootProbe.o')],

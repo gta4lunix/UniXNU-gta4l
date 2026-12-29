@@ -242,7 +242,7 @@ def main():
             arguments += ['-I', str(include)]
         arguments += ['-Wall', '-Wextra', '-Wno-missing-include-dirs',
                       '-Wno-cast-qual', '-Wno-unsafe-buffer-usage',
-                      '-Wno-shadow-header']
+                      '-Wno-unknown-warning-option', '-Wno-shadow-header']
         subprocess.run(arguments, cwd=record['directory'], check=True)
         objects.append(item['object'])
         source_records.append({

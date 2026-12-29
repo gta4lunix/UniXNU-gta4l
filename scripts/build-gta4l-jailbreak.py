@@ -118,6 +118,16 @@ TRIM_FILES = {
     'usr/sbin/visudo', 'usr/sbin/sudo_logsrvd', 'usr/sbin/sudo_sendlog',
     'usr/bin/cvtsudoers', 'usr/bin/vi', 'usr/bin/ex-vi', 'usr/bin/ex',
     'usr/bin/vim', 'usr/bin/view', 'usr/bin/rview',
+    # Non-essential coreutils/findutils/diffutils trimmed for 80 MiB payload
+    # headroom across Linux and macOS Xcode kernel builds (reinstallable via Sileo).
+    'usr/bin/vdir', 'usr/bin/dir', 'usr/bin/locate', 'usr/bin/updatedb',
+    'usr/bin/ptx', 'usr/bin/csplit', 'usr/bin/tac', 'usr/bin/nl',
+    'usr/bin/pr', 'usr/bin/factor', 'usr/bin/pax', 'usr/bin/sdiff',
+    'usr/bin/diff3', 'usr/bin/shred', 'usr/bin/shuf', 'usr/bin/tsort',
+    'usr/bin/numfmt', 'usr/bin/fmt', 'usr/bin/fold', 'usr/bin/join',
+    'usr/bin/paste', 'usr/bin/comm', 'usr/bin/unexpand', 'usr/bin/expand',
+    'usr/bin/od', 'usr/bin/b2sum', 'usr/bin/sum', 'usr/bin/dircolors',
+    'usr/bin/pinky', 'usr/bin/users', 'usr/bin/who',
 }
 # TrollStore Lite calls chineseWifiFixup() before UIApplicationMain; the
 # unsupported CoreTelephony policy call hung the full TrollStore on Gen151,

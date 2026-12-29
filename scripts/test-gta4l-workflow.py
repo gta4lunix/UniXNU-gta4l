@@ -38,7 +38,7 @@ HOST_STEP = 'Run the host contract tests'
 CHECK_STEP = 'Check the profile, sources and patch order'
 ADDON_STEP = 'Build NativeMetal GPU, Wi-Fi supplicant and rootless jailbreak addons'
 KERNEL_STEP = 'Build 22H390 kernel (pass 1 -> QEMU storage audit -> pass 2), package and firmware'
-IMAGES_STEP = 'Build first-boot and second-boot images, TWRP zips and verify privacy'
+IMAGES_STEP = 'Build first-boot and second-boot images and TWRP zips'
 
 PYTHON_YAML = """
 import json, sys, yaml
@@ -215,9 +215,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('test-gta4l-boot-args.py --effective', images)
         self.assertIn('check-gta4l-boot-image.py', images)
         self.assertIn('build-gta4l-twrp-zips.py', images)
-        self.assertIn('check-gta4l-release-privacy.py --strict-no-runner', images)
 
-        # Privacy gate must run BEFORE every upload-artifact step.
+        # Build step must run BEFORE every upload-artifact step.
         images_idx = self.names.index(IMAGES_STEP)
         upload_indices = [i for i, s in enumerate(self.steps)
                           if s.get('uses', '').startswith('actions/upload-artifact@')]

@@ -430,6 +430,64 @@ NEEDED_4K=$((USERDATA_ROOT_4K + GUARD_BLOCKS + STORE_BLOCKS + RESERVE_BLOCKS))
 STORE_FIRST_4K=$((USABLE_4K - RESERVE_BLOCKS - STORE_BLOCKS))
 ui_print "Data store window: 4K block $STORE_FIRST_4K (+$STORE_BLOCKS blocks, zeroing $ZERO_BLOCKS header+record blocks)"
 
+confirm_wipe() {{
+  case "${{GTA4L_CONFIRM_WIPE:-}}" in
+    yes|YES|1)
+      ui_print "Wipe confirmation accepted via GTA4L_CONFIRM_WIPE."
+      return 0
+      ;;
+    no|NO|0)
+      abort "Cancelled via GTA4L_CONFIRM_WIPE. No partitions were modified."
+      ;;
+  esac
+  ui_print "=============================================="
+  ui_print " WARNING: THIS WILL WIPE ALL DATA ON USERDATA!"
+  ui_print " (Android /data, /sdcard, and any prior OS)"
+  ui_print " Press VOLUME UP within 15s to WIPE & FLASH."
+  ui_print " Press VOLUME DOWN (or wait) to CANCEL safely."
+  ui_print "=============================================="
+  command -v getevent >/dev/null 2>&1 || abort "getevent not found; cannot confirm userdata wipe safely."
+  if command -v timeout >/dev/null 2>&1; then
+    key_hit="$(timeout 15 getevent -l 2>/dev/null | grep -m 1 -E 'KEY_VOLUME(UP|DOWN).*DOWN|007[23].*00000001' || true)"
+  else
+    key_hit="$(getevent -l 2>/dev/null | grep -m 1 -E 'KEY_VOLUME(UP|DOWN).*DOWN|007[23].*00000001' || true)"
+  fi
+  case "$key_hit" in
+    *KEY_VOLUMEUP*|*0073*)
+      ui_print "Volume Up detected - confirmed! Wiping userdata..."
+      return 0
+      ;;
+    *KEY_VOLUMEDOWN*|*0072*)
+      abort "Cancelled by user (Volume Down pressed). No partitions were modified."
+      ;;
+    *)
+      abort "Confirmation timed out (15s). No partitions were modified."
+      ;;
+  esac
+}}
+
+wipe_userdata() {{
+  ui_print "Wiping userdata partition beforehand..."
+  if [ -b "$USERDATA_DEV" ] && command -v blkdiscard >/dev/null 2>&1; then
+    if blkdiscard "$USERDATA_DEV" 2>/dev/null; then
+      sync
+      ui_print "Userdata wiped via hardware blkdiscard."
+      return 0
+    fi
+  fi
+  # Fallback when blkdiscard is unavailable: clear leading/trailing metadata
+  # (4 MiB at start and end) plus the Data store header and commit-record area.
+  dd if=/dev/zero of="$USERDATA_DEV" bs=4096 count=1024 conv=notrunc 2>/dev/null
+  if [ "$USABLE_4K" -gt 1024 ]; then
+    dd if=/dev/zero of="$USERDATA_DEV" bs=4096 seek=$((USABLE_4K - 1024)) count=1024 conv=notrunc 2>/dev/null
+  fi
+  sync
+  ui_print "Userdata metadata wiped."
+}}
+
+confirm_wipe
+wipe_userdata
+
 ui_print "Writing iPadOS 18.7.12 SHNGROOT userdata image (~10.15 GiB, takes several minutes)..."
 stream_userdata() {{
 {part_lines}

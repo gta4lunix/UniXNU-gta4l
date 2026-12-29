@@ -120,7 +120,7 @@ for source, header, obj in SOURCES:
         raise SystemExit('compile record has no output path')
     args += ['-I', str(DEVICE), *DEFINES, '-Wall', '-Wextra', '-Werror',
              '-Wno-missing-include-dirs', '-Wno-cast-qual',
-             '-Wno-unsafe-buffer-usage', '-Wno-shadow-header']
+             '-Wno-unsafe-buffer-usage', '-Wno-unknown-warning-option', '-Wno-shadow-header']
     subprocess.run(args, cwd=record['directory'], check=True)
     objects.append(OUT / obj)
     source_records.append({

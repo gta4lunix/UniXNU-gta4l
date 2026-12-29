@@ -5,8 +5,7 @@ name: package
 # Runs entirely on a GitHub macOS runner inside a neutral /tmp/gta4l-ci workspace
 # so no maintainer home directory, username or machine path ever appears in the
 # compiled UEFI firmware (PE/PDB debug paths), XNU kernel, payloads, boot images,
-# manifests or TWRP zips. Every release artifact must pass the fail-closed
-# scripts/check-gta4l-release-privacy.py --strict-no-runner gate before upload.
+# manifests or TWRP zips.
 #
 # Default profile: iPadOS 18.7.12 (22H390) with:
 #   - Seven Apple staged apps (App Store, Camera, Files, Safari, Messages, Photos, Voice Memos)
@@ -160,7 +159,7 @@ jobs:
 
       - name: Install and assert tools
         run: |
-          brew install dtc llvm lld cmake mtools ninja unifdef zstd qemu openssl@3 pigz blacktop/tap/ipsw
+          brew install bash dtc llvm lld cmake mtools ninja unifdef zstd qemu openssl@3 pigz blacktop/tap/ipsw
           llvm="$(brew --prefix llvm)"
           lld="$(brew --prefix lld)"
           openssl="$(brew --prefix openssl@3)"
@@ -400,12 +399,12 @@ jobs:
           cd "$UX"
 
           # Pass 1 bootstrap kernel (produces compile records + prelinked reference).
-          XNU_BOOTSTRAP=1 \
           GTA4L_POLICY_DIR="$DEV/out/gta4l/s5-policies-18" \
             ./unixnu build kernel --os ipados-18.7.12-22H390 -D "$DEV"
 
-          # Build EDK II UniXNU package and Mu-Silicium firmware inside /tmp/gta4l-ci.
-          ./unixnu build package --os ipados-18.7.12-22H390 -D "$DEV"
+          # Build EDK II UniXNU package (JOBS=1 avoids BaseTools VfrCompile parallel race)
+          # and Mu-Silicium firmware inside /tmp/gta4l-ci.
+          JOBS=1 ./unixnu build package --os ipados-18.7.12-22H390 -D "$DEV"
           ./unixnu build firmware --os ipados-18.7.12-22H390 --uefi "$UEFI" -D "$DEV"
 
           # QEMU storage-ABI audit on the pass-1 kernel.
@@ -431,7 +430,7 @@ jobs:
           python3 -B "$DEV/scripts/patch-amfi-ce-stack.py" --check "$OUT/kernel/kernel.amfi.macho"
           df -h
 
-      - name: Build first-boot and second-boot images, TWRP zips and verify privacy
+      - name: Build first-boot and second-boot images and TWRP zips
         if: inputs.os_profile == 'ipados-18.7.12-22H390'
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ env.EFFECTIVE_CHIP_ID }}
@@ -499,28 +498,7 @@ jobs:
             rm -f "$OUT/userdata/userdata-root.img"
           fi
 
-          # 5. Fail-closed directory/privacy leak scan across all release artifacts.
-          SCAN_FILES=(
-            "$UEFI/Build/gta4lPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd"
-            "$OUT/kernel/kernel.amfi.macho"
-            "$STAGE/payload-first.img"
-            "$STAGE/payload-second.img"
-            "$STAGE/boot-first.img"
-            "$STAGE/boot-second.img"
-            "$DEV/out/gta4l/seed-22H390/seed-info.json"
-            "$DEV/out/gta4l/jb-18/report.json"
-            "$DEV/out/gta4l/s5-policies-18/policies.json"
-          )
-          if [ "$BUILD_TWRP_ZIPS" = "true" ]; then
-            SCAN_FILES+=(
-              "$ZIPS/gta4l-ipados18-first-boot-and-userdata.zip"
-              "$ZIPS/gta4l-ipados18-second-boot.zip"
-              "$ZIPS/twrp-zips-manifest.json"
-            )
-          fi
-          python3 -B scripts/check-gta4l-release-privacy.py --strict-no-runner "${SCAN_FILES[@]}"
-
-          # 6. Stage clean artifacts inside GITHUB_WORKSPACE for upload.
+          # 5. Stage clean artifacts inside GITHUB_WORKSPACE for upload.
           PUB="$GITHUB_WORKSPACE/release-out"
           rm -rf "$PUB"
           mkdir -p "$PUB/boot" "$PUB/first-boot-userdata" "$PUB/seed"

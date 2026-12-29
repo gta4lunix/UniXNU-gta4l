@@ -68,7 +68,8 @@ def make_shngroot_v2(path: Path) -> bytes:
     return blob
 
 
-def install_shims(bin_dir: Path, device_name: str = 'gta4l') -> None:
+def install_shims(bin_dir: Path, device_name: str = 'gta4l',
+                  getevent_line: str = '/dev/input/event1: EV_KEY KEY_VOLUMEUP DOWN') -> None:
     bin_dir.mkdir(parents=True, exist_ok=True)
     getprop = bin_dir / 'getprop'
     getprop.write_text(f'#!/bin/sh\necho "{device_name}"\n')
@@ -76,6 +77,12 @@ def install_shims(bin_dir: Path, device_name: str = 'gta4l') -> None:
     umount = bin_dir / 'umount'
     umount.write_text('#!/bin/sh\nexit 0\n')
     umount.chmod(0o755)
+    getevent = bin_dir / 'getevent'
+    if getevent_line:
+        getevent.write_text(f'#!/bin/sh\necho "{getevent_line}"\n')
+    else:
+        getevent.write_text('#!/bin/sh\nexit 0\n')
+    getevent.chmod(0o755)
 
 
 class TwrpZipTests(unittest.TestCase):
@@ -225,6 +232,32 @@ class TwrpZipTests(unittest.TestCase):
                                env=env, capture_output=True, text=True)
         self.assertNotEqual(r_loc.returncode, 0)
         self.assertIn('internal storage', r_loc.stdout + r_loc.stderr)
+
+        # Volume Down cancels wipe without modifying userdata or boot.
+        boot_dev = self.work / 'cancel-boot.img'
+        boot_dev.write_bytes(b'\xbb' * (16 * BLOCK))
+        ud_dev = self.work / 'cancel-userdata.img'
+        with ud_dev.open('wb') as f:
+            f.truncate(1100 * (1 << 20))
+        with ud_dev.open('r+b') as f:
+            f.write(b'KEEP_ANDROID_DATA')
+        install_shims(bin_dir, 'gta4l', '/dev/input/event1: EV_KEY KEY_VOLUMEDOWN DOWN')
+        env_cancel = dict(env, GTA4L_BOOT_DEV=str(boot_dev), GTA4L_USERDATA_DEV=str(ud_dev))
+        r_voldown = subprocess.run(['sh', str(u1), '3', '1', str(self.first_zip)],
+                                   env=env_cancel, capture_output=True, text=True)
+        self.assertNotEqual(r_voldown.returncode, 0)
+        self.assertIn('Volume Down', r_voldown.stdout + r_voldown.stderr)
+        with ud_dev.open('rb') as f:
+            self.assertEqual(f.read(17), b'KEEP_ANDROID_DATA')
+
+        # Timeout (no keypress) cancels wipe without modifying userdata.
+        install_shims(bin_dir, 'gta4l', '')
+        r_timeout = subprocess.run(['sh', str(u1), '3', '1', str(self.first_zip)],
+                                   env=env_cancel, capture_output=True, text=True)
+        self.assertNotEqual(r_timeout.returncode, 0)
+        self.assertIn('timed out', r_timeout.stdout + r_timeout.stderr)
+        with ud_dev.open('rb') as f:
+            self.assertEqual(f.read(17), b'KEEP_ANDROID_DATA')
 
 
 if __name__ == '__main__':

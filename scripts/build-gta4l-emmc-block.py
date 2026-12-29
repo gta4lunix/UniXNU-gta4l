@@ -569,15 +569,72 @@ def qualification_state() -> dict:
     return state
 
 
+BOOTSTRAP_DATA_SYMBOLS = (
+    '__ZN20IOBlockStorageDevice10gMetaClassE',
+    '__ZTV20IOBlockStorageDevice',
+)
+BOOTSTRAP_TEXT_SYMBOLS = (
+    '__ZN20IOBlockStorageDevice11requestIdleEv',
+    '__ZN20IOBlockStorageDevice13doSetPriorityEP26IOBlockStorageDeviceExtentjh',
+    '__ZN20IOBlockStorageDevice13setPropertiesEP8OSObject',
+    '__ZN20IOBlockStorageDevice20doGetProvisionStatusEyyPjP35IOBlockStorageProvisionDeviceExtenty',
+    '__ZN20IOBlockStorageDevice4initEP12OSDictionary',
+    '__ZN20IOBlockStorageDevice7doUnmapEP26IOBlockStorageDeviceExtentjj',
+    '__ZN20IOBlockStorageDeviceC2EPK11OSMetaClass',
+    '__ZN20IOBlockStorageDeviceD2Ev',
+    '__ZNK20IOBlockStorageDevice11getPropertyEPK8OSSymbol',
+    '_gta4l_emmc_touch_firmware',
+    '_gta4l_emmc_touch_firmware_panel',
+    '_gta4l_emmc_userdata_bounds',
+    '_gta4l_emmc_wifi_read',
+    '_gta4l_emmc_wifi_ready',
+    '_gta4l_log_flush_now',
+    '_gta4l_log_panic_flush',
+    '_gta4l_store_cut_mode',
+    '_gta4l_touch_vendor_find_partition',
+    '_gta4l_touch_vendor_read_file',
+    '_gta4l_touch_vendor_reason_string',
+    '_native_ufs_store_gpt_check',
+    '_native_ufs_store_mode',
+    '_native_ufs_store_open',
+    '_native_ufs_store_read',
+    '_native_ufs_store_sync',
+    '_native_ufs_store_write',
+    '_native_ufs_store_write_sector',
+    '_native_verified_block_manifest_sha384',
+    '_native_verified_block_root_authorized',
+    '_native_verified_block_volume_device',
+    '_native_verified_root_probe',
+)
+
+
 def bootstrap() -> None:
-    write_archive([])
+    objects = []
+    if POLICY_RECORD.is_file():
+        stub_s = OUT / 'BootstrapStub.s'
+        stub_o = OUT / 'BootstrapStub.o'
+        lines = ['.text', '.p2align 2']
+        for sym in BOOTSTRAP_TEXT_SYMBOLS:
+            lines += [f'.globl {sym}', f'{sym}:', '\tmov\tx0, #0', '\tret']
+        lines += ['.data', '.p2align 3']
+        for sym in BOOTSTRAP_DATA_SYMBOLS:
+            lines += [f'.globl {sym}', f'{sym}:', '\t.space 256']
+        stub_s.write_text('\n'.join(lines) + '\n')
+        policy = json.loads(POLICY_RECORD.read_text().strip().rstrip(','))
+        flags = [a for a in policy['arguments'] if a.startswith('--target=')]
+        if not flags:
+            flags = ['-arch', 'arm64']
+        flags += ['-mkernel', '-miphoneos-version-min=18.0']
+        subprocess.run(tool_command('clang', *flags, '-c', str(stub_s), '-o', str(stub_o)), check=True)
+        objects = [stub_o]
+    write_archive(objects)
     personality = personality_state()
     report = {
         'mode': 'bootstrap no-op; rerun the kernel build to link the real adapter',
         'archive': {
             'path': str(ARCHIVE),
             'sha256': sha256(ARCHIVE),
-            'objects': [],
+            'objects': [o.name for o in objects],
         },
         'qualification': qualification_state(),
         'runtime_qualified': False,
@@ -585,8 +642,7 @@ def bootstrap() -> None:
         'personality': personality,
     }
     (OUT / 'build-report.json').write_text(json.dumps(report, indent=2) + '\n')
-    print('gta4l eMMC block: no compile record yet; linked an empty bootstrap '
-          'archive')
+    print('gta4l eMMC block: linked bootstrap stub archive for pass-1 audit')
     raise SystemExit(0)
 
 
@@ -680,27 +736,43 @@ for item in SOURCES:
 # adapter's imports resolve.
 stub_source = OUT / 'PendingTouchStub.s'
 stub_object = OUT / 'PendingTouchStub.o'
-stub_source.write_text(
-    '.text\n'
-    '.weak_definition __ZN14Gta4lEmmcBlock17touchFirmwareLoadEv\n'
-    '.globl __ZN14Gta4lEmmcBlock17touchFirmwareLoadEv\n'
-    '__ZN14Gta4lEmmcBlock17touchFirmwareLoadEv:\n'
-    '\tret\n'
-    '.weak_definition _gta4l_novatek_probe_line\n'
-    '.globl _gta4l_novatek_probe_line\n'
-    '_gta4l_novatek_probe_line:\n'
-    '\tmov\tw0, #0\n'
-    '\tret\n'
-    '.weak_definition _gta4l_backlight_start\n'
-    '.globl _gta4l_backlight_start\n'
-    '_gta4l_backlight_start:\n'
-    '\tret\n'
+cpp_obj = next(item['object'] for item in SOURCES if item['source'].name == 'Gta4lEmmcBlock.cpp')
+cpp_defined = set()
+nm_out = subprocess.run(tool_command('nm', '-g', '--defined-only', str(cpp_obj)),
+                        capture_output=True, text=True)
+if nm_out.returncode == 0:
+    for line in nm_out.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 3:
+            cpp_defined.add(parts[-1])
+stub_lines = ['.text\n']
+if '__ZN14Gta4lEmmcBlock17touchFirmwareLoadEv' not in cpp_defined:
+    stub_lines.append(
+        '.weak_definition __ZN14Gta4lEmmcBlock17touchFirmwareLoadEv\n'
+        '.globl __ZN14Gta4lEmmcBlock17touchFirmwareLoadEv\n'
+        '__ZN14Gta4lEmmcBlock17touchFirmwareLoadEv:\n'
+        '\tret\n')
+if not ((DEVICE / 'Gta4lNovatekTouch.c').is_file() or (DEVICE_ROOT / 'package' / 'Gta4lNovatekTouch.c').is_file()):
+    stub_lines.append(
+        '.weak_definition _gta4l_novatek_probe_line\n'
+        '.globl _gta4l_novatek_probe_line\n'
+        '_gta4l_novatek_probe_line:\n'
+        '\tmov\tw0, #0\n'
+        '\tret\n')
+if not ((DEVICE / 'Gta4lBacklight.c').is_file() or (DEVICE_ROOT / 'package' / 'Gta4lBacklight.c').is_file() or (ROOT / 'build/gta4l-backlight/libGta4lBacklight.a').is_file()):
+    stub_lines.append(
+        '.weak_definition _gta4l_backlight_start\n'
+        '.globl _gta4l_backlight_start\n'
+        '_gta4l_backlight_start:\n'
+        '\tret\n')
+stub_lines.append(
     '.weak_definition _gta4l_s5z26_probe_line\n'
     '.globl _gta4l_s5z26_probe_line\n'
     '_gta4l_s5z26_probe_line:\n'
     '\tcbz\tx0, 1f\n'
     '\tstrb\twzr, [x0]\n'
     '1:\tret\n')
+stub_source.write_text(''.join(stub_lines))
 _policy = json.loads(POLICY_RECORD.read_text().strip().rstrip(','))
 _flags = [a for a in _policy['arguments'] if a.startswith('--target=')]
 _flags += ['-mkernel', '-miphoneos-version-min=18.0']

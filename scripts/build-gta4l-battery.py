@@ -55,7 +55,7 @@ def compile_c(source, obj):
     args[args.index('-o') + 1] = str(obj)
     args += ['-Wall', '-Wextra', '-Werror', '-Wno-missing-include-dirs',
              '-Wno-cast-qual', '-Wno-unsafe-buffer-usage',
-             '-Wno-shadow-header']
+             '-Wno-unknown-warning-option', '-Wno-shadow-header']
     subprocess.run(args, cwd=record['directory'], check=True)
 
 
@@ -82,7 +82,7 @@ def compile_cxx(source, obj):
                 '-Wno-unnecessary-virtual-specifier',
                 '-Wno-missing-designated-field-initializers',
                 '-Wno-cast-qual', '-Wno-unsafe-buffer-usage',
-                '-Wno-shadow-header', '-Wno-unused-private-field',
+                '-Wno-unknown-warning-option', '-Wno-shadow-header', '-Wno-unused-private-field',
                 '-I', str(PACKAGE)]
     subprocess.run(cleaned, cwd=record['directory'], check=True)
 

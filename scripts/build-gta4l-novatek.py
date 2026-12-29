@@ -86,7 +86,7 @@ def main():
         arguments += ['-I', str(DEVICE), '-I', str(GENI), '-I', str(OUT),
                       '-Wall', '-Wextra', '-Wno-missing-include-dirs',
                       '-Wno-cast-qual', '-Wno-unsafe-buffer-usage',
-                      '-Wno-shadow-header']
+                      '-Wno-unknown-warning-option', '-Wno-shadow-header']
         subprocess.run(arguments, cwd=record['directory'], check=True)
         objects.append(OUT / (Path(source).stem + '.o'))
     ARCHIVE.unlink(missing_ok=True)
