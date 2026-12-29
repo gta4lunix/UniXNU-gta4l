@@ -225,3 +225,26 @@ battery 86% Charging); tablet left in TWRP, not booted. Next boot should
 create `keybags/usersession.kb`/`persona.kb`, `keybagd_init.log` and
 `usermanagerd_init.log`; a keybagd fatality can request recovery if system
 bag loading fails.
+
+jb9 booted without keybagd fatality: both keybag manifests were created
+(usersession 1,020 B, persona 1,514 B), usermanagerd created personas
+(system 99/199, mobile 100/200/1000/0), and Sileo's root helpers ran as UID
+0. Files' LocalStorage provider registered and its app-group containers now
+resolve under persona 1000; RecentsAvocado still looks up
+`group.com.apple.DocumentManager` under SYSTEM_PROXY persona 200 (separate
+mismatch). Sileo's error changed to permission denied saving in
+`sileolists`: `chown -R mobile:mobile` fails because the bootstrap omits
+`/var/jb/etc/pwd.db` and `spwd.db` (builder skipped `prep_bootstrap.sh`, so
+`pwd_mkdb` never ran). jb10 adds an owner LaunchDaemon
+`org.unixnu.gta4l-pwd-mkdb` running `/var/jb/usr/sbin/pwd_mkdb -p
+/var/jb/etc/master.passwd` to the merged launchd cache and re-signs its
+detached CodeDirectory; the trust bundle carries the new cache CDHash. Addon
+`15e6ba4d…` (24,991,120 B, 1,097 entries), trust `2814cb5a…` (77,488 B),
+kernel input `252db861…`/AMFI `a592c3a9…` unchanged, payload `63711bfe…`
+(83,886,080 B, 507,904 B FAT free), BOOT `a1cf240f…` (85,700,608 B); 21/21
+host gates plus jailbreak builder tests passed. jb10 was flashed BOOT-only
+with full readback (pre full p69 `cf8ca9c3…`/jb9 `20284bc4…` -> post full
+p69 `3f5bc111…`, image region `a1cf240f…`, tail `38f3660c…`,
+protected/EFS/vroots/RECOVERY unchanged, battery 88% -> 89% Charging);
+tablet left in TWRP, not booted. Next boot should create `pwd.db`/`spwd.db`
+before Sileo launch; then test Sileo updates and Files local browsing.
