@@ -1176,6 +1176,9 @@ gta4l_himax_thread(void *parameter, wait_result_t result)
 	 * returns. Wait long enough that a hung probe can never block it. */
 	IOSleep(60000u);
 	gta4l_himax_run();
+	/* Ensure NativeHidInput (and Power/Volume buttons) still starts even if
+	 * touch probe exited early on an unsupported or missing firmware blob. */
+	gta4l_hid_start();
 	IOLog("GTA4L-HIMAX: exit st=%u err=%d id=%02x%02x%02x%02x "
 	    "hid=%d/%d/%u mc=%08x cc=%08x/%08x tr=%u/%u "
 	    "gs=%08x/%08x/%u rcg=%08x/%08x\n",
