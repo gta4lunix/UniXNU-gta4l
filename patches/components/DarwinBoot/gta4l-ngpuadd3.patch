@@ -1,0 +1,14 @@
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
+index 8412c85..0e6c88e 100644
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -664,7 +664,8 @@ Boot (
+   if (EFI_ERROR (Status) && (Status != EFI_NOT_FOUND)) { goto Fail; }
+   if (Addon != NULL) {
+     if ((AddonOffset == MAX_UINTN) || (U64 ((UINT8 *)Tree + AddonOffset) != 0) || (U64 ((UINT8 *)Tree + AddonOffset + 8) != 0) ||
+-        (AddonSize < 24) || (CompareMem (Addon, "NGPUADD2", 8) != 0) || (U64 ((UINT8 *)Addon + 16) != AddonSize)) {
++        (AddonSize < 24) || ((CompareMem (Addon, "NGPUADD2", 8) != 0) &&
++        (CompareMem (Addon, "NGPUADD3", 8) != 0)) || (U64 ((UINT8 *)Addon + 16) != AddonSize)) {
+       Status = EFI_COMPROMISED_DATA;
+       goto Fail;
+     }

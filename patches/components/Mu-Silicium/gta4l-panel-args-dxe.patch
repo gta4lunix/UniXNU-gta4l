@@ -1,0 +1,192 @@
+diff --git a/Platforms/Samsung/gta4lPkg/Driver/Gta4lPanelArgsDxe/Gta4lPanelArgsDxe.c b/Platforms/Samsung/gta4lPkg/Driver/Gta4lPanelArgsDxe/Gta4lPanelArgsDxe.c
+new file mode 100644
+index 00000000..2396dbdd
+--- /dev/null
++++ b/Platforms/Samsung/gta4lPkg/Driver/Gta4lPanelArgsDxe/Gta4lPanelArgsDxe.c
+@@ -0,0 +1,130 @@
++/** @file
++  Publish the bootloader's live panel token to the XNU command line.
++
++  Samsung's ABL hands Mu-Silicium its device tree in x0; SiliciumPkg/Sec keeps
++  that pointer in a HOB. `/chosen/bootargs` there names the fitted panel as
++  `msm_drm.dsi_display0=qcom,mdss_dsi_<panel>_video`. XNU cannot read the HOB,
++  so this driver turns the token into `gta4l-touch-nt-panel=<panel>` and
++  publishes it through UniXNU's extra-boot-args protocol; the XNU loader
++  appends it to the configured arguments.
++
++  The value is the same one the container installer writes, so one BOOT image
++  can select the panel and the controller from the live hardware.
++
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++#include <Uefi.h>
++
++#include <Library/BaseLib.h>
++#include <Library/DebugLib.h>
++#include <Library/FdtLib.h>
++#include <Library/HobLib.h>
++#include <Library/MemoryAllocationLib.h>
++#include <Library/UefiBootServicesTableLib.h>
++#include <Library/UefiDriverEntryPoint.h>
++
++#include <Protocol/UniXNUExtraBootArgs.h>
++
++/* SiliciumPkg/Sec/Sec.c builds this HOB from the bootloader's x0. */
++STATIC CONST EFI_GUID  mEntryArgHobGuid = {
++  0xDAEE82E6, 0x8090, 0x4E72, { 0xBF, 0xB9, 0x78, 0xC1, 0x3C, 0xD4, 0xE3, 0x59 }
++};
++
++STATIC CONST CHAR8  mPanelPrefix[] = "msm_drm.dsi_display0=qcom,mdss_dsi_";
++STATIC CONST CHAR8  mPanelSuffix[] = "_video";
++STATIC CONST CHAR16 mArgsPrefix[]  = L"gta4l-touch-nt-panel=";
++
++STATIC CHAR16  mExtraArgs[96];
++STATIC UNIXNU_EXTRA_BOOT_ARGS_PROTOCOL  mExtraBootArgs;
++
++STATIC
++CONST CHAR16 *
++EFIAPI
++Gta4lExtraBootArgsGet (
++  VOID
++  )
++{
++  return (mExtraArgs[0] != 0) ? mExtraArgs : NULL;
++}
++
++STATIC
++VOID
++Gta4lPanelArgsFromFdt (
++  IN CONST VOID  *Fdt
++  )
++{
++  INT32         Chosen;
++  INT32         Length;
++  CONST CHAR8   *BootArgs;
++  CONST CHAR8   *At;
++  UINTN         Token;
++  UINTN         Index;
++  UINTN         Used;
++
++  if ((Fdt == NULL) || (FdtCheckHeader (Fdt) != 0)) {
++    return;
++  }
++  Chosen = FdtPathOffset (Fdt, "/chosen");
++  if (Chosen < 0) {
++    return;
++  }
++  BootArgs = FdtGetProp (Fdt, Chosen, "bootargs", &Length);
++  if ((BootArgs == NULL) || (Length <= 0)) {
++    return;
++  }
++  At = AsciiStrStr (BootArgs, mPanelPrefix);
++  if (At == NULL) {
++    return;
++  }
++  At += AsciiStrLen (mPanelPrefix);
++  Token = 0;
++  while ((At[Token] != 0) && (At[Token] != ':') &&
++      (At[Token] != ' ') && (Token < ARRAY_SIZE (mExtraArgs) - 32)) {
++    Token++;
++  }
++  if (Token <= AsciiStrLen (mPanelSuffix)) {
++    return;
++  }
++  Token -= AsciiStrLen (mPanelSuffix);
++  if (AsciiStrnCmp (At + Token, mPanelSuffix, AsciiStrLen (mPanelSuffix)) != 0) {
++    return;
++  }
++
++  Used = 0;
++  for (Index = 0; mArgsPrefix[Index] != 0; Index++) {
++    mExtraArgs[Used++] = mArgsPrefix[Index];
++  }
++  for (Index = 0; Index < Token; Index++) {
++    mExtraArgs[Used++] = (CHAR16)(UINT8)At[Index];
++  }
++  mExtraArgs[Used] = 0;
++  DEBUG ((DEBUG_INFO, "GTA4L: panel args '%s'\n", mExtraArgs));
++}
++
++EFI_STATUS
++EFIAPI
++Gta4lPanelArgsDxeEntry (
++  IN EFI_HANDLE        ImageHandle,
++  IN EFI_SYSTEM_TABLE  *SystemTable
++  )
++{
++  EFI_HOB_GUID_TYPE  *Hob;
++  UINT64             Dtb;
++  EFI_STATUS         Status;
++
++  Hob = GetFirstGuidHob (&mEntryArgHobGuid);
++  if ((Hob == NULL) || (GET_GUID_HOB_DATA_SIZE (Hob) < sizeof (UINT64))) {
++    return EFI_SUCCESS;	/* No bootloader device tree: nothing to add. */
++  }
++  Dtb = *(UINT64 *)GET_GUID_HOB_DATA (Hob);
++  Gta4lPanelArgsFromFdt ((CONST VOID *)(UINTN)Dtb);
++  if (mExtraArgs[0] == 0) {
++    return EFI_SUCCESS;
++  }
++  mExtraBootArgs.Revision = 1;
++  mExtraBootArgs.Get      = Gta4lExtraBootArgsGet;
++  Status = gBS->InstallProtocolInterface (&ImageHandle,
++      &gUniXNUExtraBootArgsProtocolGuid, EFI_NATIVE_INTERFACE,
++      &mExtraBootArgs);
++  return Status;
++}
+diff --git a/Platforms/Samsung/gta4lPkg/Driver/Gta4lPanelArgsDxe/Gta4lPanelArgsDxe.inf b/Platforms/Samsung/gta4lPkg/Driver/Gta4lPanelArgsDxe/Gta4lPanelArgsDxe.inf
+new file mode 100644
+index 00000000..d4fb858b
+--- /dev/null
++++ b/Platforms/Samsung/gta4lPkg/Driver/Gta4lPanelArgsDxe/Gta4lPanelArgsDxe.inf
+@@ -0,0 +1,28 @@
++[Defines]
++  INF_VERSION                    = 0x0001001B
++  BASE_NAME                      = Gta4lPanelArgsDxe
++  FILE_GUID                      = 5C1B9E42-7D3A-4E58-9A61-0F2C8B74D913
++  MODULE_TYPE                    = DXE_DRIVER
++  VERSION_STRING                 = 1.0
++  ENTRY_POINT                    = Gta4lPanelArgsDxeEntry
++
++[Sources]
++  Gta4lPanelArgsDxe.c
++
++[Packages]
++  MdePkg/MdePkg.dec
++  UniXNUPkg/UniXNUPkg.dec
++
++[LibraryClasses]
++  BaseLib
++  DebugLib
++  FdtLib
++  HobLib
++  UefiBootServicesTableLib
++  UefiDriverEntryPoint
++
++[Protocols]
++  gUniXNUExtraBootArgsProtocolGuid              ## PRODUCES
++
++[Depex]
++  TRUE
+diff --git a/Platforms/Samsung/gta4lPkg/Include/DXE.inc b/Platforms/Samsung/gta4lPkg/Include/DXE.inc
+index 51cabbf0..dc3b562e 100644
+--- a/Platforms/Samsung/gta4lPkg/Include/DXE.inc
++++ b/Platforms/Samsung/gta4lPkg/Include/DXE.inc
+@@ -83,6 +83,7 @@
+   INF Binaries/gta4l/QcomPkg/Drivers/MacDxe/MacDxe.inf
+   INF Binaries/gta4l/QcomPkg/SocPkg/KamortaPkg/Drivers/RNGDxe/RngDxe.inf
+ 
++  INF gta4lPkg/Driver/Gta4lPanelArgsDxe/Gta4lPanelArgsDxe.inf
+   INF UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf
+   INF UniXNUPkg/Driver/UniXNUDxe/UniXNUDxe.inf
+   INF DarwinBootPkg/Driver/DarwinBoot.inf
+diff --git a/Platforms/Samsung/gta4lPkg/gta4l.dsc b/Platforms/Samsung/gta4lPkg/gta4l.dsc
+index 3424f507..d97a897e 100644
+--- a/Platforms/Samsung/gta4lPkg/gta4l.dsc
++++ b/Platforms/Samsung/gta4lPkg/gta4l.dsc
+@@ -90,4 +90,5 @@
+   UniXNUPkg/Application/UniXNU/UniXNU.inf
+   UniXNUPkg/Driver/UniXNUDxe/UniXNUDxe.inf
+   UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf
++  gta4lPkg/Driver/Gta4lPanelArgsDxe/Gta4lPanelArgsDxe.inf
+   DarwinBootPkg/Driver/DarwinBoot.inf

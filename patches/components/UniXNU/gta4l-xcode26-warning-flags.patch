@@ -1,0 +1,22 @@
+diff --git a/scripts/audit-storage-interface.py b/scripts/audit-storage-interface.py
+--- a/scripts/audit-storage-interface.py
++++ b/scripts/audit-storage-interface.py
+@@ -267,6 +267,7 @@ def main():
+     if args.osfmk_include.is_dir():
+         command += ['-I', str(args.osfmk_include)]
+     command += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
++                '-Wno-unknown-warning-option',
+                 '-Wno-deprecated-declarations', '-Wno-c99-designator',
+                 '-Wno-reorder-init-list', '-Wno-unnecessary-virtual-specifier',
+                 '-Wno-deprecated-enum-enum-conversion',
+diff --git a/scripts/build-arm-driver.py b/scripts/build-arm-driver.py
+--- a/scripts/build-arm-driver.py
++++ b/scripts/build-arm-driver.py
+@@ -83,6 +83,7 @@ while index < len(arguments):
+         command.append(value)
+     index += 1
+ command.extend(['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
++                '-Wno-unknown-warning-option',
+                 '-Wno-c99-designator', '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
+                 '-Wno-unnecessary-virtual-specifier', '-Wno-missing-designated-field-initializers',
+                 '-I', str(ROOT / '.cache/xnu-work/osfmk')])

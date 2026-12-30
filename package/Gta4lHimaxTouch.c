@@ -1176,6 +1176,9 @@ gta4l_himax_thread(void *parameter, wait_result_t result)
 	 * returns. Wait long enough that a hung probe can never block it. */
 	IOSleep(60000u);
 	gta4l_himax_run();
+	/* Ensure NativeHidInput (and Power/Volume buttons) still starts even if
+	 * touch probe exited early on an unsupported or missing firmware blob. */
+	gta4l_hid_start();
 	IOLog("GTA4L-HIMAX: exit st=%u err=%d id=%02x%02x%02x%02x "
 	    "hid=%d/%d/%u mc=%08x cc=%08x/%08x tr=%u/%u "
 	    "gs=%08x/%08x/%u rcg=%08x/%08x\n",
@@ -1428,8 +1431,13 @@ gta4l_himax_run(void)
 	gta4l_himax.fw_version = fw;
 	gta4l_himax.cid_version = cid;
 	gta4l_himax.panel_version = panel;
-	if ((fw != 0x8403u) || (cid != 0x3307u) || (panel != 0x34u) ||
-	    (strcmp(customer, "DJ-JDI") != 0)) {
+	if ((fw != blob.fw_version) || (cid != blob.cid_version) ||
+	    (panel != blob.panel_version) ||
+	    (strcmp(customer, (const char *)blob.customer) != 0)) {
+		IOLog("GTA4L-HIMAX: version mismatch read=%04x/%04x/%02x/%s "
+		    "blob=%04x/%04x/%02x/%s\n", fw, cid, panel, customer,
+		    (unsigned)blob.fw_version, (unsigned)blob.cid_version,
+		    (unsigned)blob.panel_version, (const char *)blob.customer);
 		gta4l_himax.error = HIMAX_ERR_STATE;
 		return;
 	}

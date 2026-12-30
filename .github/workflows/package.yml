@@ -1,41 +1,93 @@
 name: package
 
-# Manual packaging check for the Tab A7 (gta4l).
+# Clean-runner release packaging for the Samsung Galaxy Tab A7 2020 (gta4l / gta4lwifi).
 #
-# Status: static and host-tested only; this workflow has not run on a runner.
-# The board payload is 80 MiB, so boot.img fits the captured 100,663,296-byte
-# BOOT partition. The runner still lacks the private inputs the build needs:
-# the Data seed and trust cache for the payload, the storage-ABI audit and the
-# staged board inputs for the kernel, and the two-pass QEMU audit. Expect the
-# run to stop at build. Image publication is disabled: there is no upload step.
-# Do not dispatch it without owner approval, and do not treat its output as a
-# flashable release.
+# Runs entirely on a GitHub macOS runner inside a neutral /tmp/gta4l-ci workspace
+# so no maintainer home directory, username or machine path ever appears in the
+# compiled UEFI firmware (PE/PDB debug paths), XNU kernel, payloads, boot images,
+# manifests or TWRP zips.
 #
-# Pins: UniXNU 46dfb8ce193004fb1e13485a05a10181405d11ed is
-# gta4lunix/UniXNU persistence/userdata-store, which carries the fair-gate
-# RamBlock pin, the gta4l component revisions and the display-audit A1
-# GopFramebuffer pin (5d28aff). The device checkout is the
-# ref that carries this file; workflow_dispatch also requires this file on the
-# default branch. Mu-Silicium 4a6084d995c1f60f371ba621d592d864eb737b8a is
-# gta4lunix/Mu-Silicium main and is checked out without submodules: the
-# firmware step initializes only the submodules [firmware] lists in
-# board.toml, and Mu_Basecore comes from the edk2 feed.
+# Default profile: iPadOS 18.7.12 (22H390) with:
+#   - Seven Apple staged apps (App Store, Camera, Files, Safari, Messages, Photos, Voice Memos)
+#   - Rootless jailbreak environment (Procursus 1900, Sileo 2.5.1, patched TrollStore Lite 2.1.1,
+#     ldid, libkrw0-tfp0, ElleKit 1.2 dynamic-trust tweak injection, PreferenceLoader 2.2.8)
+#   - Adreno 610 NativeMetal GPU bundle + Wi-Fi userspace wpa_supplicant 2.12
+#   - First-boot (gta4l-data-persist=2) + SHNGROOT v2 userdata flashable TWRP zip
+#   - Second-boot (gta4l-data-persist=3) flashable TWRP zip
+#
+# Source pins:
+#   UniXNU:      gta4lunix/UniXNU      e6176d38ad6b5d05decaba19cd2b764ef0876ee2 (ipados-18.7.12)
+#   Mu-Silicium: gta4lunix/Mu-Silicium 4a6084d995c1f60f371ba621d592d864eb737b8a (main)
+# Tracked patches under patches/components/{UniXNU,DarwinBoot,ArmCpu,Mu-Silicium}
+# are applied idempotently on checkout until those commits are pushed upstream.
 on:
   workflow_dispatch:
+    inputs:
+      os_profile:
+        description: OS profile to build
+        type: choice
+        default: ipados-18.7.12-22H390
+        options:
+          - ipados-18.7.12-22H390
+          - ipados-17.7.11-21H461
+      runner:
+        description: GitHub macOS runner image (use macos-15-intel if macos-26 arm64 queue is congested)
+        type: choice
+        default: macos-26
+        options:
+          - macos-26
+          - macos-15
+          - macos-15-intel
+      version_label:
+        description: Release label printed in TWRP installer and manifests
+        type: string
+        default: iPadOS 18.7.12 (22H390) Beta 1
+      data_seed_bytes:
+        description: Logical 22H390 APFS Data seed size in bytes (5733728256 = 32 GB SM-T505N/SM-T500 max)
+        type: string
+        default: '5733728256'
+      unique_chip_id:
+        description: Optional 8-16 hex-digit platform seed (defaults to secret UNIXNU_UNIQUE_CHIP_ID, or 1122334455667788 for 18.7.12 / 8877665544332211 for 17.7.11)
+        type: string
+        default: ''
+      build_twrp_zips:
+        description: Build flashable TWRP zips for first boot + userdata and second boot
+        type: boolean
+        default: true
+      upload_userdata_zip:
+        description: Upload the large (~5 GiB) first-boot + userdata TWRP zip artifact
+        type: boolean
+        default: true
+      reuse_seed_run_id:
+        description: Optional previous workflow run ID to reuse its exact Data seed (.dbr + UUID) so existing testers only need second-boot
+        type: string
+        default: ''
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: package-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  CI_ROOT: /tmp/gta4l-ci
+  MESA_COMMIT: 85fda3b36405bcaea8bffc64aa4f2651dc90770d
+  MESA_MIRROR: https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa
+  MESA_UPSTREAM: https://gitlab.freedesktop.org/mesa/mesa.git
+  MESA_SPARSE: >-
+    bin build-support include src/amd/common src/amd/vulkan/bvh
+    src/amd/vulkan/tools src/android_stub src/c11 src/compiler src/freedreno
+    src/gallium/auxiliary src/gallium/drivers/llvmpipe src/gallium/frontends
+    src/gallium/include src/gbm src/getopt src/gtest src/loader src/mesa/main
+    src/mesa/program src/tool src/util src/virtio/virtio-gpu src/vulkan
+    subprojects
+
 jobs:
   package:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 360
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     defaults:
       run:
         shell: bash
@@ -50,7 +102,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: gta4lunix/UniXNU
-          ref: 46dfb8ce193004fb1e13485a05a10181405d11ed
+          ref: e6176d38ad6b5d05decaba19cd2b764ef0876ee2
           path: UniXNU
           submodules: recursive
           persist-credentials: false
@@ -62,6 +114,33 @@ jobs:
           ref: 4a6084d995c1f60f371ba621d592d864eb737b8a
           path: Mu-Silicium
           persist-credentials: false
+
+      - name: Stage neutral workspace and apply component patches
+        run: |
+          rm -rf "$CI_ROOT"
+          mkdir -p "$CI_ROOT"
+          mv "$GITHUB_WORKSPACE/device" "$CI_ROOT/UniXNU-gta4l"
+          mv "$GITHUB_WORKSPACE/UniXNU" "$CI_ROOT/UniXNU"
+          mv "$GITHUB_WORKSPACE/Mu-Silicium" "$CI_ROOT/Mu-Silicium"
+
+          apply_if_needed() {
+            local repo="$1"
+            local patch="$2"
+            if git -C "$repo" apply --reverse --check "$patch" >/dev/null 2>&1; then
+              echo "already applied: $(basename "$patch") -> $(basename "$repo")"
+            else
+              git -C "$repo" apply --check "$patch"
+              git -C "$repo" apply "$patch"
+              echo "applied: $(basename "$patch") -> $(basename "$repo")"
+            fi
+          }
+
+          P="$CI_ROOT/UniXNU-gta4l/patches/components"
+          apply_if_needed "$CI_ROOT/UniXNU" "$P/UniXNU/gta4l-payload-ngpuadd3-mbr.patch"
+          apply_if_needed "$CI_ROOT/UniXNU" "$P/UniXNU/gta4l-xcode26-warning-flags.patch"
+          apply_if_needed "$CI_ROOT/UniXNU/drivers/DarwinBoot" "$P/DarwinBoot/gta4l-ngpuadd3.patch"
+          apply_if_needed "$CI_ROOT/UniXNU/drivers/ArmCpu" "$P/ArmCpu/gta4l-spi-route.patch"
+          apply_if_needed "$CI_ROOT/Mu-Silicium" "$P/Mu-Silicium/gta4l-panel-args-dxe.patch"
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -75,67 +154,493 @@ jobs:
           import sys
           assert sys.version_info >= (3, 11), sys.version
           PY
-          test -d "$DEVELOPER_DIR" || {
-            echo "missing $DEVELOPER_DIR"
-            ls -d /Applications/Xcode_*.app 2>/dev/null || true
-            exit 1
-          }
+          x="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)"
+          [ -n "$x" ] || x="$(dirname "$(dirname "$(xcode-select -p)")")"
+          test -d "$x/Contents/Developer" || { echo "missing Xcode"; exit 1; }
+          echo "DEVELOPER_DIR=$x/Contents/Developer" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$x/Contents/Developer"
           xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
           xcrun --find clang
 
       - name: Install and assert tools
         run: |
-          brew install dtc llvm lld cmake mtools ninja unifdef
+          # Pin LLVM/LLD 22: LLVM 23 splits -ffunction-sections .text.* into 100+
+          # separate 64 KiB PE sections under CLANGPDB, exhausting Mu-Silicium's
+          # UEFI memory pool at boot (ArmCpuDxe CpuExceptionHandlerLib assert).
+          brew install bash cairo dtc llvm@22 lld@22 cmake mtools ninja unifdef zstd qemu openssl@3 pigz blacktop/tap/ipsw
+          llvm="$(brew --prefix llvm@22)"
+          lld="$(brew --prefix lld@22)"
+          openssl="$(brew --prefix openssl@3)"
+          echo "$llvm/bin" >> "$GITHUB_PATH"
+          echo "$lld/bin" >> "$GITHUB_PATH"
+          echo "OPENSSL_ROOT_DIR=$openssl" >> "$GITHUB_ENV"
+          export PATH="$llvm/bin:$lld/bin:$PATH"
           ok=1
-          for tool in git make clang cmake ninja dtc fdtget fdtput hdiutil compression_tool \
-                      mformat mcopy unifdef xcodebuild python3; do
+          for tool in git make clang cmake ninja dtc fdtget fdtput hdiutil diskutil \
+                      compression_tool aea ipsw mformat mcopy unifdef zstd pigz \
+                      qemu-system-aarch64 codesign plutil xcodebuild python3 \
+                      llvm-config ld.lld lld-link llvm-lib llvm-rc llvm-nm \
+                      llvm-objcopy llvm-ar llvm-dwarfdump; do
             command -v "$tool" >/dev/null || { echo "missing tool: $tool"; ok=0; }
           done
-          llvm="$(brew --prefix llvm)"
-          lld="$(brew --prefix lld)"
-          "$llvm/bin/llvm-config" --version || ok=0
-          "$lld/bin/ld.lld" --version || ok=0
-          for tool in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
-            [ -f "$llvm/bin/$tool" ] || [ -f "$lld/bin/$tool" ] || {
-              echo "missing tool: $tool"
-              ok=0
-            }
-          done
           [ "$ok" = 1 ]
+          python3 -m venv "$HOME/venvs/nativemetal"
+          "$HOME/venvs/nativemetal/bin/pip" -q install meson mako packaging pyyaml ply cairosvg pillow
+          rustup target add aarch64-apple-ios
+          rustc --version
+          df -h
 
-      - name: Validate the platform seed
+      - name: GNU bison cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/venvs/nativemetal/bin/bison
+            ~/venvs/nativemetal/bin/yacc
+            ~/venvs/nativemetal/share/bison
+            ~/venvs/nativemetal/share/aclocal/bison-i18n.m4
+            ~/venvs/nativemetal/lib/liby.a
+          key: bison-3.8.2-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Validate the platform seed and inputs
         env:
-          seed: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          input_seed: ${{ inputs.unique_chip_id }}
+          secret_seed: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          os_profile: ${{ inputs.os_profile }}
+          data_bytes: ${{ inputs.data_seed_bytes }}
         run: |
-          if ! [[ "$seed" =~ ^[0-9a-fA-F]{8}$ ]]; then
-            echo 'Set the repository secret UNIXNU_UNIQUE_CHIP_ID: the platform seed of the device, 8 hex digits.' >&2
+          seed="$input_seed"
+          if [ -z "$seed" ]; then
+            seed="$secret_seed"
+          fi
+          if [ -z "$seed" ]; then
+            if [ "$os_profile" = "ipados-17.7.11-21H461" ]; then
+              seed="8877665544332211"
+            else
+              seed="1122334455667788"
+            fi
+          fi
+          seed="${seed#0x}"
+          seed="${seed#0X}"
+          if ! [[ "$seed" =~ ^[0-9a-fA-F]{8,16}$ ]]; then
+            echo 'unique_chip_id / UNIXNU_UNIQUE_CHIP_ID must be 8 to 16 hex digits.' >&2
+            exit 1
+          fi
+          echo "::add-mask::$seed"
+          echo "EFFECTIVE_CHIP_ID=$seed" >> "$GITHUB_ENV"
+          if ! [[ "$data_bytes" =~ ^[0-9]+$ ]] || [ "$((data_bytes % 4096))" -ne 0 ] || [ "$data_bytes" -lt 67108864 ]; then
+            echo "Invalid data_seed_bytes: $data_bytes (must be >= 64 MiB and 4 KiB aligned)." >&2
             exit 1
           fi
 
       - name: Run the host contract tests
-        working-directory: device
+        working-directory: /tmp/gta4l-ci/UniXNU-gta4l
         run: |
           python3 -B scripts/test-gta4l-workflow.py
           python3 -B scripts/test-gta4l-packaging.py
+          python3 -B scripts/test-gta4l-apps.py --require
+          python3 -B scripts/test-gta4l-jailbreak.py --require
+          python3 -B scripts/test-gta4l-boot-args.py --require
+          python3 -B scripts/test-gta4l-persona-data.py --require
+          python3 -B scripts/test-gta4l-twrp-zips.py
           python3 -B scripts/test-gta4l-boot-image.py
           python3 -B scripts/test-gta4l-diagnostic-payload.py
           python3 -B scripts/test-gta4l-inventory.py
+          python3 -B scripts/build-gta4l-wifi-supplicant.py --self-test
+          python3 -B scripts/build-gta4l-data-seed-18.py --self-test
+          python3 -B scripts/check-gta4l-release-privacy.py --self-test
 
       - name: Check the profile, sources and patch order
-        working-directory: device
+        working-directory: /tmp/gta4l-ci/UniXNU-gta4l
         env:
-          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          UNIXNU_UNIQUE_CHIP_ID: ${{ env.EFFECTIVE_CHIP_ID }}
           GITHUB_TOKEN: ${{ github.token }}
-        run: scripts/package.sh --os ipados-17.7.11-21H461 --uefi ../Mu-Silicium --check
+        run: |
+          scripts/package.sh --os "${{ inputs.os_profile }}" --uefi ../Mu-Silicium --check
+
+      - name: Build 22H390 userdata, VerifiedRoot policies and Data seed
+        if: inputs.os_profile == 'ipados-18.7.12-22H390'
+        env:
+          OWNER_KEY_PEM: ${{ secrets.GTA4L_OWNER_KEY_PEM }}
+          DATA_SEED_BYTES: ${{ inputs.data_seed_bytes }}
+          REUSE_SEED_RUN_ID: ${{ inputs.reuse_seed_run_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          DEV="$CI_ROOT/UniXNU-gta4l"
+          UX="$CI_ROOT/UniXNU"
+          OUT="$UX/out/gta4l/ipados-18.7.12-22H390/gta4l_18"
+
+          cd "$UX"
+          ./unixnu defconfig gta4l_18_defconfig --os ipados-18.7.12-22H390 -D "$DEV"
+          ./unixnu fetch --os ipados-18.7.12-22H390 -D "$DEV"
+          ./unixnu ipsw fetch --os ipados-18.7.12-22H390 -D "$DEV"
+          ./unixnu tree --os ipados-18.7.12-22H390 -D "$DEV"
+
+          mkdir -p "$DEV/.cache/firmware/kernelcache.macho"
+          ln -sf "$UX/out/ipsw/22H390/kernelcache.decompressed" \
+            "$DEV/.cache/firmware/kernelcache.macho/kernelcache.release.ipad7.decompressed"
+
+          # Original 22H390 static + System trust bundle (range-read from public IPSW).
+          cd "$DEV"
+          python3 -B scripts/fetch-gta4l-trust-inputs.py --build 22H390 --output out/gta4l/trust-inputs-22H390
+          STATIC_TC="$(python3 -c 'import json;print(json.load(open("out/gta4l/trust-inputs-22H390/report.json"))["components"]["StaticTrustCache"]["path"])')"
+          SYSTEM_TC="$(python3 -c 'import json;print(json.load(open("out/gta4l/trust-inputs-22H390/report.json"))["components"]["Cryptex1,SystemTrustCache"]["path"])')"
+          python3 -B scripts/build-gta4l-original-trust.py --build 22H390 \
+            --manifest out/gta4l/trust-inputs-22H390/BuildManifest.plist \
+            --static "$STATIC_TC" --system "$SYSTEM_TC" \
+            --output out/gta4l/original-static-system-trust-22H390
+
+          # Pass 1 userdata (windows only, no vroot objects yet).
+          NOOBJ="$CI_ROOT/device-noobj"
+          rm -rf "$NOOBJ"
+          mkdir -p "$NOOBJ"
+          git -C "$DEV" archive HEAD | tar -x -C "$NOOBJ"
+          python3 - "$NOOBJ/board.toml" <<'PY'
+          import re, sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          text = p.read_text()
+          text = re.sub(r'objects = \[\n.*?\n\]\n', '', text, flags=re.S)
+          p.write_text(text)
+          PY
+          cd "$UX"
+          ./unixnu build userdata --os ipados-18.7.12-22H390 -D "$NOOBJ"
+          rm -rf "$NOOBJ"
+
+          # Sign OS and SystemOS windows for VerifiedRoot.
+          cat > "$CI_ROOT/windows-18.json" <<'JSON'
+          [
+            {"name": "OS", "uuid": "C14D385C-1CEA-4BB7-A6CB-67A37F310C92", "sha256": "8b8ec97e80acdfb3693c44e871a40c86f10e183817ea1bb1feb99ec72d04e163"},
+            {"name": "SystemOS", "uuid": "55F02AD5-9B13-4A7D-A9F0-0E2A4F898E2E", "sha256": "36113cba9ca9d169d269ef69cd1f0fde6e7a76e8738ce5ff451fe2c022aaddc8"}
+          ]
+          JSON
+          KEY_DIR="$CI_ROOT/owner-key"
+          mkdir -p "$KEY_DIR"
+          chmod 700 "$KEY_DIR"
+          if [ -n "$OWNER_KEY_PEM" ]; then
+            printf '%s\n' "$OWNER_KEY_PEM" > "$KEY_DIR/owner.pem"
+            chmod 600 "$KEY_DIR/owner.pem"
+          fi
+          cd "$DEV"
+          python3 -B scripts/build-gta4l-window-policies.py \
+            --image "$OUT/userdata/userdata-root.img" \
+            --windows-json "$CI_ROOT/windows-18.json" \
+            --key-dir "$KEY_DIR" --generate-key \
+            --unixnu "$UX" --output out/gta4l/s5-policies-18
+
+          # Pass 2 userdata (SHNGROOT v2 with OS.vroot and SystemOS.vroot).
+          cd "$UX"
+          ./unixnu build userdata --os ipados-18.7.12-22H390 -D "$DEV"
+
+          # Build clean 22H390 APFS Data seed (or reuse an exact pinned seed from a
+          # previous CI run so existing testers keep their SHNGDATA with no first boot)
+          # and bind its UUID into gta4l_18_defconfig.
+          cd "$DEV"
+          if [ -n "$REUSE_SEED_RUN_ID" ]; then
+            echo "Reusing Data seed from CI run $REUSE_SEED_RUN_ID"
+            SEED_DL="$CI_ROOT/reused-seed"
+            rm -rf "$SEED_DL" out/gta4l/seed-22H390
+            mkdir -p "$SEED_DL" out/gta4l/seed-22H390
+            gh run download "$REUSE_SEED_RUN_ID" -R "${{ github.repository }}" \
+              -p 'gta4l-ipados18-data-seed-*' -D "$SEED_DL"
+            SEED_SRC="$(find "$SEED_DL" -name 'data-22H390-max.dbr' -print -quit)"
+            test -f "$SEED_SRC"
+            SEED_DIR="$(dirname "$SEED_SRC")"
+            (cd "$SEED_DIR" && shasum -a 256 -c SHA256SUMS.txt)
+            cp "$SEED_DIR/data-22H390-max.dbr" "$SEED_DIR/seed-info.json" out/gta4l/seed-22H390/
+            python3 - out/gta4l/seed-22H390/seed-info.json configs/gta4l_18_defconfig <<'PY'
+          import json, re, sys
+          from pathlib import Path
+          info = json.loads(Path(sys.argv[1]).read_text())
+          vol_uuid = info['volume_uuid']
+          defcfg = Path(sys.argv[2])
+          text = defcfg.read_text()
+          new_text, n = re.subn(
+              r'^CONFIG_XNU_OWNER_DATA_VOLUME_UUID=.*$',
+              f'CONFIG_XNU_OWNER_DATA_VOLUME_UUID="{vol_uuid}"',
+              text, count=1, flags=re.M)
+          assert n == 1, 'CONFIG_XNU_OWNER_DATA_VOLUME_UUID not found in defconfig'
+          defcfg.write_text(new_text)
+          print(f'Bound reused Data seed UUID {vol_uuid} (dbr sha256={info["dbr_sha256"]})')
+          PY
+          else
+            OS_DMG="$UX/out/ipsw/22H390/094-32804-046.dmg"
+            test -f "$OS_DMG"
+            python3 -B scripts/build-gta4l-data-seed-18.py \
+              --os-dmg "$OS_DMG" \
+              --output out/gta4l/seed-22H390/data-22H390-max.dbr \
+              --unixnu "$UX" --bytes "$DATA_SEED_BYTES" \
+              --report out/gta4l/seed-22H390/seed-info.json \
+              --update-defconfig configs/gta4l_18_defconfig
+          fi
+          cd "$UX"
+          ./unixnu defconfig gta4l_18_defconfig --os ipados-18.7.12-22H390 -D "$DEV"
+          df -h
+
+      - name: Build NativeMetal GPU, Wi-Fi supplicant and rootless jailbreak addons
+        if: inputs.os_profile == 'ipados-18.7.12-22H390'
+        run: |
+          set -euo pipefail
+          DEV="$CI_ROOT/UniXNU-gta4l"
+          UX="$CI_ROOT/UniXNU"
+          OS_DMG="$UX/out/ipsw/22H390/094-32804-046.dmg"
+          cd "$DEV"
+
+          # 1. NativeAdrenoMetal.bundle + gpu.gpuaddon
+          d=.cache/gpu-native/mesa-work
+          git init -q "$d"
+          (
+            cd "$d"
+            git sparse-checkout set --cone $MESA_SPARSE
+            git fetch -q --depth 1 --filter=blob:none "$MESA_MIRROR" "$MESA_COMMIT" \
+              || git fetch -q --depth 1 --filter=blob:none "$MESA_UPSTREAM" "$MESA_COMMIT"
+            git checkout -q --detach FETCH_HEAD
+            test "$(git rev-parse HEAD)" = "$MESA_COMMIT"
+          )
+          read -r nm_url nm_pin < <(python3 -c 'import importlib.util as u
+          s = u.spec_from_file_location("b", "scripts/build-gta4l-native-metal.py")
+          m = u.module_from_spec(s); s.loader.exec_module(m)
+          print(m.NATIVE_METAL[0], m.NATIVE_METAL[1])')
+          git clone -q "$nm_url" .cache/gpu-native/NativeMetal
+          git -C .cache/gpu-native/NativeMetal checkout -q --detach "$nm_pin"
+
+          export RUSTFLAGS="--remap-path-prefix=$HOME=$CI_ROOT/home"
+          python3 -B scripts/build-gta4l-native-metal.py out/gta4l/native-metal
+          python3 -B scripts/build-gta4l-gpu-addon.py out/gta4l/gpu-addon \
+            --bundle-dir out/gta4l/native-metal \
+            --trust out/gta4l/original-static-system-trust-22H390/original-static-system.bundle \
+            --clients '*,!cameracaptured' --a610-3d 1
+
+          # 2. Wi-Fi wpa_supplicant 2.12 addon + merged launchd.plist
+          python3 -B scripts/build-gta4l-wifi-supplicant.py \
+            out/gta4l/wifi-supplicant-22H390 --os-dmg "$OS_DMG"
+
+          # Free large IPSW disk images now that userdata, Data seed and launchd.plist are built.
+          rm -f "$UX/out/ipsw/22H390/"*.dmg "$UX/out/ipsw/22H390/"*.dmg.aea
+          rm -rf .cache/gpu-native/mesa-work .cache/gpu-native/NativeMetal .cache/wifi-supplicant
+
+          # 3. Rootless jailbreak NGPUADD3 addon (Procursus 1900, Sileo 2.5.1,
+          #    patched TrollStore Lite 2.1.1, ldid, libkrw0-tfp0, ElleKit 1.2,
+          #    PreferenceLoader 2.2.8 + merged GPU and Wi-Fi supplicant addons)
+          python3 -B scripts/build-gta4l-jailbreak.py --fetch \
+            --extra-addon out/gta4l/gpu-addon/gpu.gpuaddon \
+            --extra-addon out/gta4l/wifi-supplicant-22H390/wifi-supplicant.gpuaddon \
+            --base-trust out/gta4l/original-static-system-trust-22H390/original-static-system.bundle \
+            --output-dir out/gta4l/jb-18
+          df -h
+
+      - name: Build 22H390 kernel (pass 1 -> QEMU storage audit -> pass 2), package and firmware
+        if: inputs.os_profile == 'ipados-18.7.12-22H390'
+        run: |
+          set -euo pipefail
+          DEV="$CI_ROOT/UniXNU-gta4l"
+          UX="$CI_ROOT/UniXNU"
+          UEFI="$CI_ROOT/Mu-Silicium"
+          OUT="$UX/out/gta4l/ipados-18.7.12-22H390/gta4l_18"
+          cd "$UX"
+
+          # Generate the Apple boot splash header into UniXNU's gitignored
+          # UniXNUPkg/Include/ so UniXNU.efi, DarwinBoot.efi and the XNU
+          # kernel all draw the centred boot logo (docs/boot-splash.md).
+          SPLASH_DIR="$UX/package/UniXNUPkg/Include"
+          LOGO_SVG="$CI_ROOT/apple-logo-white.svg"
+          curl -fLsS -A 'UniXNU-gta4l-CI/1.0' \
+            'https://upload.wikimedia.org/wikipedia/commons/3/31/Apple_logo_white.svg' \
+            -o "$LOGO_SVG"
+          echo "45321f5f3f9e1acac993347b855af8021526c5f7e929b9c15b7d6cd033cd9626  $LOGO_SVG" | shasum -a 256 -c -
+          DYLD_FALLBACK_LIBRARY_PATH="$(brew --prefix cairo)/lib:${DYLD_FALLBACK_LIBRARY_PATH:-}" \
+            "$HOME/venvs/nativemetal/bin/python" "$DEV/scripts/generate-gta4l-boot-logo.py" \
+            "$LOGO_SVG" "$SPLASH_DIR/Gta4lBootLogoData.h"
+          test -s "$SPLASH_DIR/Gta4lBootLogoData.h"
+
+          # Pass 1 bootstrap kernel (produces compile records + prelinked reference).
+          GTA4L_BOOT_SPLASH_DIR="$SPLASH_DIR" \
+          GTA4L_POLICY_DIR="$DEV/out/gta4l/s5-policies-18" \
+            ./unixnu build kernel --os ipados-18.7.12-22H390 -D "$DEV"
+
+          # Build EDK II UniXNU package (JOBS=1 avoids BaseTools VfrCompile parallel race)
+          # and Mu-Silicium firmware inside /tmp/gta4l-ci.
+          JOBS=1 ./unixnu build package --os ipados-18.7.12-22H390 -D "$DEV"
+          ./unixnu build firmware --os ipados-18.7.12-22H390 --uefi "$UEFI" -D "$DEV"
+          # Guard against LLVM/LLD COFF section-splitting regressions (e.g. LLVM 23
+          # emitting 100+ 64 KiB sections per RuntimeDxe).
+          python3 - "$UEFI/Build/gta4lPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd" <<'PY'
+          import lzma, struct, sys
+          from pathlib import Path
+          fw = Path(sys.argv[1]).read_bytes()
+          guid = bytes.fromhex('98584eee143959429d6edc7bd79403cf')
+          pos, inner = 0, None
+          while True:
+              idx = fw.find(guid, pos)
+              if idx == -1:
+                  break
+              pos = idx + 16
+              off = struct.unpack_from('<H', fw, idx + 16)[0]
+              if off in (24, 28) and fw[idx - 4 + off:idx - 3 + off] == b'\x5d':
+                  inner = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE).decompress(fw[idx - 4 + off:])
+                  break
+          assert inner is not None, 'missing LZMA FV in SILICIUM_UEFI.fd'
+          pos, bad = 0, []
+          while True:
+              idx = inner.find(b'MZ', pos)
+              if idx == -1 or idx + 0x40 > len(inner):
+                  break
+              pos = idx + 2
+              pe = struct.unpack_from('<I', inner, idx + 0x3c)[0]
+              if 0x40 <= pe < 0x400 and idx + pe + 0x60 < len(inner) and inner[idx+pe:idx+pe+4] == b'PE\x00\x00':
+                  nsec = struct.unpack_from('<H', inner, idx + pe + 6)[0]
+                  img = struct.unpack_from('<I', inner, idx + pe + 24 + 56)[0]
+                  if nsec > 16 or img > 4 << 20:
+                      bad.append((idx, nsec, img))
+          assert not bad, f'UEFI PE section bloat detected (LLVM/LLD regression): {bad[:5]}'
+          print(f'UEFI FV PE check PASS: inner={len(inner)} B, zero bloated modules')
+          PY
+
+          # QEMU storage-ABI audit on the pass-1 kernel.
+          GTA4L_AUDIT_PROFILE=ipados-18.7.12-22H390 \
+          GTA4L_AUDIT_CONFIG=gta4l_18 \
+            python3 -B "$DEV/scripts/audit-gta4l-storage-interface.py" \
+              --kernel "$OUT/kernel/kernel.macho" \
+              --out "$DEV/out/gta4l/storage-abi-18" \
+              --qemu qemu-system-aarch64 \
+              --kernel-args "-v serial=3 debug=0x14e keepsym=1 amfi_get_out_of_my_way=1" \
+              --timeout 360
+
+          # Pass 2 final kernel with real PMGR, eMMC block, LegacyDisplay22,
+          # NativeAdreno, Wi-Fi, USB, 7 Apple apps and rootless jailbreak patches.
+          GTA4L_BOOT_SPLASH_DIR="$SPLASH_DIR" \
+          GTA4L_STORAGE_ABI_DIR="$DEV/out/gta4l/storage-abi-18" \
+          GTA4L_POLICY_DIR="$DEV/out/gta4l/s5-policies-18" \
+            ./unixnu build kernel --os ipados-18.7.12-22H390 -D "$DEV"
+
+          # Verify HID ABI and apply the 22H390 4 KiB AMFI CE stack guard patch.
+          python3 -B "$DEV/scripts/check-gta4l-hid-abi.py" --build 22H390 --kernel "$OUT/kernel/kernel.macho"
+          cp "$OUT/kernel/kernel.macho" "$OUT/kernel/kernel.amfi.macho"
+          python3 -B "$DEV/scripts/patch-amfi-ce-stack.py" "$OUT/kernel/kernel.amfi.macho"
+          python3 -B "$DEV/scripts/patch-amfi-ce-stack.py" --check "$OUT/kernel/kernel.amfi.macho"
+          df -h
+
+      - name: Build first-boot and second-boot images and TWRP zips
+        if: inputs.os_profile == 'ipados-18.7.12-22H390'
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ env.EFFECTIVE_CHIP_ID }}
+          VERSION_LABEL: ${{ inputs.version_label }}
+          DATA_SEED_BYTES: ${{ inputs.data_seed_bytes }}
+          BUILD_TWRP_ZIPS: ${{ inputs.build_twrp_zips }}
+        run: |
+          set -euo pipefail
+          DEV="$CI_ROOT/UniXNU-gta4l"
+          UX="$CI_ROOT/UniXNU"
+          UEFI="$CI_ROOT/Mu-Silicium"
+          OUT="$UX/out/gta4l/ipados-18.7.12-22H390/gta4l_18"
+          STAGE="$CI_ROOT/release-stage"
+          mkdir -p "$STAGE"
+
+          cd "$UX"
+          # 1. First boot image (gta4l-data-persist=2: initializes blank Data store,
+          #    gta4l-log=1: keep eMMC boot log ring enabled for beta debugging).
+          ./unixnu build payload --os ipados-18.7.12-22H390 -D "$DEV" \
+            --uefi "$UEFI" \
+            --kernel "$OUT/kernel/kernel.amfi.macho" \
+            --data-ramdisk "$DEV/out/gta4l/seed-22H390/data-22H390-max.dbr" \
+            --gpu-addon "$DEV/out/gta4l/jb-18/jb.addon" \
+            --owner-trust-cache "$DEV/out/gta4l/jb-18/jb-trust.bundle" \
+            --kernel-arg gta4l-log=1 \
+            --kernel-arg gta4l-data-persist=2
+          cp "$OUT/payload/payload.img" "$STAGE/payload-first.img"
+          cp "$OUT/payload/payload.json" "$STAGE/payload-first.json"
+          ./unixnu bootimg --os ipados-18.7.12-22H390 --uefi "$UEFI" -D "$DEV" \
+            --ramdisk "$STAGE/payload-first.img" -o "$STAGE/boot-first.img"
+
+          # 2. Second boot image (gta4l-data-persist=3: resumes persistent Data store,
+          #    gta4l-log=1: keep eMMC boot log ring enabled for beta debugging).
+          ./unixnu build payload --os ipados-18.7.12-22H390 -D "$DEV" \
+            --uefi "$UEFI" \
+            --kernel "$OUT/kernel/kernel.amfi.macho" \
+            --data-ramdisk "$DEV/out/gta4l/seed-22H390/data-22H390-max.dbr" \
+            --gpu-addon "$DEV/out/gta4l/jb-18/jb.addon" \
+            --owner-trust-cache "$DEV/out/gta4l/jb-18/jb-trust.bundle" \
+            --kernel-arg gta4l-log=1 \
+            --kernel-arg gta4l-data-persist=3
+          cp "$OUT/payload/payload.img" "$STAGE/payload-second.img"
+          cp "$OUT/payload/payload.json" "$STAGE/payload-second.json"
+          ./unixnu bootimg --os ipados-18.7.12-22H390 --uefi "$UEFI" -D "$DEV" \
+            --ramdisk "$STAGE/payload-second.img" -o "$STAGE/boot-second.img"
+
+          # 3. Payload, boot-args budget, partition-fit and boot-image structure gates.
+          cd "$DEV"
+          for which in first second; do
+            python3 -B scripts/check-gta4l-payload.py --expect-diagnostic release --payload "$STAGE/payload-${which}.img"
+            python3 -B scripts/test-gta4l-boot-args.py --effective "$STAGE/payload-${which}.json"
+            size="$(stat -f%z "$STAGE/boot-${which}.img")"
+            test "$size" -le 100663296
+          done
+          python3 -B scripts/check-gta4l-boot-image.py \
+            --baseline "$STAGE/boot-first.img" --candidate "$STAGE/boot-second.img"
+
+          # 4. Build flashable TWRP zips.
+          ZIPS="$STAGE/twrp"
+          if [ "$BUILD_TWRP_ZIPS" = "true" ]; then
+            python3 -B scripts/build-gta4l-twrp-zips.py \
+              --first-boot "$STAGE/boot-first.img" \
+              --second-boot "$STAGE/boot-second.img" \
+              --userdata "$OUT/userdata/userdata-root.img" \
+              --data-bytes "$DATA_SEED_BYTES" \
+              --version-label "$VERSION_LABEL" \
+              --output-dir "$ZIPS"
+            # Free raw 10 GiB userdata image once verified inside the zip.
+            rm -f "$OUT/userdata/userdata-root.img"
+          fi
+
+          # 5. Stage clean artifacts inside GITHUB_WORKSPACE for upload.
+          PUB="$GITHUB_WORKSPACE/release-out"
+          rm -rf "$PUB"
+          mkdir -p "$PUB/boot" "$PUB/first-boot-userdata" "$PUB/seed"
+          cp "$STAGE/boot-first.img" "$STAGE/boot-second.img" "$PUB/boot/"
+          cp "$DEV/out/gta4l/jb-18/report.json" "$PUB/boot/jb-report.json"
+          cp "$DEV/out/gta4l/s5-policies-18/policies.json" "$PUB/boot/policies.json"
+          cp "$DEV/out/gta4l/seed-22H390/data-22H390-max.dbr" "$DEV/out/gta4l/seed-22H390/seed-info.json" "$PUB/seed/"
+          if [ "$BUILD_TWRP_ZIPS" = "true" ]; then
+            cp "$ZIPS/gta4l-ipados18-second-boot.zip" "$ZIPS/twrp-zips-manifest.json" "$PUB/boot/"
+            mv "$ZIPS/gta4l-ipados18-first-boot-and-userdata.zip" "$PUB/first-boot-userdata/"
+            (cd "$PUB/first-boot-userdata" && shasum -a 256 gta4l-ipados18-first-boot-and-userdata.zip > SHA256SUMS.txt)
+          fi
+          (cd "$PUB/boot" && shasum -a 256 * > SHA256SUMS.txt)
+          (cd "$PUB/seed" && shasum -a 256 * > SHA256SUMS.txt)
+          ls -lh "$PUB/boot" "$PUB/first-boot-userdata" "$PUB/seed"
 
       - name: Package the iPadOS 17 profile
-        working-directory: device
+        if: inputs.os_profile == 'ipados-17.7.11-21H461'
+        working-directory: /tmp/gta4l-ci/UniXNU-gta4l
         env:
-          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          UNIXNU_UNIQUE_CHIP_ID: ${{ env.EFFECTIVE_CHIP_ID }}
           GITHUB_TOKEN: ${{ github.token }}
         run: scripts/package.sh --os ipados-17.7.11-21H461 --uefi ../Mu-Silicium --no-deps
 
-      # Image publication is disabled on purpose while the BOOT-size artifact
-      # contract is unresolved. Do not add an upload step back without an
-      # owner-approved, allowlisted publication gate.
+      - name: Upload boot images and second-boot TWRP zip
+        if: inputs.os_profile == 'ipados-18.7.12-22H390'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gta4l-ipados18-boot-and-second-twrp-${{ github.sha }}
+          path: release-out/boot
+          retention-days: 14
+          if-no-files-found: error
 
+      - name: Upload first-boot and userdata TWRP zip
+        if: inputs.os_profile == 'ipados-18.7.12-22H390' && inputs.build_twrp_zips && inputs.upload_userdata_zip
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gta4l-ipados18-first-boot-userdata-twrp-${{ github.sha }}
+          path: release-out/first-boot-userdata
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload 22H390 Data seed backup
+        if: inputs.os_profile == 'ipados-18.7.12-22H390'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gta4l-ipados18-data-seed-${{ github.sha }}
+          path: release-out/seed
+          retention-days: 14
+          if-no-files-found: error

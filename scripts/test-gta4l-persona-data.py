@@ -29,12 +29,17 @@ SEAM = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __APPLE__
+#include <sys/types.h>
+#endif
 #define CHECK(x) do { if (!(x)) { \
     fprintf(stderr, "persona seam: %s\n", #x); exit(1); } } while (0)
 typedef struct proc *proc_t;
 typedef struct vnode *vnode_t;
 typedef struct vfs_context *vfs_context_t;
+#ifndef __APPLE__
 typedef uintptr_t user_addr_t;
+#endif
 #define NULLVP ((vnode_t)0)
 #define VDIR 2
 #define VREG 1

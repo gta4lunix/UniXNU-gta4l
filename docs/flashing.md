@@ -115,6 +115,37 @@ after power-on.
 TWRP remains on RECOVERY. Returning to Android is a separate owner-approved
 recovery operation; do not reuse a consumed diagnostic image.
 
+## Flashable TWRP zip installers (18.7.12 beta)
+
+For clean first-beta installations on SM-T505N (`gta4l`) and SM-T500 (`gta4lwifi`),
+`scripts/build-gta4l-twrp-zips.py` (run automatically by `.github/workflows/package.yml`)
+produces two flashable TWRP zip archives:
+
+1. **`gta4l-ipados18-first-boot-and-userdata.zip`** — flashes the SHNGROOT v2
+   `userdata-root.img` (`OS` + `SystemOS` + `OS.vroot` + `SystemOS.vroot`) by
+   streaming gzip-compressed chunks directly to `/dev/block/by-name/userdata`
+   (without extracting 10 GiB into `/tmp` RAM), verifies the manifest and both
+   `.vroot` tables by readback SHA-256, computes the exact `Gta4lEmmcStore.c`
+   Data-store offset for the live partition and zeroes the 4 KiB store header
+   plus the dual commit-record area, then flashes `boot-first.img`
+   (`gta4l-data-persist=2`) to `/dev/block/by-name/boot` with SHA-256 readback.
+   Copy this zip to a **MicroSD card (`/external_sd`)** or **USB-OTG (`/usb-otg`)**;
+   the installer refuses to run from `/data` or `/sdcard` because it overwrites
+   `userdata`.
+2. **First Boot** — reboot to System from TWRP and wait ~4–6 minutes until the
+   iPadOS 18.7.12 home screen appears with the seven Apple apps (App Store,
+   Camera, Files, Safari, Messages, Photos, Voice Memos), Sileo, TrollStore Lite,
+   ElleKit 1.2 and PreferenceLoader 2.2.8. This initializes the persistent Data
+   store (`SHNGDATA`).
+3. **`gta4l-ipados18-second-boot.zip`** — return to TWRP (Volume Up tap, Volume
+   Down tap, hold Power 3 s) and flash this zip (from MicroSD, USB-OTG or
+   `adb sideload`). It verifies `SHNGROOT` and `SHNGDATA` on `userdata`, flashes
+   `boot-second.img` (`gta4l-data-persist=3`) to `/dev/block/by-name/boot` with
+   SHA-256 readback, and leaves `userdata` completely untouched for daily boots.
+
+Neither zip ever writes `RECOVERY`, `EFS`, or `sec_efs`, and both enforce
+device (`gta4l`/`gta4lwifi`) and battery (`>= 20%`) checks before writing.
+
 If the image carried `gta4l-log=1`, the kernel kept its full `msgbuf` in the
 16 MiB window at the end of `userdata`. Pull and decode it in the same TWRP
 session with `scripts/pull-gta4l-log.sh`; windows are kept under

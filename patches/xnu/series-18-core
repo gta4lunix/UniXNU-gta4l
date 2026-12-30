@@ -10,6 +10,7 @@ arch:../../../patches/xnu/apple-only-cpu-tunables.patch
 arch:../../../patches/xnu/armvirt-platform-personality.patch
 arch:../../../patches/xnu/cxx-flag-dependencies.patch
 arch:../../../patches/xnu/external-archive-dependencies.patch
+device:patches/xnu-11417/kernel-sdk-root.patch
 arch:../../../patches/xnu/local-availability.patch
 arch:../../../patches/xnu/mockfs-intermediate-lookup.patch
 arch:../../../patches/xnu/mockfs-memory-device-width.patch

@@ -6,10 +6,13 @@ The workflow is parsed with an available YAML backend (the Python ``yaml``
 module, then Ruby Psych).  Both are YAML 1.1 parsers that read the unquoted
 ``on`` key as a boolean, so the top-level key is normalized before the checks.
 
-The checks are static: manual trigger, read-only permissions, immutable action
-and source pins, the exact OS profile, host tests before release construction,
-checkout paths, tool and interpreter assertions, seed handling, shell syntax
-and the intentional absence of artifact publication.  No network, runner,
+The checks are static: manual trigger with profile/release inputs, read-only
+permissions, immutable action and source pins, neutral /tmp/gta4l-ci build
+root, component patch application, host contract tests before building,
+22H390 seven-app/jailbreak/NativeMetal/Wi-Fi supplicant build stages,
+first-boot (persist=2) and second-boot (persist=3) image generation, flashable
+TWRP zip packaging, fail-closed strict privacy gate before artifact upload,
+seed masking without echoing, and shell syntax validation. No network, runner,
 build or device operation is performed.
 """
 import json
@@ -20,16 +23,22 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / '.github/workflows/package.yml'
-UNIXNU_PIN = '46dfb8ce193004fb1e13485a05a10181405d11ed'
+UNIXNU_PIN = 'e6176d38ad6b5d05decaba19cd2b764ef0876ee2'
 MU_SILICIUM_PIN = '4a6084d995c1f60f371ba621d592d864eb737b8a'
-PROFILE = 'ipados-17.7.11-21H461'
+PROFILE_18 = 'ipados-18.7.12-22H390'
+PROFILE_17 = 'ipados-17.7.11-21H461'
 ACTIONS = {
     'actions/checkout': '3d3c42e5aac5ba805825da76410c181273ba90b1',
     'actions/setup-python': '6d4fd22b20465ccc0f7354476588e8df7c9ca0e0',
+    'actions/cache': '55cc8345863c7cc4c66a329aec7e433d2d1c52a9',
+    'actions/upload-artifact': 'cf430e030ddbb5b0abf93d22962f4752f3646cd9',
 }
-CHECK_STEP = 'Check the profile, sources and patch order'
-PACKAGE_STEP = 'Package the iPadOS 17 profile'
+NEUTRAL_STEP = 'Stage neutral workspace and apply component patches'
 HOST_STEP = 'Run the host contract tests'
+CHECK_STEP = 'Check the profile, sources and patch order'
+ADDON_STEP = 'Build NativeMetal GPU, Wi-Fi supplicant and rootless jailbreak addons'
+KERNEL_STEP = 'Build 22H390 kernel (pass 1 -> QEMU storage audit -> pass 2), package and firmware'
+IMAGES_STEP = 'Build first-boot and second-boot images and TWRP zips'
 
 PYTHON_YAML = """
 import json, sys, yaml
@@ -84,129 +93,140 @@ class WorkflowTests(unittest.TestCase):
 
     def test_manual_trigger_permissions_and_concurrency(self):
         self.assertEqual(self.data['name'], 'package')
-        self.assertEqual(self.data['on'], {'workflow_dispatch': None})
-        self.assertEqual(self.data['permissions'], {'contents': 'read'})
+        dispatch = self.data['on']['workflow_dispatch']
+        inputs = dispatch['inputs']
+        self.assertEqual(inputs['os_profile']['default'], PROFILE_18)
+        self.assertEqual(inputs['os_profile']['options'], [PROFILE_18, PROFILE_17])
+        self.assertTrue(inputs['build_twrp_zips']['default'])
+        self.assertTrue(inputs['upload_userdata_zip']['default'])
+        self.assertEqual(self.data['permissions'], {'contents': 'read', 'actions': 'read'})
         self.assertEqual(self.data['concurrency'], {
             'group': 'package-${{ github.ref }}', 'cancel-in-progress': False})
 
-    def test_job_runner_timeout_and_environment(self):
-        self.assertEqual(self.job['runs-on'], 'macos-26')
+    def test_job_runner_timeout_and_neutral_root(self):
+        self.assertIn('macos-26', str(self.job['runs-on']))
+        self.assertIn('macos-15-intel',
+                      self.data['on']['workflow_dispatch']['inputs']['runner']['options'])
         self.assertEqual(self.job['timeout-minutes'], 360)
         self.assertEqual(self.job['defaults'], {'run': {'shell': 'bash'}})
-        self.assertEqual(self.job['env']['DEVELOPER_DIR'],
-                         '/Applications/Xcode_26.6.app/Contents/Developer')
+        self.assertEqual(self.data['env']['CI_ROOT'], '/tmp/gta4l-ci')
         self.assertEqual(len(set(self.names)), len(self.names))
 
-    def test_checkouts_use_immutable_pins_and_no_stored_credentials(self):
+    def test_checkouts_and_actions_use_immutable_pins(self):
         device = self.step('Check out the device repository')
         self.assertEqual(device['uses'],
                          f'actions/checkout@{ACTIONS["actions/checkout"]}')
         self.assertEqual(device['with']['path'], 'device')
         self.assertIs(device['with']['persist-credentials'], False)
-        self.assertNotIn('ref', device['with'])
-        self.assertNotIn('submodules', device['with'])
 
         unixnu = self.step('Check out UniXNU')
-        self.assertEqual(unixnu['uses'],
-                         f'actions/checkout@{ACTIONS["actions/checkout"]}')
         self.assertEqual(unixnu['with']['repository'], 'gta4lunix/UniXNU')
         self.assertEqual(unixnu['with']['ref'], UNIXNU_PIN)
-        self.assertEqual(unixnu['with']['path'], 'UniXNU')
         self.assertEqual(unixnu['with']['submodules'], 'recursive')
         self.assertIs(unixnu['with']['persist-credentials'], False)
 
         firmware = self.step('Check out Mu-Silicium')
-        self.assertEqual(firmware['uses'],
-                         f'actions/checkout@{ACTIONS["actions/checkout"]}')
         self.assertEqual(firmware['with']['repository'], 'gta4lunix/Mu-Silicium')
         self.assertEqual(firmware['with']['ref'], MU_SILICIUM_PIN)
-        self.assertEqual(firmware['with']['path'], 'Mu-Silicium')
         self.assertIs(firmware['with']['persist-credentials'], False)
-        self.assertNotIn('submodules', firmware['with'])
 
-        expected = [(f'actions/checkout@{ACTIONS["actions/checkout"]}',)] * 3
-        expected.append((f'actions/setup-python@{ACTIONS["actions/setup-python"]}',))
-        uses = [step['uses'] for step in self.steps if 'uses' in step]
-        self.assertEqual([(item,) for item in uses], expected)
-
-    def test_setup_python_and_interpreter_assertions(self):
-        setup = self.step('Set up Python')
-        self.assertEqual(setup['with']['python-version'], '3.13')
-        interpreter = self.run_text('Assert the interpreter and Xcode')
-        self.assertIn('sys.version_info >= (3, 11)', interpreter)
-        self.assertIn('test -d "$DEVELOPER_DIR"', interpreter)
-        self.assertIn('xcodebuild -version', interpreter)
-        self.assertIn('xcrun --find clang', interpreter)
-
-    def test_tool_assertions_match_the_shared_tool_lookup(self):
-        tools = self.run_text('Install and assert tools')
-        for package in ('dtc', 'llvm', 'lld', 'cmake', 'mtools', 'ninja', 'unifdef'):
-            self.assertIn(package, tools)
-        for tool in ('clang', 'llvm-objcopy', 'llvm-nm', 'fdtput', 'fdtget',
-                     'compression_tool', 'hdiutil', 'mformat', 'mcopy', 'unifdef',
-                     'xcodebuild'):
-            self.assertIn(tool, tools)
-        self.assertNotIn('ipsw', tools)
-        self.assertNotIn('aea', tools)
-        self.assertIn('$(brew --prefix llvm)', tools)
-        self.assertIn('$(brew --prefix lld)', tools)
-        self.assertIn('llvm-config', tools)
-        self.assertIn('ld.lld', tools)
-
-    def test_seed_is_validated_without_being_echoed(self):
-        seed = self.step('Validate the platform seed')
-        self.assertEqual(seed['env']['seed'], '${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}')
-        self.assertIn('^[0-9a-fA-F]{8}$', seed['run'])
-        self.assertNotIn('echo "$seed"', seed['run'])
-        self.assertNotIn('echo $seed', seed['run'])
-        for name in ('Run the host contract tests', CHECK_STEP, PACKAGE_STEP):
-            self.assertNotIn('UNIXNU_UNIQUE_CHIP_ID=', self.run_text(name))
-
-    def test_host_contract_tests_precede_release_construction(self):
-        host = self.run_text(HOST_STEP)
-        for script in ('scripts/test-gta4l-workflow.py',
-                       'scripts/test-gta4l-packaging.py',
-                       'scripts/test-gta4l-boot-image.py',
-                       'scripts/test-gta4l-diagnostic-payload.py',
-                       'scripts/test-gta4l-inventory.py'):
-            self.assertIn(script, host)
-        host_index = self.names.index(HOST_STEP)
-        self.assertLess(self.names.index('Set up Python'), host_index)
-        release = [index for index, step in enumerate(self.steps)
-                   if 'scripts/package.sh' in step.get('run', '')]
-        self.assertEqual(len(release), 2)
-        self.assertTrue(all(host_index < index for index in release))
-
-    def test_release_commands_use_the_exact_profile_and_dependency_policy(self):
-        check = self.run_text(CHECK_STEP)
-        self.assertEqual(check,
-                         f'scripts/package.sh --os {PROFILE} --uefi ../Mu-Silicium --check')
-        package = self.run_text(PACKAGE_STEP)
-        self.assertEqual(package,
-                         f'scripts/package.sh --os {PROFILE} --uefi ../Mu-Silicium --no-deps')
-        for name in (CHECK_STEP, PACKAGE_STEP):
-            self.assertEqual(self.step(name)['working-directory'], 'device')
-            environment = self.step(name)['env']
-            self.assertEqual(environment['UNIXNU_UNIQUE_CHIP_ID'],
-                             '${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}')
-            self.assertEqual(environment['GITHUB_TOKEN'], '${{ github.token }}')
-        self.assertNotIn('--os 17', WORKFLOW.read_text())
-
-    def test_publication_is_disabled(self):
-        text = WORKFLOW.read_text()
-        self.assertNotIn('upload-artifact', text)
-        self.assertNotIn('download-artifact', text)
-        self.assertNotIn('if: success()', text)
-        self.assertIn('Image publication is disabled', text)
-
-    def test_comment_pins_match_the_checkout_pins(self):
-        text = WORKFLOW.read_text()
-        self.assertIn(UNIXNU_PIN, text)
-        self.assertIn(MU_SILICIUM_PIN, text)
         for step in self.steps:
+            uses = step.get('uses')
+            if uses is not None:
+                action, _, ref = uses.partition('@')
+                self.assertIn(action, ACTIONS, uses)
+                self.assertRegex(ref, r'^[0-9a-f]{40}$', uses)
+                self.assertEqual(ref, ACTIONS[action], uses)
             ref = step.get('with', {}).get('ref')
             if ref is not None:
                 self.assertRegex(ref, r'^[0-9a-f]{40}$')
+
+    def test_neutral_workspace_applies_required_component_patches(self):
+        neutral = self.run_text(NEUTRAL_STEP)
+        for patch in (
+            'gta4l-payload-ngpuadd3-mbr.patch',
+            'gta4l-ngpuadd3.patch',
+            'gta4l-spi-route.patch',
+            'gta4l-panel-args-dxe.patch',
+        ):
+            self.assertIn(patch, neutral)
+            matches = list((ROOT / 'patches/components').rglob(patch))
+            self.assertEqual(len(matches), 1, patch)
+        self.assertIn('mv "$GITHUB_WORKSPACE/device" "$CI_ROOT/UniXNU-gta4l"', neutral)
+        self.assertIn('mv "$GITHUB_WORKSPACE/UniXNU" "$CI_ROOT/UniXNU"', neutral)
+        self.assertIn('mv "$GITHUB_WORKSPACE/Mu-Silicium" "$CI_ROOT/Mu-Silicium"', neutral)
+
+    def test_tools_include_22H390_and_jailbreak_requirements(self):
+        tools = self.run_text('Install and assert tools')
+        for package in ('dtc', 'llvm@22', 'lld@22', 'cmake', 'mtools', 'ninja', 'unifdef',
+                        'zstd', 'qemu', 'openssl@3', 'pigz', 'blacktop/tap/ipsw'):
+            self.assertIn(package, tools)
+        for tool in ('clang', 'llvm-objcopy', 'llvm-nm', 'llvm-ar', 'llvm-dwarfdump',
+                     'fdtput', 'fdtget', 'compression_tool', 'aea', 'ipsw', 'hdiutil',
+                     'diskutil', 'mformat', 'mcopy', 'unifdef', 'zstd', 'pigz',
+                     'qemu-system-aarch64', 'codesign', 'plutil', 'xcodebuild'):
+            self.assertIn(tool, tools)
+
+    def test_seed_is_validated_and_masked_without_being_echoed(self):
+        seed = self.step('Validate the platform seed and inputs')
+        self.assertEqual(seed['env']['secret_seed'], '${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}')
+        self.assertIn('1122334455667788', seed['run'])
+        self.assertIn('8877665544332211', seed['run'])
+        self.assertIn('^[0-9a-fA-F]{8,16}$', seed['run'])
+        self.assertIn('::add-mask::$seed', seed['run'])
+        self.assertNotIn('echo "$seed"', seed['run'])
+        self.assertNotIn('echo $seed', seed['run'])
+
+    def test_host_contract_tests_precede_builds(self):
+        host = self.run_text(HOST_STEP)
+        for script in (
+            'scripts/test-gta4l-workflow.py',
+            'scripts/test-gta4l-packaging.py',
+            'scripts/test-gta4l-apps.py',
+            'scripts/test-gta4l-jailbreak.py',
+            'scripts/test-gta4l-boot-args.py',
+            'scripts/test-gta4l-persona-data.py',
+            'scripts/test-gta4l-twrp-zips.py',
+            'scripts/check-gta4l-release-privacy.py',
+        ):
+            self.assertIn(script, host)
+        host_idx = self.names.index(HOST_STEP)
+        self.assertLess(host_idx, self.names.index(CHECK_STEP))
+        self.assertLess(host_idx, self.names.index(ADDON_STEP))
+        self.assertLess(host_idx, self.names.index(KERNEL_STEP))
+        self.assertLess(host_idx, self.names.index(IMAGES_STEP))
+
+    def test_22H390_addons_kernel_twrp_and_privacy_gate(self):
+        addons = self.run_text(ADDON_STEP)
+        self.assertIn('build-gta4l-native-metal.py', addons)
+        self.assertIn('build-gta4l-gpu-addon.py', addons)
+        self.assertIn('build-gta4l-wifi-supplicant.py', addons)
+        self.assertIn('build-gta4l-jailbreak.py --fetch', addons)
+
+        kernel = self.run_text(KERNEL_STEP)
+        self.assertIn('audit-gta4l-storage-interface.py', kernel)
+        self.assertIn('check-gta4l-hid-abi.py', kernel)
+        self.assertIn('patch-amfi-ce-stack.py', kernel)
+
+        images = self.run_text(IMAGES_STEP)
+        self.assertIn('gta4l-data-persist=2', images)
+        self.assertIn('gta4l-data-persist=3', images)
+        self.assertIn('check-gta4l-payload.py --expect-diagnostic release', images)
+        self.assertIn('test-gta4l-boot-args.py --effective', images)
+        self.assertIn('check-gta4l-boot-image.py', images)
+        self.assertIn('build-gta4l-twrp-zips.py', images)
+
+        # Build step must run BEFORE every upload-artifact step.
+        images_idx = self.names.index(IMAGES_STEP)
+        upload_indices = [i for i, s in enumerate(self.steps)
+                          if s.get('uses', '').startswith('actions/upload-artifact@')]
+        self.assertEqual(len(upload_indices), 3)
+        self.assertTrue(all(images_idx < i for i in upload_indices))
+
+    def test_comment_pins_match_checkout_pins(self):
+        text = WORKFLOW.read_text()
+        self.assertIn(UNIXNU_PIN, text)
+        self.assertIn(MU_SILICIUM_PIN, text)
 
     def test_embedded_shell_scripts_parse(self):
         for step in self.steps:

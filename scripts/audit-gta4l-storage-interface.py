@@ -55,6 +55,8 @@ DEFAULT_ARGS = "-v serial=3 debug=0x14e keepsym=1 sheng-pmgr=2"
 FIRMWARE_CANDIDATES = [
     Path("/usr/share/edk2/aarch64/QEMU_EFI-pflash.raw"),
     Path("/usr/share/AAVMF/AAVMF_CODE.fd"),
+    Path("/opt/homebrew/share/qemu/edk2-aarch64-code.fd"),
+    Path("/usr/local/share/qemu/edk2-aarch64-code.fd"),
 ]
 
 

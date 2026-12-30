@@ -51,7 +51,7 @@ def compile_c(source, obj):
     args[args.index('-o') + 1] = str(obj)
     args += ['-Wall', '-Wextra', '-Werror', '-Wno-missing-include-dirs',
              '-Wno-cast-qual', '-Wno-unsafe-buffer-usage',
-             '-Wno-shadow-header']
+             '-Wno-unknown-warning-option', '-Wno-shadow-header']
     subprocess.run(args, cwd=record['directory'], check=True)
 
 

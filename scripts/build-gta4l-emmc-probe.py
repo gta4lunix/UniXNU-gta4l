@@ -171,7 +171,7 @@ for probe in PROBES:
     arguments += [
         '-I', str(DEVICE),
         '-Wall', '-Wextra', '-Wno-missing-include-dirs',
-        '-Wno-cast-qual', '-Wno-unsafe-buffer-usage', '-Wno-shadow-header',
+        '-Wno-cast-qual', '-Wno-unsafe-buffer-usage', '-Wno-unknown-warning-option', '-Wno-shadow-header',
     ]
     subprocess.run(arguments, cwd=record['directory'], check=True)
     grouped[probe['archive']].append(probe['object'])
